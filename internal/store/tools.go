@@ -111,7 +111,7 @@ func (q *Query) Sessions(ctx context.Context, query string, f Filter, limit int)
 		any_value(cwd) FILTER (WHERE cwd IS NOT NULL) AS cwd, any_value(git_branch) FILTER (WHERE git_branch IS NOT NULL) AS branch,
 		arg_min(left(text, 160), ts) FILTER (WHERE role = 'user' AND text IS NOT NULL AND NOT starts_with(ltrim(text), '<')
 			AND coalesce(json_extract_string(raw, '$.message.content[0].type'), '') <> 'tool_result') AS first_prompt
-		FROM t WHERE %s GROUP BY agent, machine, session_id %s ORDER BY ended DESC NULLS LAST LIMIT %d`, w, having, limit)
+		FROM t_raw WHERE %s GROUP BY agent, machine, session_id %s ORDER BY ended DESC NULLS LAST LIMIT %d`, w, having, limit)
 	return q.Select(ctx, sql, limit, 200)
 }
 

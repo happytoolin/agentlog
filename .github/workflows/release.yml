@@ -24,9 +24,15 @@ jobs:
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           git fetch -q --depth=1 origin "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+      # A release is built only from code that passes the checks on its own platform.
+      - name: vet and test
+        shell: bash
+        env:
+          CGO_ENABLED: "1"
+        run: go vet ./... && go test ./...
       - name: build
         shell: bash
         env:
@@ -40,7 +46,7 @@ jobs:
           cp README.md LICENSE "dist/$name/"
           cd dist
           if [ "${{ matrix.goos }}" = windows ]; then 7z a "$name.zip" "$name" >/dev/null; else tar czf "$name.tar.gz" "$name"; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/*.*z*
@@ -48,7 +54,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true

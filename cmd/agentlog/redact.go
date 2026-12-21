@@ -1,0 +1,150 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/spa5k/agentlog/internal/config"
+	"github.com/spa5k/agentlog/internal/redact"
+	"github.com/spa5k/agentlog/internal/s3sync"
+	"github.com/spa5k/agentlog/internal/store"
+)
+
+// rewriteVersion changes when Rewrite starts fixing something new, so stores written
+// before are scanned again.
+const rewriteVersion = "1"
+
+func redactMarker() string { return filepath.Join(config.StateDir(), "redact.done") }
+
+// doRedact rewrites this machine's partitions that hold secrets by the current rules (or
+// old large row groups). Sync calls it with force unset: it then runs only when the rules
+// changed since the last rewrite. It reports how many partitions were rewritten.
+func doRedact(c *config.Config, force, quiet bool) (int, error) {
+	want := rewriteVersion + ":" + redact.Fingerprint()
+	if !force {
+		if b, err := os.ReadFile(redactMarker()); err == nil && strings.TrimSpace(string(b)) == want {
+			return 0, nil
+		}
+	}
+	if !quiet {
+		fmt.Printf("%s redact: checking this machine's store files against the current rules\n", stamp())
+	}
+	n, err := store.Rewrite(store.OwnDirs(c.StoreDir(), c.Machine), func(f string, a ...any) {
+		fmt.Printf(stamp()+" "+f+"\n", a...)
+	})
+	if err != nil {
+		return n, fmt.Errorf("redact: %w", err)
+	}
+	if err := os.MkdirAll(config.StateDir(), 0o700); err != nil {
+		return n, err
+	}
+	if !quiet || n > 0 {
+		fmt.Printf("%s redact: %d partitions rewritten\n", stamp(), n)
+	}
+	return n, os.WriteFile(redactMarker(), []byte(want+"\n"), 0o600)
+}
+
+func cmdRedact(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("redact", flag.ExitOnError)
+	check := fs.Bool("check", false, "only count stored rows that hold secrets, per machine and kind")
+	asJSON := fs.Bool("json", false, "print JSON (with --check)")
+	fs.Usage = func() {
+		fmt.Fprint(os.Stderr, `usage: agentlog redact [--check]
+
+Without flags: rewrite this machine's store files so they hold no secrets by the current
+rules, then rebuild the search index. Run agentlog sync afterwards (or wait for the
+schedule) to replace the files in S3 and the local copies. Sync does this on its own
+once after the rules change. Old files that push replaces go to .trash/ in the bucket:
+see agentlog trash.
+
+`)
+		fs.PrintDefaults()
+	}
+	fs.Parse(args)
+	return withConfig(func(c *config.Config) error {
+		if *check {
+			return printResult(*asJSON)(store.SecretCounts(c.StoreDir()))
+		}
+		if redact.Disabled() {
+			return errors.New("redaction is off in the config ([redact] off = true)")
+		}
+		return locked(func() error {
+			if _, err := doRedact(c, true, false); err != nil {
+				return err
+			}
+			return doIndex(ctx, c, true, false)
+		})
+	})
+}
+
+func cmdTrash(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("trash", flag.ExitOnError)
+	before := fs.String("before", "", "with empty: only days before YYYY-MM-DD")
+	yes := fs.Bool("yes", false, "with empty: delete without asking")
+	fs.Usage = func() {
+		fmt.Fprint(os.Stderr, `usage: agentlog trash [list]
+       agentlog trash empty [--before YYYY-MM-DD] [--yes]
+
+Push moves the bucket files it replaces (merged by compaction, or rewritten by
+agentlog redact) to .trash/<date>/ instead of deleting them. The trash is shared by
+every machine of the bucket and is never emptied on its own.
+
+`)
+		fs.PrintDefaults()
+	}
+	pos := parseInterspersed(fs, args)
+	sub := "list"
+	if len(pos) > 0 {
+		sub = pos[0]
+	}
+	if sub != "list" && sub != "empty" {
+		fs.Usage()
+		os.Exit(2)
+	}
+	return withConfig(func(c *config.Config) error {
+		if !c.S3.Enabled {
+			return errors.New("s3 is disabled in the config")
+		}
+		cl, err := s3sync.New(ctx, c)
+		if err != nil {
+			return err
+		}
+		days, err := cl.Trash(ctx)
+		if err != nil {
+			return err
+		}
+		var objs int
+		var bytes int64
+		for _, d := range days {
+			if sub == "list" || *before == "" || d.Date < *before {
+				fmt.Printf("%s  %5d files  %8.1f MiB\n", d.Date, d.Objects, float64(d.Bytes)/(1<<20))
+				objs += d.Objects
+				bytes += d.Bytes
+			}
+		}
+		if objs == 0 {
+			fmt.Println("trash: empty")
+			return nil
+		}
+		fmt.Printf("total       %5d files  %8.1f MiB\n", objs, float64(bytes)/(1<<20))
+		if sub == "list" {
+			return nil
+		}
+		if !*yes {
+			fmt.Print("Delete these files from the bucket for good? Type yes: ")
+			var answer string
+			fmt.Scanln(&answer)
+			if answer != "yes" {
+				return errors.New("nothing deleted")
+			}
+		}
+		n, b, err := cl.EmptyTrash(ctx, *before)
+		fmt.Printf("%s trash: %d files deleted (%.1f MiB)\n", stamp(), n, float64(b)/(1<<20))
+		return err
+	})
+}

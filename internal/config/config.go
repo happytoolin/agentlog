@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/spa5k/agentlog/internal/redact"
 )
 
 // Config is the whole configuration file.
@@ -31,6 +32,7 @@ type Config struct {
 	S3     S3     `toml:"s3"`
 	Local  Local  `toml:"local"`
 	Search Search `toml:"search"`
+	Redact Redact `toml:"redact"`
 
 	path string
 }
@@ -39,6 +41,16 @@ type Config struct {
 type Search struct {
 	// Index is on unless set to false. The index takes about a third of the store's size.
 	Index *bool `toml:"index,omitempty"`
+}
+
+// Redact configures secret redaction. Known key formats (Anthropic, OpenAI, GitHub, AWS,
+// Google, Slack, Stripe, npm, Hugging Face, JWTs, bearer headers, private keys) are
+// replaced with [REDACTED:<kind>] before rows are stored or uploaded.
+type Redact struct {
+	// Off stores text exactly as the agents wrote it.
+	Off bool `toml:"off,omitempty"`
+	// Patterns are extra RE2 regular expressions to redact.
+	Patterns []string `toml:"patterns,omitempty"`
 }
 
 // SearchIndexDisabled reports whether sync should skip the search index.
@@ -138,7 +150,10 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("%s: %w", p, err)
 	}
 	c.path = p
-	return c, c.Validate()
+	if err := c.Validate(); err != nil {
+		return c, err
+	}
+	return c, redact.Configure(c.Redact.Off, c.Redact.Patterns)
 }
 
 // Validate checks the values that would corrupt the store if wrong.

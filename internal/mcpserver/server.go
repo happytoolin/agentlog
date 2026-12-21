@@ -87,7 +87,7 @@ type statsIn struct {
 }
 
 type sqlIn struct {
-	SQL     string `json:"sql" jsonschema:"one DuckDB SELECT over view t (columns: agent, machine, month, session_id, is_subagent, ts, type, role, model, tool, cwd, git_branch, input_tokens, output_tokens, cache_read_tokens, text, source, line_no, raw)"`
+	SQL     string `json:"sql" jsonschema:"one DuckDB SELECT over view t (columns: agent, machine, month, session_id, is_subagent, ts, type, role, model, tool, cwd, git_branch, input_tokens, output_tokens, cache_read_tokens, text, source, line_no) or t_raw (the same plus raw, the source line as JSON)"`
 	MaxRows int    `json:"max_rows,omitempty" jsonschema:"default 100, at most 1000"`
 	MaxCell int    `json:"max_cell,omitempty" jsonschema:"characters per value, default 1000"`
 }
@@ -220,7 +220,7 @@ func New(root, stateDir, version string) *mcp.Server {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "sql", Annotations: ro,
-		Description: "Run one read-only DuckDB SELECT over view t (every stored event, lossless raw line included). Use raw->>'$.path' for fields that have no column. Always filter and LIMIT."},
+		Description: "Run one read-only DuckDB SELECT over view t (every stored event). For fields that have no column use t_raw and raw->>'$.path'; raw is most of the store's bytes, so filter on other columns first. Secrets are stored as [REDACTED:<kind>]. Always filter and LIMIT."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in sqlIn) (*mcp.CallToolResult, any, error) {
 			return srv.withQuery(func(q *store.Query) (*store.Result, error) {
 				return q.Select(ctx, in.SQL, clamp(in.MaxRows, 100, 1000), clamp(in.MaxCell, 1000, 20000))

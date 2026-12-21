@@ -4,6 +4,7 @@
 set -eu
 v="${1:?usage: $0 <tag>}"
 cd "$(dirname "$0")/.."
+go vet ./... && go test ./...
 out="dist/darwin"
 rm -rf "$out" && mkdir -p "$out"
 for arch in arm64 amd64; do

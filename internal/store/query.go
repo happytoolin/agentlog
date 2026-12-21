@@ -14,7 +14,8 @@ import (
 	duckdb "github.com/duckdb/duckdb-go/v2"
 )
 
-// Query runs read-only SQL over the store. The view `t` holds every event.
+// Query runs read-only SQL over the store. The view `t` holds every event without the
+// raw source line; `t_raw` adds it. Reading raw scans most of the store's bytes.
 type Query struct {
 	db   *sql.DB
 	root string
@@ -32,7 +33,8 @@ func Open(root string) (*Query, error) {
 	}
 	db.SetMaxOpenConns(1)
 	stmts := append(Limits(QueryLimits),
-		fmt.Sprintf("CREATE VIEW t AS SELECT * FROM read_parquet(%s, hive_partitioning=true, union_by_name=true)", Quote(g)),
+		fmt.Sprintf("CREATE VIEW t_raw AS SELECT * FROM read_parquet(%s, hive_partitioning=true, union_by_name=true)", Quote(g)),
+		"CREATE VIEW t AS SELECT * EXCLUDE (raw) FROM t_raw",
 		// Queries may only read the store: no other files, no network, no extensions.
 		fmt.Sprintf("SET allowed_directories=[%s]", Quote(filepath.ToSlash(root)+"/")),
 		"SET enable_external_access=false",
@@ -94,7 +96,7 @@ func (q *Query) Select(ctx context.Context, sqlText string, maxRows, maxCell int
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, rawHint(err)
 		}
 	}
 	rows, err := conn.QueryContext(ctx, wrapped)
@@ -123,6 +125,14 @@ func (q *Query) Select(ctx context.Context, sqlText string, maxRows, maxCell int
 		res.Rows = append(res.Rows, vals)
 	}
 	return res, rows.Err()
+}
+
+// rawHint points a query that reads raw from t to t_raw.
+func rawHint(err error) error {
+	if m := err.Error(); strings.Contains(m, `"raw" not found`) || strings.Contains(m, `column "raw"`) {
+		return fmt.Errorf("%w (view t has no raw column: read it from t_raw, and filter before you read it, it is most of the store's bytes)", err)
+	}
+	return err
 }
 
 func jsonValue(v any, maxCell int) any {

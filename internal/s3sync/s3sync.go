@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -313,4 +314,66 @@ func pathEscape(s string) string {
 		parts[i] = url.PathEscape(p)
 	}
 	return strings.Join(parts, "/")
+}
+
+// TrashDay is one day's folder in .trash/: the files push replaced that day.
+type TrashDay struct {
+	Date    string `json:"date"`
+	Objects int    `json:"objects"`
+	Bytes   int64  `json:"bytes"`
+}
+
+func (c *Client) trashKeys(ctx context.Context) (map[string][]string, map[string]int64, error) {
+	keys, sizes := map[string][]string{}, map[string]int64{}
+	base := c.prefix + ".trash/"
+	p := s3.NewListObjectsV2Paginator(c.s3, &s3.ListObjectsV2Input{Bucket: &c.bucket, Prefix: aws.String(base)})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, o := range page.Contents {
+			k := aws.ToString(o.Key)
+			day, _, _ := strings.Cut(strings.TrimPrefix(k, base), "/")
+			keys[day] = append(keys[day], k)
+			sizes[day] += aws.ToInt64(o.Size)
+		}
+	}
+	return keys, sizes, nil
+}
+
+// Trash lists the trash folders, oldest first.
+func (c *Client) Trash(ctx context.Context) ([]TrashDay, error) {
+	keys, sizes, err := c.trashKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []TrashDay
+	for d, ks := range keys {
+		out = append(out, TrashDay{Date: d, Objects: len(ks), Bytes: sizes[d]})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Date < out[j].Date })
+	return out, nil
+}
+
+// EmptyTrash deletes the trash folders dated before `before` (YYYY-MM-DD), or all of
+// them when before is empty. Trash is shared by every machine of the bucket.
+func (c *Client) EmptyTrash(ctx context.Context, before string) (int, int64, error) {
+	keys, sizes, err := c.trashKeys(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	var todo []string
+	var bytes int64
+	for d, ks := range keys {
+		if before == "" || d < before {
+			todo = append(todo, ks...)
+			bytes += sizes[d]
+		}
+	}
+	err = parallel(ctx, todo, 8, func(k string) error {
+		_, err := c.s3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &c.bucket, Key: aws.String(k)})
+		return err
+	})
+	return len(todo), bytes, err
 }

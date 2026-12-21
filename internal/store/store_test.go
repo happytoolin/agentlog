@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spa5k/agentlog/internal/redact"
 	"github.com/spa5k/agentlog/internal/trace"
 )
 
@@ -131,5 +132,124 @@ func TestCompactRecordsSuperseded(t *testing.T) {
 	r, err := q.Select(context.Background(), "SELECT count(*) FROM t", 1, 10)
 	if err != nil || r.Rows[0][0].(int64) != 6 {
 		t.Fatalf("rows after compaction: %v %v", r, err)
+	}
+}
+
+func TestRewriteRedacts(t *testing.T) {
+	root := t.TempDir()
+	key := "ghp_" + strings.Repeat("aB3", 12)
+	ts := time.Date(2026, 2, 2, 3, 4, 5, 0, time.UTC)
+	// Write as an older version would have: without redaction.
+	redact.Configure(true, nil)
+	w, err := NewWriter(root, "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, txt := range []string{"token " + key, "plain text"} {
+		r := &trace.Row{Agent: "claude", Machine: "m", SessionID: "s1", TS: &ts, Type: "user", Role: "user",
+			Text: txt, Source: "a.jsonl", LineNo: int64(i), Raw: `{"text":"` + txt + `\nmore"}`}
+		if err := w.Add(Partition{"claude", "m", "2026-02"}, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	redact.Configure(false, nil)
+	writeStore(t, root, "m", 3, "clean") // 2026-01, nothing to redact
+
+	dirs := OwnDirs(root, "m")
+	before, _ := filepath.Glob(filepath.Join(Partition{"claude", "m", "2026-02"}.Dir(root), "*.parquet"))
+	cleanBefore, _ := filepath.Glob(filepath.Join(Partition{"claude", "m", "2026-01"}.Dir(root), "*.parquet"))
+	n, err := Rewrite(dirs, func(string, ...any) {})
+	if err != nil || n != 1 {
+		t.Fatalf("rewrite: %d folders, %v", n, err)
+	}
+	cleanAfter, _ := filepath.Glob(filepath.Join(Partition{"claude", "m", "2026-01"}.Dir(root), "*.parquet"))
+	if len(cleanAfter) != 1 || cleanAfter[0] != cleanBefore[0] {
+		t.Errorf("clean folder was rewritten: %v -> %v", cleanBefore, cleanAfter)
+	}
+	rel, _ := filepath.Rel(root, before[0])
+	if !NewSuperseded(root).Has(filepath.ToSlash(rel)) {
+		t.Error("the unredacted file is not recorded as superseded")
+	}
+	q, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	r, err := q.Select(context.Background(), "SELECT count(*), count(*) FILTER (WHERE contains(text, 'REDACTED:github')) FROM t WHERE month = '2026-02'", 5, 100)
+	if err != nil || r.Rows[0][0].(int64) != 2 || r.Rows[0][1].(int64) != 1 {
+		t.Fatalf("rows after rewrite: %v %v", r, err)
+	}
+	r, err = q.Select(context.Background(), "SELECT count(*) FROM t_raw WHERE contains(raw, 'ghp_') OR contains(text, 'ghp_')", 5, 100)
+	if err != nil || r.Rows[0][0].(int64) != 0 {
+		t.Fatalf("secret still stored: %v %v", r, err)
+	}
+	if n, err := Rewrite(OwnDirs(root, "m"), func(string, ...any) {}); err != nil || n != 0 {
+		t.Errorf("second rewrite: %d folders, %v (want 0)", n, err)
+	}
+}
+
+func TestRawOnlyInTRaw(t *testing.T) {
+	root := t.TempDir()
+	writeStore(t, root, "m", 3, "r1")
+	q, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	ctx := context.Background()
+	if r, err := q.Select(ctx, "SELECT * FROM t", 5, 100); err != nil || contains(r.Columns, "raw") {
+		t.Fatalf("t: %v %v", r, err)
+	}
+	if _, err := q.Select(ctx, "SELECT raw FROM t", 5, 100); err == nil || !strings.Contains(err.Error(), "t_raw") {
+		t.Fatalf("want a hint to t_raw, got %v", err)
+	}
+	if r, err := q.Select(ctx, "SELECT raw FROM t_raw LIMIT 1", 5, 100); err != nil || len(r.Rows) != 1 {
+		t.Fatalf("t_raw: %v %v", r, err)
+	}
+}
+
+func contains(xs []string, x string) bool {
+	for _, y := range xs {
+		if y == x {
+			return true
+		}
+	}
+	return false
+}
+
+func TestWriterRedacts(t *testing.T) {
+	root := t.TempDir()
+	key := "ghp_" + strings.Repeat("Zx9", 12)
+	w, err := NewWriter(root, "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	r := &trace.Row{Agent: "claude", Machine: "m", SessionID: "s", TS: &ts, Text: "use " + key,
+		Source: "a.jsonl", Raw: `{"text":"use ` + key + `"}`}
+	if err := w.Add(Partition{"claude", "m", "2026-03"}, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	q, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	res, err := q.Select(context.Background(), "SELECT text, raw FROM t_raw", 5, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range res.Rows[0] {
+		if s := v.(string); strings.Contains(s, key) || !strings.Contains(s, "[REDACTED:github]") {
+			t.Errorf("stored %q", s)
+		}
 	}
 }

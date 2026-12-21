@@ -46,6 +46,8 @@ Data:
   agentlog push | pull                only the S3 part of sync
   agentlog compact [YYYY-MM...]       merge this machine's partitions into one file each
   agentlog index [--rebuild]          update the local search index (sync does this too)
+  agentlog redact [--check]           remove secrets from stored files (sync does this once per rule change)
+  agentlog trash [list|empty]         files push replaced in the bucket, kept in .trash/
   agentlog status                     config, schedule, and what the store holds
   agentlog doctor                     compare transcript files on disk with the store and the index
 
@@ -54,7 +56,7 @@ Query:
   agentlog sessions [words] [flags]   list sessions, or the sessions that match words
   agentlog session <id>               print one session's messages (an id prefix is enough)
   agentlog context <id> <ref>         the messages around a search hit (ref from search)
-  agentlog sql "<select>"             run read-only DuckDB SQL over view t
+  agentlog sql "<select>"             run read-only DuckDB SQL over view t (t_raw adds the raw line)
   agentlog mcp                        MCP server on stdio for agents
 
   agentlog sources                    list live sources and importers
@@ -98,6 +100,10 @@ func main() {
 		err = cmdIndex(ctx, args)
 	case "doctor":
 		err = cmdDoctor(ctx, args)
+	case "redact":
+		err = cmdRedact(ctx, args)
+	case "trash":
+		err = cmdTrash(ctx, args)
 	case "context":
 		err = cmdContext(ctx, args)
 	case "compact":
@@ -250,6 +256,13 @@ func cmdSync(ctx context.Context, args []string) error {
 				return err
 			}
 			var errs []error
+			// Once per change of the redaction rules: rewrite own files that hold secrets.
+			// Rewritten files replace their old copies everywhere through push and the
+			// local copies; the index is rebuilt so it keeps no old text either.
+			rewrote, err := doRedact(c, false, *quiet)
+			if err != nil {
+				errs = append(errs, err)
+			}
 			if err := doCompact(c, nil, true); err != nil {
 				errs = append(errs, err)
 			}
@@ -267,7 +280,7 @@ func cmdSync(ctx context.Context, args []string) error {
 				}
 			}
 			if !c.SearchIndexDisabled() {
-				if err := doIndex(ctx, c, false, *quiet); err != nil {
+				if err := doIndex(ctx, c, rewrote > 0, *quiet); err != nil {
 					errs = append(errs, err)
 				}
 			}

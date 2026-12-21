@@ -13,6 +13,7 @@ import (
 	"time"
 
 	duckdb "github.com/duckdb/duckdb-go/v2"
+	"github.com/spa5k/agentlog/internal/redact"
 	"github.com/spa5k/agentlog/internal/trace"
 )
 
@@ -74,8 +75,9 @@ func (w *Writer) openAppender() error {
 	})
 }
 
-// Add buffers one row for partition p.
+// Add buffers one row for partition p. Secrets in the text and raw line are redacted.
 func (w *Writer) Add(p Partition, r *trace.Row) error {
+	r.Text, r.Raw = redact.String(r.Text), redact.String(r.Raw)
 	vals := append([]driver.Value{p.Month}, toDriver(r.Values())...)
 	if err := w.app.AppendRow(vals...); err != nil {
 		return err
@@ -206,82 +208,165 @@ func IsOwn(m, machine string) bool { return m == machine || strings.HasPrefix(m,
 // found from small columns (source, line, a hash of raw), and the rows are copied in file
 // order, so memory does not grow with the size of a month.
 func Compact(dirs []string, logf func(string, ...any)) error {
-	db, err := sql.Open("duckdb", "")
+	db, err := compactDB()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	db.SetMaxOpenConns(1)
-	for _, q := range append(Limits(CompactLimits), "SET preserve_insertion_order=true") {
-		if _, err := db.Exec(q); err != nil {
-			return err
-		}
-	}
 	for _, d := range dirs {
 		parts, _ := filepath.Glob(filepath.Join(d, "*.parquet"))
 		if len(parts) < 2 {
 			continue
 		}
-		sort.Strings(parts)
-		quoted := make([]string, len(parts))
-		for i, p := range parts {
-			quoted[i] = Quote(filepath.ToSlash(p))
-		}
-		src := fmt.Sprintf("read_parquet([%s], hive_partitioning=false, union_by_name=true, filename=true, file_row_number=true)",
-			strings.Join(quoted, ", "))
-		if _, err := db.Exec(`CREATE OR REPLACE TEMP TABLE dup AS
-			SELECT fname, rn FROM (
-				SELECT filename AS fname, file_row_number AS rn,
-					row_number() OVER (PARTITION BY source, line_no, md5(raw) ORDER BY filename, file_row_number) AS k
-				FROM ` + src + `
-			) WHERE k > 1`); err != nil {
-			return fmt.Errorf("compact %s: find repeats: %w", d, err)
-		}
-		var dups int64
-		if err := db.QueryRow("SELECT count(*) FROM dup").Scan(&dups); err != nil {
+		dups, err := mergeDir(db, d, parts, false)
+		if err != nil {
 			return err
-		}
-		now := time.Now().UTC()
-		out := filepath.Join(d, fmt.Sprintf("compact-%s-%06d.parquet", now.Format("20060102T150405"), now.Nanosecond()/1000))
-		tmp := out + ".tmp"
-		body := fmt.Sprintf("SELECT %s FROM %s", columnNames(), src)
-		if dups > 0 {
-			body = fmt.Sprintf("SELECT %s FROM %s r ANTI JOIN dup ON r.filename = dup.fname AND r.file_row_number = dup.rn",
-				prefixed("r.", columnNames()), src)
-		}
-		if _, err := db.Exec(fmt.Sprintf("COPY (%s) TO %s (%s)", body, Quote(tmp), ParquetOptions)); err != nil {
-			os.Remove(tmp)
-			return fmt.Errorf("compact %s: %w", d, err)
-		}
-		// Record the merged files before removing them: push and local copies delete only
-		// files listed here, so a lost or moved store never deletes the remote copy.
-		var names []string
-		for _, p := range parts {
-			names = append(names, filepath.Base(p))
-		}
-		if err := addSuperseded(d, names); err != nil {
-			os.Remove(tmp)
-			return err
-		}
-		if err := os.Rename(tmp, out); err != nil {
-			return err
-		}
-		for _, p := range parts {
-			if p != out {
-				os.Remove(p)
-			}
 		}
 		logf("compact: %s %d files -> 1 (%d repeats dropped)", d, len(parts), dups)
 	}
 	return nil
 }
 
-func prefixed(prefix, cols string) string {
-	var out []string
-	for _, c := range strings.Split(cols, ", ") {
-		out = append(out, prefix+c)
+// Rewrite rewrites each listed partition folder that holds a secret, by the current
+// redaction rules, or a file with row groups larger than agentlog writes now. The rows
+// are redacted and merged into one file like Compact; other folders are left alone.
+// It reports how many folders were rewritten.
+func Rewrite(dirs []string, logf func(string, ...any)) (int, error) {
+	db, err := compactDB()
+	if err != nil {
+		return 0, err
 	}
-	return strings.Join(out, ", ")
+	defer db.Close()
+	n := 0
+	for _, d := range dirs {
+		parts, _ := filepath.Glob(filepath.Join(d, "*.parquet"))
+		if len(parts) == 0 {
+			continue
+		}
+		list := quotedList(parts)
+		var maxGroup sql.NullInt64
+		if err := db.QueryRow("SELECT max(row_group_num_rows) FROM parquet_metadata([" + list + "])").Scan(&maxGroup); err != nil {
+			return n, fmt.Errorf("rewrite %s: %w", d, err)
+		}
+		reason := "large row groups"
+		if maxGroup.Int64 <= rowGroupSize {
+			if err := loadCandidates(db, list); err != nil {
+				return n, fmt.Errorf("rewrite %s: find secrets: %w", d, err)
+			}
+			var secrets int64
+			if err := db.QueryRow("SELECT count(*) FROM cand WHERE " + redact.Matches("text") + " OR " + redact.Matches("raw")).Scan(&secrets); err != nil {
+				return n, fmt.Errorf("rewrite %s: find secrets: %w", d, err)
+			}
+			if secrets == 0 {
+				continue
+			}
+			reason = fmt.Sprintf("%d rows with secrets", secrets)
+		}
+		dups, err := mergeDir(db, d, parts, true)
+		if err != nil {
+			return n, err
+		}
+		n++
+		logf("rewrite: %s %d files -> 1 (%s, %d repeats dropped)", d, len(parts), reason, dups)
+	}
+	return n, nil
+}
+
+// loadCandidates fills temp table cand with the text and raw of the rows of the listed
+// files that may hold a secret: one cheap scan, then exact checks on few rows.
+func loadCandidates(db *sql.DB, list string) error {
+	_, err := db.Exec(fmt.Sprintf("CREATE OR REPLACE TEMP TABLE cand AS SELECT text, raw FROM read_parquet([%s], union_by_name=true) WHERE %s OR %s",
+		list, redact.Candidate("text"), redact.Candidate("raw")))
+	return err
+}
+
+// rowGroupSize matches ROW_GROUP_SIZE in ParquetOptions.
+const rowGroupSize = 10000
+
+func compactDB() (*sql.DB, error) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	for _, q := range append(Limits(CompactLimits), "SET preserve_insertion_order=true") {
+		if _, err := db.Exec(q); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	return db, nil
+}
+
+func quotedList(parts []string) string {
+	quoted := make([]string, len(parts))
+	for i, p := range parts {
+		quoted[i] = Quote(filepath.ToSlash(p))
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// mergeDir writes the rows of parts (all in folder d) to one new compact file without
+// repeats, records the old files as superseded and removes them. With redactRows set the
+// text and raw columns are redacted on the way, and repeats are found on the redacted raw.
+func mergeDir(db *sql.DB, d string, parts []string, redactRows bool) (int64, error) {
+	sort.Strings(parts)
+	src := fmt.Sprintf("read_parquet([%s], hive_partitioning=false, union_by_name=true, filename=true, file_row_number=true)",
+		quotedList(parts))
+	rawKey := "raw"
+	if redactRows {
+		rawKey = redact.SQL("raw")
+	}
+	if _, err := db.Exec(`CREATE OR REPLACE TEMP TABLE dup AS
+		SELECT fname, rn FROM (
+			SELECT filename AS fname, file_row_number AS rn,
+				row_number() OVER (PARTITION BY source, line_no, md5(` + rawKey + `) ORDER BY filename, file_row_number) AS k
+			FROM ` + src + `
+		) WHERE k > 1`); err != nil {
+		return 0, fmt.Errorf("compact %s: find repeats: %w", d, err)
+	}
+	var dups int64
+	if err := db.QueryRow("SELECT count(*) FROM dup").Scan(&dups); err != nil {
+		return 0, err
+	}
+	var cols []string
+	for _, c := range strings.Split(columnNames(), ", ") {
+		e := "r." + c
+		if redactRows && (c == "text" || c == "raw") {
+			e = redact.SQL(e) + " AS " + c
+		}
+		cols = append(cols, e)
+	}
+	body := fmt.Sprintf("SELECT %s FROM %s r", strings.Join(cols, ", "), src)
+	if dups > 0 {
+		body += " ANTI JOIN dup ON r.filename = dup.fname AND r.file_row_number = dup.rn"
+	}
+	now := time.Now().UTC()
+	out := filepath.Join(d, fmt.Sprintf("compact-%s-%06d.parquet", now.Format("20060102T150405"), now.Nanosecond()/1000))
+	tmp := out + ".tmp"
+	if _, err := db.Exec(fmt.Sprintf("COPY (%s) TO %s (%s)", body, Quote(tmp), ParquetOptions)); err != nil {
+		os.Remove(tmp)
+		return 0, fmt.Errorf("compact %s: %w", d, err)
+	}
+	// Record the merged files before removing them: push and local copies delete only
+	// files listed here, so a lost or moved store never deletes the remote copy.
+	var names []string
+	for _, p := range parts {
+		names = append(names, filepath.Base(p))
+	}
+	if err := addSuperseded(d, names); err != nil {
+		os.Remove(tmp)
+		return 0, err
+	}
+	if err := os.Rename(tmp, out); err != nil {
+		return 0, err
+	}
+	for _, p := range parts {
+		if p != out {
+			os.Remove(p)
+		}
+	}
+	return dups, nil
 }
 
 // SupersededFile lists, per partition folder, the files compaction merged away.

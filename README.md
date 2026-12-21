@@ -7,8 +7,11 @@ write, and appends each new line to a local Parquet store. A scheduled `agentlog
 S3-compatible bucket (Cloudflare R2, AWS S3, MinIO) so that each machine has the sessions of all the others.
 Agents query the store through an MCP server or a skill.
 
-- **Lossless.** Each event keeps the exact original line in `raw`, plus parsed columns (time, role, model,
+- **Lossless.** Each event keeps the original line in `raw`, plus parsed columns (time, role, model,
   tool, project, branch, tokens, text).
+- **Secrets redacted.** API keys and tokens in known formats (Anthropic, OpenAI, GitHub, AWS, Google, Slack, Stripe,
+  npm, Hugging Face, JWTs, `Authorization: Bearer` headers, private keys) are replaced with `[REDACTED:<kind>]` before
+  anything is stored or uploaded. This is the one change made to `raw`. See [Redaction](#redaction).
 - **Incremental.** Only new lines are read. A normal run takes well under a second.
 - **Multi-machine.** Each machine writes only its own `machine=<name>` folders, so machines never conflict.
 - **Read-only for agents.** The MCP tools and `agentlog sql` accept only SELECT statements. They run in a DuckDB sandbox that can read the store and nothing else.
@@ -95,7 +98,7 @@ Tools:
 | `session` | One conversation, paged. A 6-character session id prefix is enough. |
 | `sessions` | Recent sessions with title, folder, branch and first prompt, or the sessions that match a query. |
 | `stats` | Events, sessions and tokens by agent, machine, model, month, day, project or branch. |
-| `sql` | One read-only DuckDB SELECT over every stored event, including the raw line. |
+| `sql` | One read-only DuckDB SELECT over every stored event (view `t`, or `t_raw` with the raw line). |
 
 Every tool accepts filters by agent, machine, project, branch and time, such as `since: "7d"`. Every response has a hard
 size limit and tells the agent how to page.
@@ -127,7 +130,8 @@ Most searches answer in 1–20 ms; a word in 70,000 messages takes about 300 ms.
 `[search] index = false`; search then scans the store (seconds).
 
 View `t` has these columns: `agent, machine, month, session_id, is_subagent, ts, type, role, model, tool, cwd, git_branch,
-input_tokens, output_tokens, cache_read_tokens, text, source, line_no, raw`.
+input_tokens, output_tokens, cache_read_tokens, text, source, line_no`. View `t_raw` adds `raw`, the source line as JSON.
+`raw` is most of the store's bytes, so it is kept out of `t`: `SELECT *` stays cheap, and only queries that need it read it.
 
 The store is plain Hive-partitioned Parquet, so DuckDB, Polars, pandas or Spark can read it directly:
 
@@ -142,8 +146,9 @@ SELECT * FROM read_parquet('~/.agentlog/store/**/*.parquet', hive_partitioning =
 ```
 
 - `sync` merges the part files of each finished month into one compact file.
-- `push` uploads this machine's folders and deletes remote files that no longer exist locally. Before deleting, it copies
-  them to `.trash/<date>/` in the bucket.
+- `push` uploads this machine's folders. It removes a remote file only when compaction or redaction replaced it (listed in
+  the folder's `.superseded` file), and moves it to `.trash/<date>/` in the bucket first. A file that is only missing
+  locally is kept, and `pull` restores it. `agentlog trash` lists the trash; `agentlog trash empty` deletes it.
 - `pull` downloads the folders of the other machines.
 
 ## Configuration
@@ -169,7 +174,24 @@ env_file = "~/.config/agentlog/s3.env"
 
 [local]
 copy_to = ["/Volumes/Backup/agentlog"]
+
+[redact]
+# off = true          # store text exactly as the agents wrote it
+patterns = []         # extra RE2 patterns to redact, such as "corp-[0-9a-f]{32}"
 ```
+
+### Redaction
+
+Secrets are redacted when a line is stored, so they never reach the store, the bucket, the local copies or the
+search index. Run `agentlog redact --check` to count the stored rows that still hold secrets, per machine and kind.
+
+When the rules change (a new agentlog version, or new `patterns`), the next `sync` rewrites this machine's store files
+that hold secrets, and push replaces them in the bucket. Each machine rewrites its own files, so run the new version on
+every machine. The replaced files go to `.trash/` in the bucket: run `agentlog trash empty` after the rewrite to
+delete those copies for good.
+
+Redaction covers the store only. The agents' own transcript files (such as `~/.claude/projects`) and any other backups
+keep the original text.
 
 ## Install
 

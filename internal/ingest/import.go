@@ -11,6 +11,7 @@ import (
 
 	"github.com/spa5k/agentlog/internal/config"
 	"github.com/spa5k/agentlog/internal/extract"
+	"github.com/spa5k/agentlog/internal/redact"
 	"github.com/spa5k/agentlog/internal/sources"
 	"github.com/spa5k/agentlog/internal/store"
 	"github.com/tidwall/gjson"
@@ -88,6 +89,8 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 		ctxs := map[string]extract.Ctx{}
 		err := im.Run(home, have, func(ev sources.Event) error {
 			r := ev.Row
+			// The store holds redacted lines, so compare the redacted form.
+			r.Raw = redact.String(r.Raw)
 			k := rawKey(r.Raw)
 			if _, dup := haveRaw[k]; dup {
 				st.Skipped++

@@ -27,7 +27,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "5"
+const version = "6" // 6: rebuilt once so text from before redaction is gone
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -65,7 +65,8 @@ func open(path string, readOnly bool) (*sql.DB, error) {
 	if readOnly {
 		dsn += "&mode=ro"
 	} else {
-		dsn += "&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-100000)"
+		// secure_delete overwrites deleted text, so text of replaced files does not linger.
+		dsn += "&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-100000)&_pragma=secure_delete(ON)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
