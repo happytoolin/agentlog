@@ -249,6 +249,10 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		}
 		removeDB(p)
 	}
+	// The index holds trace text: keep it private like the store.
+	for _, s := range []string{"", "-wal", "-shm"} {
+		os.Chmod(final+s, 0o600)
+	}
 	st.Took = time.Since(start)
 	return st, nil
 }
