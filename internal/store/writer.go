@@ -292,11 +292,14 @@ func addSuperseded(dir string, names []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.WriteString(strings.Join(names, "\n") + "\n"); err != nil {
-		f.Close()
-		return err
+	_, err = f.WriteString(strings.Join(names, "\n") + "\n")
+	if err == nil {
+		err = f.Sync()
 	}
-	return f.Sync()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // Superseded reports whether compaction merged away the store file at rel
