@@ -7,7 +7,8 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS is built and checked locally: scripts/release-darwin.sh
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       # actions/checkout cannot fetch SHA-256 repositories yet.

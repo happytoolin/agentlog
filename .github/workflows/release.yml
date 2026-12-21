@@ -7,11 +7,10 @@ permissions:
 jobs:
   build:
     # DuckDB needs cgo, so each target builds on its own native runner.
+    # macOS archives are built locally and added by scripts/release-darwin.sh.
     strategy:
       matrix:
         include:
-          - { os: macos-latest, goos: darwin, goarch: arm64 }
-          - { os: macos-13, goos: darwin, goarch: amd64 }
           - { os: ubuntu-latest, goos: linux, goarch: amd64 }
           - { os: ubuntu-24.04-arm, goos: linux, goarch: arm64 }
           - { os: windows-latest, goos: windows, goarch: amd64 }

@@ -145,8 +145,8 @@ copy_to = ["/Volumes/Backup/agentlog"]
 
 ## Install
 
-DuckDB is linked in with cgo, so release builds are made on native runners for macOS (arm64, amd64), Linux (amd64,
-arm64) and Windows (amd64).
+DuckDB is linked in with cgo. The release workflow builds Linux (amd64, arm64) and Windows (amd64) on
+GitHub runners. The macOS archives (arm64, amd64) are built on a Mac with `scripts/release-darwin.sh <tag>`.
 
 - Releases: download the archive for your OS from [Releases](https://github.com/spa5k/agentlog/releases) and put
   `agentlog` on your `PATH`.
