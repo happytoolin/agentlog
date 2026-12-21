@@ -68,6 +68,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	store.TempDir = filepath.Join(config.StateDir(), "tmp")
 	sources.SetStateDir(config.StateDir())
 	cmd, args := os.Args[1], os.Args[2:]
 	var err error
@@ -212,10 +213,11 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	if push {
 		st, err := cl.Push(ctx, c.StoreDir(), c.Machine)
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("push: %w", err))
 		}
 		if !quiet || st.Uploaded+st.Deleted > 0 {
 			fmt.Printf("%s push: %d files uploaded (%.1f MiB), %d moved to trash\n", stamp(), st.Uploaded, float64(st.Bytes)/(1<<20), st.Deleted)
@@ -224,13 +226,16 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 	if pull && c.S3.Pull {
 		st, err := cl.Pull(ctx, c.StoreDir(), c.Machine)
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("pull: %w", err))
 		}
 		if !quiet || st.Downloaded+st.Deleted > 0 {
 			fmt.Printf("%s pull: %d files downloaded (%.1f MiB), %d removed\n", stamp(), st.Downloaded, float64(st.Bytes)/(1<<20), st.Deleted)
 		}
+		if st.Restored > 0 {
+			fmt.Printf("%s pull: restored %d of this machine's files that were missing from the local store\n", stamp(), st.Restored)
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func cmdSync(ctx context.Context, args []string) error {
@@ -239,28 +244,34 @@ func cmdSync(ctx context.Context, args []string) error {
 	fs.Parse(args)
 	return withConfig(func(c *config.Config) error {
 		return locked(func() error {
+			// Ingest must succeed: later steps depend on it. After that, one failing step
+			// (an offline bucket, an unmounted backup drive) does not stop the others.
 			if err := doIngest(c, *quiet); err != nil {
 				return err
 			}
+			var errs []error
 			if err := doCompact(c, nil, true); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 			if err := doS3(ctx, c, true, true, *quiet); err != nil {
-				return err
+				errs = append(errs, fmt.Errorf("s3: %w", err))
 			}
 			for _, dst := range c.Local.CopyTo {
-				n, rm, err := localcopy.Mirror(c.StoreDir(), config.Expand(dst))
+				n, rm, err := localcopy.Mirror(c.StoreDir(), config.Expand(dst), c.Machine)
 				if err != nil {
-					return fmt.Errorf("local copy to %s: %w", dst, err)
+					errs = append(errs, fmt.Errorf("local copy to %s: %w", dst, err))
+					continue
 				}
 				if !*quiet || n+rm > 0 {
 					fmt.Printf("%s local copy %s: %d copied, %d removed\n", stamp(), dst, n, rm)
 				}
 			}
 			if !c.SearchIndexDisabled() {
-				return doIndex(ctx, c, false, *quiet)
+				if err := doIndex(ctx, c, false, *quiet); err != nil {
+					errs = append(errs, err)
+				}
 			}
-			return nil
+			return errors.Join(errs...)
 		})
 	})
 }

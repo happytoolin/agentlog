@@ -7,15 +7,22 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/spa5k/agentlog/internal/store"
 )
 
-// Mirror copies new or changed Parquet files from src to dst and removes files in dst
-// that are gone from src. It only touches agent=*/machine=*/month=*/*.parquet.
-func Mirror(src, dst string) (copied, removed int, err error) {
+// Mirror copies new or changed Parquet files from src to dst. It removes a file from dst
+// only when src shows it is obsolete: for this machine's partitions, when compaction
+// recorded it as merged; for other machines, when src has files of that machine but not
+// this one (it was merged on its own machine and pulled away). A lost or empty src, or a
+// folder shared with other machines' backups, never loses data. It only touches
+// agent=*/machine=*/month=*/*.parquet.
+func Mirror(src, dst, machine string) (copied, removed int, err error) {
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return 0, 0, err
 	}
-	want := map[string]os.FileInfo{}
+	want := map[string]bool{}
+	machines := map[string]bool{}
 	files, _ := filepath.Glob(filepath.Join(src, "agent=*", "machine=*", "month=*", "*.parquet"))
 	for _, f := range files {
 		fi, err := os.Stat(f)
@@ -23,8 +30,10 @@ func Mirror(src, dst string) (copied, removed int, err error) {
 			return copied, removed, err
 		}
 		rel, _ := filepath.Rel(src, f)
-		want[rel] = fi
-		d := filepath.Join(dst, rel)
+		rel = filepath.ToSlash(rel)
+		want[rel] = true
+		machines[machineOf(rel)] = true
+		d := filepath.Join(dst, filepath.FromSlash(rel))
 		if di, err := os.Stat(d); err == nil && di.Size() == fi.Size() {
 			continue
 		}
@@ -33,16 +42,32 @@ func Mirror(src, dst string) (copied, removed int, err error) {
 		}
 		copied++
 	}
+	sup := store.NewSuperseded(src)
 	have, _ := filepath.Glob(filepath.Join(dst, "agent=*", "machine=*", "month=*", "*.parquet"))
 	for _, f := range have {
 		rel, _ := filepath.Rel(dst, f)
-		if _, ok := want[rel]; !ok && strings.HasSuffix(f, ".parquet") {
-			if os.Remove(f) == nil {
-				removed++
-			}
+		rel = filepath.ToSlash(rel)
+		if want[rel] {
+			continue
+		}
+		m := machineOf(rel)
+		obsolete := sup.Has(rel)
+		if !store.IsOwn(m, machine) {
+			obsolete = machines[m]
+		}
+		if obsolete && os.Remove(f) == nil {
+			removed++
 		}
 	}
 	return copied, removed, nil
+}
+
+func machineOf(rel string) string {
+	parts := strings.Split(rel, "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	return strings.TrimPrefix(parts[1], "machine=")
 }
 
 func copyFile(src, dst string) error {

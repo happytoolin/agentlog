@@ -8,7 +8,6 @@ package s3sync
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -132,7 +131,7 @@ func machineOf(key string) string {
 }
 
 // Stats counts what a sync did.
-type Stats struct{ Uploaded, Downloaded, Deleted, Bytes int64 }
+type Stats struct{ Uploaded, Downloaded, Deleted, Restored, Bytes int64 }
 
 // Push uploads this machine's files that are missing or differ on the bucket, and
 // removes this machine's remote files that no longer exist locally.
@@ -140,9 +139,6 @@ func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) 
 	local, err := localFiles(root, func(m string) bool { return store.IsOwn(m, machine) })
 	if err != nil {
 		return Stats{}, err
-	}
-	if len(local) == 0 {
-		return Stats{}, errors.New("push: no local data for this machine; refusing to sync (it would delete the remote copy)")
 	}
 	remote, err := c.List(ctx)
 	if err != nil {
@@ -172,10 +168,12 @@ func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) 
 	if err != nil {
 		return st, err
 	}
-	// Remote files of this machine that are gone locally (merged by compaction).
+	// Remote files of this machine that compaction merged into another file. Files that are
+	// only missing locally (a lost, moved or unmounted store) are kept: pull restores them.
+	sup := store.NewSuperseded(root)
 	trash := c.prefix + ".trash/" + time.Now().UTC().Format("2006-01-02") + "/"
 	for k := range remote {
-		if _, ok := local[k]; ok || !store.IsOwn(machineOf(k), machine) {
+		if _, ok := local[k]; ok || !store.IsOwn(machineOf(k), machine) || !sup.Has(k) {
 			continue
 		}
 		src := c.bucket + "/" + c.prefix + k
@@ -193,7 +191,9 @@ func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) 
 }
 
 // Pull downloads the other machines' files that are missing or differ locally, and
-// removes local copies of other machines' files that are gone remotely.
+// removes local copies of other machines' files that are gone remotely. It also restores
+// this machine's own files that are on the bucket but missing locally and were not merged
+// by compaction (for example after the store folder was lost).
 func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) {
 	remote, err := c.List(ctx)
 	if err != nil {
@@ -203,10 +203,15 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 	if err != nil {
 		return Stats{}, err
 	}
+	sup := store.NewSuperseded(root)
 	var st Stats
 	var todo []string
 	for k, r := range remote {
 		if store.IsOwn(machineOf(k), machine) {
+			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(k))); os.IsNotExist(err) && !sup.Has(k) {
+				todo = append(todo, k)
+				st.Restored++
+			}
 			continue
 		}
 		if size, ok := local[k]; !ok || size != r.Size {

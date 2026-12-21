@@ -17,7 +17,7 @@ import (
 )
 
 // ParquetOptions are used for every file agentlog writes.
-const ParquetOptions = "FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 9, ROW_GROUP_SIZE 50000"
+const ParquetOptions = "FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 9, ROW_GROUP_SIZE 10000"
 
 // Partition is one folder of the store.
 type Partition struct{ Agent, Machine, Month string }
@@ -52,14 +52,19 @@ func NewWriter(root, runID string) (*Writer, error) {
 	if w.conn, err = db.Conn(ctx); err != nil {
 		return nil, err
 	}
-	if _, err = w.conn.ExecContext(ctx, "SET preserve_insertion_order=true; CREATE TABLE buf (month VARCHAR, "+trace.Columns+")"); err != nil {
-		return nil, err
+	for _, q := range append(Limits(WriterLimits), "SET preserve_insertion_order=true", bufTable) {
+		if _, err = w.conn.ExecContext(ctx, q); err != nil {
+			w.Close()
+			return nil, err
+		}
 	}
 	if err := w.openAppender(); err != nil {
 		return nil, err
 	}
 	return w, nil
 }
+
+const bufTable = "CREATE TABLE buf (month VARCHAR, " + trace.Columns + ")"
 
 func (w *Writer) openAppender() error {
 	return w.conn.Raw(func(c any) error {
@@ -130,7 +135,11 @@ func (w *Writer) Flush() error {
 		return err
 	}
 	w.Rows += n
-	if _, err := w.conn.ExecContext(ctx, "DELETE FROM buf"); err != nil {
+	// Drop and recreate: DELETE keeps the table's memory, so it grew with every flush.
+	if _, err := w.conn.ExecContext(ctx, "DROP TABLE buf"); err != nil {
+		return err
+	}
+	if _, err := w.conn.ExecContext(ctx, bufTable); err != nil {
 		return err
 	}
 	w.sizes, w.total = map[Partition]int{}, 0
@@ -192,16 +201,21 @@ func OwnDirs(root, machine string) []string {
 // IsOwn reports whether partition machine m is written by this machine.
 func IsOwn(m, machine string) bool { return m == machine || strings.HasPrefix(m, machine+".") }
 
-// Compact merges each listed partition folder that holds more than one file into one file
-// sorted by session and time, dropping exact repeats.
+// Compact merges each listed partition folder that holds more than one file into one file,
+// dropping exact repeats (the same source line stored twice). It streams: duplicates are
+// found from small columns (source, line, a hash of raw), and the rows are copied in file
+// order, so memory does not grow with the size of a month.
 func Compact(dirs []string, logf func(string, ...any)) error {
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	if _, err := db.Exec("SET preserve_insertion_order=false"); err != nil {
-		return err
+	db.SetMaxOpenConns(1)
+	for _, q := range append(Limits(CompactLimits), "SET preserve_insertion_order=true") {
+		if _, err := db.Exec(q); err != nil {
+			return err
+		}
 	}
 	for _, d := range dirs {
 		parts, _ := filepath.Glob(filepath.Join(d, "*.parquet"))
@@ -213,24 +227,106 @@ func Compact(dirs []string, logf func(string, ...any)) error {
 		for i, p := range parts {
 			quoted[i] = Quote(filepath.ToSlash(p))
 		}
-		out := filepath.Join(d, "compact-"+time.Now().UTC().Format("20060102T150405")+".parquet")
+		src := fmt.Sprintf("read_parquet([%s], hive_partitioning=false, union_by_name=true, filename=true, file_row_number=true)",
+			strings.Join(quoted, ", "))
+		if _, err := db.Exec(`CREATE OR REPLACE TEMP TABLE dup AS
+			SELECT fname, rn FROM (
+				SELECT filename AS fname, file_row_number AS rn,
+					row_number() OVER (PARTITION BY source, line_no, md5(raw) ORDER BY filename, file_row_number) AS k
+				FROM ` + src + `
+			) WHERE k > 1`); err != nil {
+			return fmt.Errorf("compact %s: find repeats: %w", d, err)
+		}
+		var dups int64
+		if err := db.QueryRow("SELECT count(*) FROM dup").Scan(&dups); err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		out := filepath.Join(d, fmt.Sprintf("compact-%s-%06d.parquet", now.Format("20060102T150405"), now.Nanosecond()/1000))
 		tmp := out + ".tmp"
-		q := fmt.Sprintf(`COPY (
-			SELECT DISTINCT ON (source, line_no, md5(raw)) %s
-			FROM read_parquet([%s], hive_partitioning=false, union_by_name=true)
-			ORDER BY session_id, ts NULLS LAST, source, line_no
-		) TO %s (%s)`, columnNames(), strings.Join(quoted, ", "), Quote(tmp), ParquetOptions)
-		if _, err := db.Exec(q); err != nil {
+		body := fmt.Sprintf("SELECT %s FROM %s", columnNames(), src)
+		if dups > 0 {
+			body = fmt.Sprintf("SELECT %s FROM %s r ANTI JOIN dup ON r.filename = dup.fname AND r.file_row_number = dup.rn",
+				prefixed("r.", columnNames()), src)
+		}
+		if _, err := db.Exec(fmt.Sprintf("COPY (%s) TO %s (%s)", body, Quote(tmp), ParquetOptions)); err != nil {
 			os.Remove(tmp)
 			return fmt.Errorf("compact %s: %w", d, err)
+		}
+		// Record the merged files before removing them: push and local copies delete only
+		// files listed here, so a lost or moved store never deletes the remote copy.
+		var names []string
+		for _, p := range parts {
+			names = append(names, filepath.Base(p))
+		}
+		if err := addSuperseded(d, names); err != nil {
+			os.Remove(tmp)
+			return err
 		}
 		if err := os.Rename(tmp, out); err != nil {
 			return err
 		}
 		for _, p := range parts {
-			os.Remove(p)
+			if p != out {
+				os.Remove(p)
+			}
 		}
-		logf("compact: %s %d files -> 1", d, len(parts))
+		logf("compact: %s %d files -> 1 (%d repeats dropped)", d, len(parts), dups)
 	}
 	return nil
+}
+
+func prefixed(prefix, cols string) string {
+	var out []string
+	for _, c := range strings.Split(cols, ", ") {
+		out = append(out, prefix+c)
+	}
+	return strings.Join(out, ", ")
+}
+
+// SupersededFile lists, per partition folder, the files compaction merged away.
+const SupersededFile = ".superseded"
+
+func addSuperseded(dir string, names []string) error {
+	f, err := os.OpenFile(filepath.Join(dir, SupersededFile), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(strings.Join(names, "\n") + "\n"); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Sync()
+}
+
+// Superseded reports whether compaction merged away the store file at rel
+// (agent=…/machine=…/month=…/name.parquet, forward slashes) in the store at root.
+type Superseded struct {
+	root  string
+	cache map[string]map[string]bool
+}
+
+func NewSuperseded(root string) *Superseded {
+	return &Superseded{root: root, cache: map[string]map[string]bool{}}
+}
+
+func (s *Superseded) Has(rel string) bool {
+	i := strings.LastIndexByte(rel, '/')
+	if i < 0 {
+		return false
+	}
+	dir, name := rel[:i], rel[i+1:]
+	m, ok := s.cache[dir]
+	if !ok {
+		m = map[string]bool{}
+		if b, err := os.ReadFile(filepath.Join(s.root, filepath.FromSlash(dir), SupersededFile)); err == nil {
+			for _, l := range strings.Split(string(b), "\n") {
+				if l = strings.TrimSpace(l); l != "" {
+					m[l] = true
+				}
+			}
+		}
+		s.cache[dir] = m
+	}
+	return m[name]
 }

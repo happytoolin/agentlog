@@ -2,6 +2,7 @@
 package sources
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"os"
@@ -164,100 +165,129 @@ type Line struct {
 	Data []byte
 }
 
-// ReadNew returns the lines past the saved position and updates st.
-func ReadNew(path string, st *state.File) ([]Line, error) {
+// Scan streams the complete non-blank lines past the saved position to fn, keeping st
+// current as it goes: when fn runs, st already counts the line it is given, so st may be
+// saved from inside fn once the rows of every line so far are stored. Memory use does not
+// depend on the file size. A last line without a newline is left for the next run.
+func Scan(path string, st *state.File, fn func(Line) error) error {
 	if strings.HasSuffix(path, ".zst") {
-		return readZst(path, st)
+		return scanZst(path, st, fn)
 	}
 	fi, err := os.Stat(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	size := fi.Size()
-	samePath := st.Path == path
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
 	var off, skip int64
-	if samePath {
+	if st.Path == path {
 		off = st.Offset
 	} else {
 		skip = st.Lines // same key, new path (Codex archive or another Codex home)
 	}
-	if size < off { // the file was rewritten: read it again; compaction drops exact repeats
-		off, st.Lines = 0, 0
+	if off > fi.Size() || (off > 0 && !newlineAt(f, off-1)) {
+		// The file was rewritten (it shrank, or the saved position is no longer the end of a
+		// line): read it again from the start. Compaction drops the exact repeats.
+		off, skip, st.Lines = 0, 0, 0
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
 	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		return nil, err
+		return err
 	}
-	buf, err := io.ReadAll(f)
-	if err != nil {
-		return nil, err
-	}
-	end := bytes.LastIndexByte(buf, '\n')
-	if end < 0 {
-		return nil, nil
-	}
-	var n int64
+	n := int64(0)
 	if off > 0 {
 		n = st.Lines
 	}
-	var out []Line
-	for _, l := range bytes.Split(buf[:end], []byte{'\n'}) {
-		if len(bytes.TrimSpace(l)) == 0 {
-			continue
-		}
-		if n >= skip {
-			out = append(out, Line{n, l})
-		}
-		n++
-	}
-	st.Offset = off + int64(end) + 1
 	st.Path = path
-	st.Lines = max(n, st.Lines)
-	return out, nil
-}
-
-func readZst(path string, st *state.File) ([]Line, error) {
-	data, err := ReadZst(path)
-	if err != nil {
-		return nil, err
-	}
-	skip := st.Lines
-	var n int64
-	var out []Line
-	for _, l := range bytes.Split(data, []byte{'\n'}) {
-		if len(bytes.TrimSpace(l)) == 0 {
+	r := bufio.NewReaderSize(f, 1<<20)
+	pos := off
+	for {
+		b, err := r.ReadBytes('\n')
+		if err == io.EOF {
+			return nil // a partial last line is read again next time
+		}
+		if err != nil {
+			return err
+		}
+		pos += int64(len(b))
+		st.Offset = pos
+		if len(bytes.TrimSpace(b)) == 0 {
 			continue
 		}
-		if n >= skip {
-			out = append(out, Line{n, l})
-		}
+		no := n
 		n++
+		st.Lines = max(st.Lines, n)
+		if no >= skip {
+			if err := fn(Line{no, b[:len(b)-1]}); err != nil {
+				return err
+			}
+		}
 	}
-	st.Lines = max(skip, n)
-	return out, nil
 }
 
-// ReadZst decompresses a whole zstd file (all frames).
-func ReadZst(path string) ([]byte, error) {
+func newlineAt(f *os.File, at int64) bool {
+	b := make([]byte, 1)
+	_, err := f.ReadAt(b, at)
+	return err == nil && b[0] == '\n'
+}
+
+// scanZst streams a zstd file's lines; the saved position is the line count.
+func scanZst(path string, st *state.File, fn func(Line) error) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer f.Close()
-	d, err := zstd.NewReader(f, zstd.WithDecoderMaxMemory(8<<30))
+	d, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer d.Close()
-	return io.ReadAll(d)
+	skip := st.Lines
+	r := bufio.NewReaderSize(d, 1<<20)
+	var n int64
+	for {
+		b, err := r.ReadBytes('\n')
+		if err != nil && err != io.EOF {
+			return err
+		}
+		last := err == io.EOF
+		if last && len(b) == 0 {
+			return nil
+		}
+		// An archived file is complete, so its last line counts even without a newline.
+		b = bytes.TrimSuffix(b, []byte{'\n'})
+		if len(bytes.TrimSpace(b)) > 0 {
+			no := n
+			n++
+			if no >= skip {
+				st.Lines = max(st.Lines, n)
+				if err := fn(Line{no, b}); err != nil {
+					return err
+				}
+			}
+		}
+		if last {
+			return nil
+		}
+	}
 }
 
 // AllLines returns every complete non-blank line of a file (.zst or plain).
 func AllLines(path string) ([]Line, error) {
 	var st state.File
-	return ReadNew(path, &st)
+	var out []Line
+	err := Scan(path, &st, func(l Line) error { out = append(out, l); return nil })
+	return out, err
+}
+
+// CountLines counts a file's complete non-blank lines (for .zst, every line) without
+// holding the file in memory.
+func CountLines(path string) (int64, error) {
+	var st state.File
+	var n int64
+	err := Scan(path, &st, func(Line) error { n++; return nil })
+	return n, err
 }

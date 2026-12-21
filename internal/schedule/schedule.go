@@ -137,14 +137,15 @@ func installLaunchd(exe string, interval time.Duration, logDir string) (string, 
   <key>Label</key><string>%s</string>
   <key>ProgramArguments</key><array><string>%s</string><string>sync</string><string>--quiet</string></array>
   <key>StartInterval</key><integer>%d</integer>
-%s  <key>RunAtLoad</key><true/>
+%s  <key>WorkingDirectory</key><string>%s</string>
+  <key>RunAtLoad</key><true/>
   <key>LowPriorityIO</key><true/>
   <key>Nice</key><integer>10</integer>
   <key>StandardOutPath</key><string>%s</string>
   <key>StandardErrorPath</key><string>%s</string>
 </dict>
 </plist>
-`, label, xmlEscape(exe), int(interval.Seconds()), launchdEnv(), xmlEscape(filepath.Join(logDir, "sync.log")), xmlEscape(filepath.Join(logDir, "sync.log")))
+`, label, xmlEscape(exe), int(interval.Seconds()), launchdEnv(), xmlEscape(filepath.Dir(logDir)), xmlEscape(filepath.Join(logDir, "sync.log")), xmlEscape(filepath.Join(logDir, "sync.log")))
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return "", err
 	}
@@ -171,7 +172,7 @@ func installLinux(exe string, interval time.Duration, logDir string) (string, er
 			for _, e := range jobEnv() {
 				env += fmt.Sprintf("Environment=%q\n", e[0]+"="+e[1])
 			}
-			svc := fmt.Sprintf("[Unit]\nDescription=agentlog sync\n\n[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\n%sExecStart=%q sync --quiet\n", env, exe)
+			svc := fmt.Sprintf("[Unit]\nDescription=agentlog sync\n\n[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nWorkingDirectory=%s\n%sExecStart=%q sync --quiet\n", filepath.Dir(logDir), env, exe)
 			tmr := fmt.Sprintf("[Unit]\nDescription=agentlog sync every %s\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=%ds\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n", interval, int(interval.Seconds()))
 			if err := os.WriteFile(filepath.Join(d, "agentlog.service"), []byte(svc), 0o644); err != nil {
 				return "", err
@@ -197,7 +198,7 @@ func installLinux(exe string, interval time.Duration, logDir string) (string, er
 	for _, e := range jobEnv() {
 		env += e[0] + "=" + strconv.Quote(e[1]) + " "
 	}
-	line := fmt.Sprintf("%s %s%q sync --quiet >> %q 2>&1 # agentlog sync\n", spec, env, exe, filepath.Join(logDir, "sync.log"))
+	line := fmt.Sprintf("%s cd %q && %s%q sync --quiet >> %q 2>&1 # agentlog sync\n", spec, filepath.Dir(logDir), env, exe, filepath.Join(logDir, "sync.log"))
 	cmd := exec.Command("crontab", "-")
 	cmd.Stdin = strings.NewReader(crontab() + line)
 	if out, err := cmd.CombinedOutput(); err != nil {

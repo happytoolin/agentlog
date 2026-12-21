@@ -229,11 +229,26 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 		w += " AND s.session = ?"
 		args = append(args, id)
 	}
-	q := fmt.Sprintf(`SELECT d.id, d.text_id, d.kind, s.agent, s.machine, s.session, d.ts, coalesce(d.role, ''), coalesce(d.tool, ''),
-		p.path, d.line, coalesce(s.title, ''), bm25(fts)
-		FROM fts JOIN docs d ON d.text_id = fts.rowid JOIN ses s ON s.id = d.sid JOIN srcs p ON p.id = d.src
+	from := fmt.Sprintf(`FROM fts JOIN docs d ON d.text_id = fts.rowid JOIN ses s ON s.id = d.sid JOIN srcs p ON p.id = d.src
 		WHERE fts MATCH ? AND %s AND %s`, kinds, w)
-	rows, err := db.QueryContext(ctx, q, append([]any{match}, args...)...)
+	qargs := append([]any{match}, args...)
+	// Rank only the best candidates in Go; a common word can match millions of events.
+	limit := o.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	candidates := max(2000, limit*max(1, o.PerSession)*40)
+	order := "bm25(fts)"
+	if o.Sort == "recent" {
+		order = "d.ts DESC"
+	}
+	q := `SELECT d.id, d.text_id, d.kind, s.agent, s.machine, s.session, d.ts, coalesce(d.role, ''), coalesce(d.tool, ''),
+		p.path, d.line, coalesce(s.title, ''), bm25(fts) ` + from + ` ORDER BY ` + order + ` LIMIT ` + strconv.Itoa(candidates)
+	var total, sessionCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*), count(DISTINCT d.sid) `+from, qargs...).Scan(&total, &sessionCount); err != nil {
+		return nil, fmt.Errorf("search: %w", err)
+	}
+	rows, err := db.QueryContext(ctx, q, qargs...)
 	if err != nil {
 		return nil, fmt.Errorf("search: %w", err)
 	}
@@ -253,11 +268,6 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	total := len(all)
-	sessions := map[string]bool{}
-	for _, h := range all {
-		sessions[h.agent+"|"+h.machine+"|"+h.sess] = true
-	}
 	all = dedupeTexts(all)
 	sort.SliceStable(all, func(i, j int) bool {
 		if o.Sort == "recent" {
@@ -266,10 +276,6 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 		return all[i].score > all[j].score
 	})
 	all = capPerSession(all, o.PerSession)
-	limit := o.Limit
-	if limit <= 0 {
-		limit = 20
-	}
 	more := len(all) > limit
 	if more {
 		all = all[:limit]
@@ -287,7 +293,7 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 		res.Rows = append(res.Rows, []any{fmtTS(h.ts), h.agent, h.machine, h.sess, title, h.hits, role, ref(h.source, h.line), snip})
 	}
 	res.Truncated = more
-	res.Note = fmt.Sprintf("%d matching events in %d sessions", total, len(sessions))
+	res.Note = fmt.Sprintf("%d matching events in %d sessions", total, sessionCount)
 	if !o.Tools {
 		res.Note += " (messages and summaries; set include_tools for tool calls and output)"
 	}

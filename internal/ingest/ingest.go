@@ -18,7 +18,7 @@ import (
 )
 
 // FlushBytes is the buffered size at which rows are written to Parquet.
-const FlushBytes = 96 << 20
+var FlushBytes = 96 << 20
 
 // Roots are this machine's home folder plus one root per subfolder of each root_dirs
 // entry (stored as machine "<machine>.<subfolder>").
@@ -58,8 +58,24 @@ func Run(c *config.Config, extraHomes map[string][]string) (Result, error) {
 	}
 	defer w.Close()
 	res := Result{}
+	// Save progress only together with the data it describes: flush, then save the state.
+	var flushErr error
+	flush := func() error {
+		if err := w.Flush(); err != nil {
+			flushErr = err
+			return err
+		}
+		if err := st.Save(); err != nil {
+			flushErr = err
+			return err
+		}
+		return nil
+	}
 	for _, f := range sources.Find(Roots(c), c.Sources, extraHomes) {
-		n, err := File(w, st, f)
+		n, err := File(w, st, f, flush)
+		if flushErr != nil {
+			return res, flushErr // never save state for rows that were not written
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "skip %s: %v\n", f.Path, err)
 			continue
@@ -67,12 +83,8 @@ func Run(c *config.Config, extraHomes map[string][]string) (Result, error) {
 		if n > 0 {
 			res.Files++
 		}
-		// Save progress only together with the data it describes.
 		if w.Buffered() >= FlushBytes {
-			if err := w.Flush(); err != nil {
-				return res, err
-			}
-			if err := st.Save(); err != nil {
+			if err := flush(); err != nil {
 				return res, err
 			}
 		}
@@ -87,43 +99,42 @@ func Run(c *config.Config, extraHomes map[string][]string) (Result, error) {
 	return res, nil
 }
 
-// File ingests the new lines of one file and returns how many rows it added.
-func File(w *store.Writer, st *state.State, f sources.File) (int, error) {
+// File ingests the new lines of one file and returns how many rows it added. flush, when
+// set, is called whenever the writer's buffer is full, so a large file does not have to
+// fit in memory; the file's state is updated first, so the saved state matches the data.
+// When File fails, the file's state is left as it was at the last flush.
+func File(w *store.Writer, st *state.State, f sources.File, flush func() error) (int, error) {
 	fi, err := os.Stat(f.Path)
 	if err != nil {
 		return 0, err
 	}
 	key := f.Key()
-	fs := st.Files[key]
-	if fs == nil {
-		fs = &state.File{}
-		st.Files[key] = fs
+	saved := st.Files[key]
+	if saved == nil {
+		saved = &state.File{}
 	}
 	sig := []int64{fi.Size(), fi.ModTime().Unix()}
-	if equal(fs.Sig, sig) {
+	if equal(saved.Sig, sig) {
 		return 0, nil
 	}
 	zst := strings.HasSuffix(f.Path, ".zst")
-	if zst && fs.Lines > 0 && equal(fs.ZstSig, sig) {
+	if zst && saved.Lines > 0 && equal(saved.ZstSig, sig) {
 		return 0, nil
 	}
-	if fs.Ctx == nil {
-		fs.Ctx = map[string]any{}
+	cur := *saved // work on a copy; commit it only with the rows it describes
+	cur.Ctx = map[string]any{}
+	for k, v := range saved.Ctx {
+		cur.Ctx[k] = v
 	}
-	ctx := extract.Ctx(fs.Ctx)
-	if f.Agent != "claude" || ctx.Str("session_id") == "" {
-		if ctx.Str("session_id") == "" {
-			ctx["session_id"] = extract.SessionFromName(filepath.Base(f.Path))
-		}
-	}
-	lines, err := sources.ReadNew(f.Path, fs)
-	if err != nil {
-		return 0, err
+	ctx := extract.Ctx(cur.Ctx)
+	if ctx.Str("session_id") == "" {
+		ctx["session_id"] = extract.SessionFromName(filepath.Base(f.Path))
 	}
 	isSub := strings.Contains(filepath.ToSlash(f.Path), "/subagents/")
 	rel := f.Rel()
 	fallback := fi.ModTime().UTC().Format("2006-01")
-	for _, l := range lines {
+	n := 0
+	err = sources.Scan(f.Path, &cur, func(l sources.Line) error {
 		raw := extract.Line(l.Data)
 		row := trace.Row{Agent: f.Agent, Machine: f.Machine, Source: rel, LineNo: l.No, Raw: raw}
 		j := gjson.Parse(raw)
@@ -148,14 +159,34 @@ func File(w *store.Writer, st *state.State, f sources.File) (int, error) {
 		sub, _ := ctx["subagent"].(bool)
 		row.IsSubagent = isSub || sub
 		if err := w.Add(store.Partition{Agent: f.Agent, Machine: f.Machine, Month: month}, &row); err != nil {
-			return 0, err
+			return err
 		}
+		n++
+		if flush != nil && w.Buffered() >= FlushBytes {
+			snap := cur // Sig stays old: the file is not finished
+			snap.Ctx = copyCtx(cur.Ctx)
+			st.Files[key] = &snap
+			return flush()
+		}
+		return nil
+	})
+	if err != nil {
+		return n, err
 	}
-	fs.Sig = sig
+	cur.Sig = sig
 	if zst {
-		fs.ZstSig = sig
+		cur.ZstSig = sig
 	}
-	return len(lines), nil
+	st.Files[key] = &cur
+	return n, nil
+}
+
+func copyCtx(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 func equal(a, b []int64) bool {

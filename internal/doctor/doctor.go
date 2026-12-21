@@ -3,7 +3,6 @@
 package doctor
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -126,35 +125,14 @@ func key(machine, agent, source string) string {
 	return machine + "|" + agent + "|" + source
 }
 
-// countLines counts the complete non-blank lines, as ingest stores them.
+// countLines counts the lines ingest stores, streaming the file.
 func countLines(path string) (int64, time.Time, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return 0, time.Time{}, err
 	}
-	var data []byte
-	if strings.HasSuffix(path, ".zst") {
-		data, err = sources.ReadZst(path)
-		if err == nil && len(data) > 0 && data[len(data)-1] != '\n' {
-			data = append(data, '\n')
-		}
-	} else {
-		data, err = os.ReadFile(path)
-	}
-	if err != nil {
-		return 0, fi.ModTime(), err
-	}
-	end := bytes.LastIndexByte(data, '\n')
-	if end < 0 {
-		return 0, fi.ModTime(), nil
-	}
-	var n int64
-	for _, l := range bytes.Split(data[:end], []byte{'\n'}) {
-		if len(bytes.TrimSpace(l)) > 0 {
-			n++
-		}
-	}
-	return n, fi.ModTime(), nil
+	n, err := sources.CountLines(path)
+	return n, fi.ModTime(), err
 }
 
 func staleFiles(root string, in *index.Info) int {

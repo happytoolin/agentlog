@@ -31,13 +31,13 @@ func Open(root string) (*Query, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	stmts := []string{
+	stmts := append(Limits(QueryLimits),
 		fmt.Sprintf("CREATE VIEW t AS SELECT * FROM read_parquet(%s, hive_partitioning=true, union_by_name=true)", Quote(g)),
 		// Queries may only read the store: no other files, no network, no extensions.
 		fmt.Sprintf("SET allowed_directories=[%s]", Quote(filepath.ToSlash(root)+"/")),
 		"SET enable_external_access=false",
 		"SET lock_configuration=true",
-	}
+	)
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {
 			db.Close()
@@ -58,44 +58,52 @@ type Result struct {
 }
 
 // ErrNotReadOnly is returned for statements other than SELECT.
-var ErrNotReadOnly = errors.New("only SELECT statements are allowed")
+var ErrNotReadOnly = errors.New("only one SELECT statement is allowed")
 
 // Select runs one SELECT statement and returns at most maxRows rows. String values are
-// cut to maxCell characters.
+// cut to maxCell characters. The row limit is applied inside DuckDB, so a query without
+// LIMIT does not load its whole result.
 func (q *Query) Select(ctx context.Context, sqlText string, maxRows, maxCell int) (*Result, error) {
+	sqlText = strings.TrimRight(strings.TrimSpace(sqlText), "; \t\n")
 	conn, err := q.db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	var res *Result
-	err = conn.Raw(func(dc any) error {
-		c := dc.(*duckdb.Conn)
-		ds, err := c.PrepareContext(ctx, sqlText)
+	wrapped := fmt.Sprintf("SELECT * FROM (\n%s\n) AS q LIMIT %d", sqlText, maxRows+1)
+	// Both the query and the wrapped query must be exactly one SELECT. Conn.Prepare (unlike
+	// PrepareContext, which runs every statement but the last) refuses more than one.
+	for _, text := range []string{sqlText, wrapped} {
+		err = conn.Raw(func(dc any) error {
+			ds, err := dc.(*duckdb.Conn).Prepare(text)
+			if err != nil {
+				if strings.Contains(err.Error(), "PrepareContext") {
+					return ErrNotReadOnly
+				}
+				return err
+			}
+			st := ds.(*duckdb.Stmt)
+			defer st.Close()
+			typ, err := st.StatementType()
+			if err != nil {
+				return err
+			}
+			if typ != duckdb.STATEMENT_TYPE_SELECT {
+				return ErrNotReadOnly
+			}
+			return nil
+		})
 		if err != nil {
-			return err
+			return nil, err
 		}
-		st := ds.(*duckdb.Stmt)
-		defer st.Close()
-		typ, err := st.StatementType()
-		if err != nil {
-			return err
-		}
-		if typ != duckdb.STATEMENT_TYPE_SELECT {
-			return ErrNotReadOnly
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	rows, err := conn.QueryContext(ctx, sqlText)
+	rows, err := conn.QueryContext(ctx, wrapped)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	cols, _ := rows.Columns()
-	res = &Result{Columns: cols, Rows: [][]any{}}
+	res := &Result{Columns: cols, Rows: [][]any{}}
 	for rows.Next() {
 		if len(res.Rows) >= maxRows {
 			res.Truncated = true

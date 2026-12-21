@@ -207,7 +207,7 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		defer duck.Close()
 		duck.SetMaxOpenConns(1)
 		// Indexing runs in the background job: keep its memory and CPU use modest.
-		for _, q := range []string{"SET memory_limit='4GB'", "SET threads=2", "SET preserve_insertion_order=false"} {
+		for _, q := range append(store.Limits(store.IndexLimits), "SET preserve_insertion_order=false") {
 			if _, err := duck.Exec(q); err != nil {
 				return nil, err
 			}
@@ -321,6 +321,9 @@ func dropOrphans(db *sql.DB) error {
 }
 
 type sessionKey struct{ agent, machine, session string }
+
+// maxTextCache bounds the text-hash cache of one update (about 40 bytes per entry).
+const maxTextCache = 500_000
 
 // place is the latest folder and branch seen for a session during this update.
 type place struct {
@@ -496,6 +499,10 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 				w.nTexts++
 			} else if err != nil {
 				return err
+			}
+			if len(w.texts) >= maxTextCache {
+				// The UNIQUE(hash) lookup finds older texts; the cache only saves lookups.
+				clear(w.texts)
 			}
 			w.texts[h] = tid
 		}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -84,8 +85,14 @@ func Acquire(dir string) (*Lock, error) {
 		return nil, err
 	}
 	p := filepath.Join(dir, "lock")
-	if fi, err := os.Stat(p); err == nil && time.Since(fi.ModTime()) > 6*time.Hour {
-		os.Remove(p)
+	if b, err := os.ReadFile(p); err == nil {
+		// A lock whose process is gone was left by a crash; a lock older than 6 hours is
+		// treated the same where process checks are not available.
+		pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+		fi, _ := os.Stat(p)
+		if (pid > 0 && !processAlive(pid)) || (fi != nil && time.Since(fi.ModTime()) > 6*time.Hour) {
+			os.Remove(p)
+		}
 	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
