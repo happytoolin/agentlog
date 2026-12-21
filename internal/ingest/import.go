@@ -1,0 +1,138 @@
+package ingest
+
+import (
+	"crypto/md5"
+	"database/sql"
+	"encoding/binary"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/spa5k/agentlog/internal/config"
+	"github.com/spa5k/agentlog/internal/extract"
+	"github.com/spa5k/agentlog/internal/sources"
+	"github.com/spa5k/agentlog/internal/store"
+	"github.com/tidwall/gjson"
+)
+
+// rawKey is the first 64 bits of md5(raw); DuckDB computes the same value with
+// left(md5(raw), 16).
+func rawKey(raw string) uint64 {
+	h := md5.Sum([]byte(raw))
+	return binary.BigEndian.Uint64(h[:8])
+}
+
+// ImportStats is the result of one importer.
+type ImportStats struct {
+	Name           string
+	Added, Skipped int64
+}
+
+// Import runs one-time importers. A row is skipped when the same exact raw text is
+// already stored for this machine, so reruns and overlapping sources are safe.
+func Import(c *config.Config, names []string, logf func(string, ...any)) ([]ImportStats, error) {
+	if len(names) == 0 {
+		for _, im := range sources.Importers {
+			names = append(names, im.Name)
+		}
+	}
+	root := c.StoreDir()
+	haveRaw := map[uint64]struct{}{}
+	have := map[string]bool{}
+	g := store.Glob(root, c.Machine)
+	if store.HasFiles(g) {
+		db, err := sql.Open("duckdb", "")
+		if err != nil {
+			return nil, err
+		}
+		defer db.Close()
+		rows, err := db.Query(fmt.Sprintf("SELECT left(md5(raw), 16) FROM read_parquet(%s)", store.Quote(g)))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var h string
+			rows.Scan(&h)
+			var v uint64
+			fmt.Sscanf(h, "%016x", &v)
+			haveRaw[v] = struct{}{}
+		}
+		rows.Close()
+		rows, err = db.Query(fmt.Sprintf("SELECT DISTINCT session_id, source FROM read_parquet(%s)", store.Quote(g)))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var sid, src sql.NullString
+			rows.Scan(&sid, &src)
+			have[sid.String] = true
+			have[strings.SplitN(filepath.Base(strings.SplitN(src.String, "#", 2)[0]), ".", 2)[0]] = true
+		}
+		rows.Close()
+	}
+	logf("import: %d rows and %d session ids already stored", len(haveRaw), len(have))
+	w, err := store.NewWriter(root, "import-"+time.Now().UTC().Format("20060102T150405"))
+	if err != nil {
+		return nil, err
+	}
+	defer w.Close()
+	home := config.Home()
+	var out []ImportStats
+	for _, name := range names {
+		im, ok := sources.ImporterByName(name)
+		if !ok {
+			return out, fmt.Errorf("unknown importer %q (see `agentlog sources`)", name)
+		}
+		st := ImportStats{Name: name}
+		ctxs := map[string]extract.Ctx{}
+		err := im.Run(home, have, func(ev sources.Event) error {
+			r := ev.Row
+			k := rawKey(r.Raw)
+			if _, dup := haveRaw[k]; dup {
+				st.Skipped++
+				return nil
+			}
+			haveRaw[k] = struct{}{}
+			if ev.Parsed {
+				j := gjson.Parse(r.Raw)
+				if !gjson.Valid(r.Raw) {
+					j = gjson.Result{}
+				}
+				ctx := ctxs[r.Source]
+				if ctx == nil {
+					ctx = extract.Ctx{"session_id": r.SessionID}
+					ctxs[r.Source] = ctx
+				}
+				sub := r.IsSubagent
+				if extract.HasParser(r.Agent) {
+					extract.Event(r.Agent, j, ctx, &r)
+				} else {
+					extract.Generic(j, &r)
+				}
+				if s := ctx.Str("session_id"); s != "" {
+					r.SessionID = s
+				}
+				ctxSub, _ := ctx["subagent"].(bool)
+				r.IsSubagent = sub || ctxSub
+			}
+			r.Machine = c.Machine
+			month := r.Month("unknown")
+			have[r.SessionID] = true
+			if err := w.Add(store.Partition{Agent: r.Agent, Machine: c.Machine, Month: month}, &r); err != nil {
+				return err
+			}
+			st.Added++
+			if w.Buffered() >= FlushBytes {
+				return w.Flush()
+			}
+			return nil
+		})
+		if err != nil {
+			return out, fmt.Errorf("import %s: %w", name, err)
+		}
+		logf("import %s: %d new rows, %d already stored", name, st.Added, st.Skipped)
+		out = append(out, st)
+	}
+	return out, w.Flush()
+}

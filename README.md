@@ -1,0 +1,158 @@
+# agentlog
+
+Back up every AI coding agent session on every machine you use, and let your agents search them.
+
+agentlog reads the transcript files that Claude Code, Codex, Cursor, pi, Factory droid and VS Code Copilot
+write, and appends each new line to a local Parquet store. A scheduled `agentlog sync` keeps that store up to date. It can also push to an
+S3-compatible bucket (Cloudflare R2, AWS S3, MinIO) so that each machine has the sessions of all the others.
+Agents query the store through an MCP server or a skill.
+
+- **Lossless.** Each event keeps the exact original line in `raw`, plus parsed columns (time, role, model,
+  tool, project, branch, tokens, text).
+- **Incremental.** Only new lines are read. A normal run takes well under a second.
+- **Multi-machine.** Each machine writes only its own `machine=<name>` folders, so machines never conflict.
+- **Read-only for agents.** The MCP tools and `agentlog sql` accept only SELECT statements. They run in a DuckDB sandbox that can read the store and nothing else.
+
+## Set it up with your agent
+
+Install the binary (see [Install](#install)), then:
+
+```sh
+agentlog install-skill
+```
+
+Then ask your agent: *"set up agentlog"*. The `agentlog-setup` skill walks it through finding your agent data,
+choosing sources and how often to sync, choosing local backup folders, and setting up an optional S3 bucket. S3 keys
+go into a file you edit yourself, never into the chat. Your agent then schedules the job and registers the MCP server.
+
+## Set it up by hand
+
+```sh
+agentlog detect                       # what agent data is on this machine
+agentlog init --machine laptop --sources detected --interval 1h \
+  --copy-to /Volumes/Backup/agentlog  # optional extra local copy
+agentlog sync                         # first run reads everything
+agentlog schedule install             # launchd / systemd timer / cron / Task Scheduler
+agentlog import                       # optional: one-time import of older data (see `agentlog sources`)
+```
+
+With an S3 bucket (R2 shown):
+
+```sh
+mkdir -p ~/.config/agentlog
+cat > ~/.config/agentlog/s3.env <<'EOT'
+AGENTLOG_S3_ACCESS_KEY_ID=
+AGENTLOG_S3_SECRET_ACCESS_KEY=
+EOT
+chmod 600 ~/.config/agentlog/s3.env   # then fill in the keys in your editor
+
+agentlog init --machine laptop --s3 \
+  --s3-endpoint https://<account-id>.r2.cloudflarestorage.com \
+  --s3-bucket agent-traces --s3-env-file ~/.config/agentlog/s3.env
+```
+
+`init` checks the bucket by writing and then deleting a test object. Give every machine its own fixed `--machine` name,
+and point them all at the same bucket.
+
+## Sources
+
+| Source | Reads |
+|---|---|
+| `claude` | `~/.claude/projects/**/*.jsonl` (sessions and subagents) |
+| `codex` | `~/.codex/sessions`, `~/.codex/archived_sessions` (also `.zst`) |
+| `cursor` | `~/.cursor/projects/*/agent-transcripts` |
+| `pi` | `~/.pi/agent/sessions` |
+| `droid` | `~/.factory/sessions` |
+| `copilot` | VS Code `chatSessions` (macOS, Linux, Windows) |
+
+One-time importers (`agentlog import [name]`):
+- `files`: other Codex homes and restored transcript files.
+- `cursor-ide`: Cursor editor chats.
+- `opencode`, `goose`.
+- `codex-db`: Codex threads whose rollout files are gone.
+- `tracedecay`.
+
+Imports skip rows that are already in the store.
+
+`root_dirs` in the config adds extra home folders. Each subfolder is read as machine `<machine>.<subfolder>`. Use this
+for sandbox traces that you copy back from Daytona, E2B or containers.
+
+## Use it from agents
+
+MCP server (stdio):
+
+```sh
+claude mcp add --scope user agentlog -- agentlog mcp
+codex mcp add agentlog -- agentlog mcp
+```
+
+Tools: `search`, `sessions`, `session`, `stats`, `sql`. They all accept filters by agent, machine, project, branch and time,
+for example `since: "7d"`.
+
+The CLI offers the same queries:
+
+```sh
+agentlog search "duckdb appender" --since 30d
+agentlog sessions --project agentlog
+agentlog session <session-id>
+agentlog sql "SELECT model, sum(output_tokens) FROM t WHERE ts > now() - INTERVAL 7 DAY GROUP BY 1 ORDER BY 2 DESC"
+```
+
+View `t` has these columns: `agent, machine, month, session_id, is_subagent, ts, type, role, model, tool, cwd, git_branch,
+input_tokens, output_tokens, cache_read_tokens, text, source, line_no, raw`.
+
+The store is plain Hive-partitioned Parquet, so DuckDB, Polars, pandas or Spark can read it directly:
+
+```sql
+SELECT * FROM read_parquet('~/.agentlog/store/**/*.parquet', hive_partitioning = true, union_by_name = true);
+```
+
+## Store layout
+
+```
+<store>/agent=<agent>/machine=<machine>/month=<YYYY-MM>/part-*.parquet | compact-*.parquet
+```
+
+- `sync` merges the part files of each finished month into one compact file.
+- `push` uploads this machine's folders and deletes remote files that no longer exist locally. Before deleting, it copies
+  them to `.trash/<date>/` in the bucket.
+- `pull` downloads the folders of the other machines.
+
+## Configuration
+
+`~/.config/agentlog/config.toml` (override the location with `AGENTLOG_HOME` or `AGENTLOG_CONFIG`). The state is kept in
+`~/.local/state/agentlog` (override with `AGENTLOG_STATE`). Run `agentlog status` to see what is set up.
+
+```toml
+machine = "laptop"
+store = "~/.agentlog/store"
+sources = ["claude", "codex", "cursor", "pi"]
+interval = "1h"
+root_dirs = []
+
+[s3]
+enabled = true
+endpoint = "https://<account-id>.r2.cloudflarestorage.com"
+region = "auto"
+bucket = "agent-traces"
+prefix = ""
+pull = true
+env_file = "~/.config/agentlog/s3.env"
+
+[local]
+copy_to = ["/Volumes/Backup/agentlog"]
+```
+
+## Install
+
+DuckDB is linked in with cgo, so release builds are made on native runners for macOS (arm64, amd64), Linux (amd64,
+arm64) and Windows (amd64).
+
+- Releases: download the archive for your OS from [Releases](https://github.com/spa5k/agentlog/releases) and put
+  `agentlog` on your `PATH`.
+- From source, with Go 1.26+ and a C compiler:
+  `CGO_ENABLED=1 go install github.com/spa5k/agentlog/cmd/agentlog@latest`
+
+## License
+
+MIT

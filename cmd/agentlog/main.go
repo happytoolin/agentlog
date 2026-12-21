@@ -1,0 +1,636 @@
+// Command agentlog backs up AI agent transcripts as Parquet, syncs them between machines
+// through S3, and lets agents search them over MCP.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/spa5k/agentlog/internal/config"
+	"github.com/spa5k/agentlog/internal/ingest"
+	"github.com/spa5k/agentlog/internal/localcopy"
+	"github.com/spa5k/agentlog/internal/mcpserver"
+	"github.com/spa5k/agentlog/internal/s3sync"
+	"github.com/spa5k/agentlog/internal/schedule"
+	"github.com/spa5k/agentlog/internal/sources"
+	"github.com/spa5k/agentlog/internal/state"
+	"github.com/spa5k/agentlog/internal/store"
+	"github.com/spa5k/agentlog/skills"
+)
+
+var version = "dev"
+
+const usage = `agentlog: back up and search AI agent sessions.
+
+Setup:
+  agentlog detect                     what agent data exists on this machine (JSON with --json)
+  agentlog init [flags]               write the config (see agentlog init -h)
+  agentlog schedule install|remove|status
+  agentlog install-skill              add the agentlog skills for Claude Code, Codex, pi and others
+
+Data:
+  agentlog sync [--quiet]             ingest new lines, merge finished months, push/pull S3, copy to local backups
+  agentlog ingest                     only read new transcript lines into the local store
+  agentlog import [source...]         one-time import of old traces (see agentlog sources)
+  agentlog push | pull                only the S3 part of sync
+  agentlog compact [YYYY-MM...]       merge this machine's partitions into one file each
+  agentlog status                     config, schedule, and what the store holds
+
+Query:
+  agentlog search <words> [flags]     find events (see agentlog search -h)
+  agentlog sessions [flags]           list sessions
+  agentlog session <id>               print one session
+  agentlog sql "<select>"             run read-only DuckDB SQL over view t
+  agentlog mcp                        MCP server on stdio for agents
+
+  agentlog sources                    list live sources and importers
+  agentlog version
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Print(usage)
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	sources.SetStateDir(config.StateDir())
+	cmd, args := os.Args[1], os.Args[2:]
+	var err error
+	switch cmd {
+	case "detect":
+		err = cmdDetect(args)
+	case "init":
+		err = cmdInit(ctx, args)
+	case "sources":
+		cmdSources()
+	case "sync":
+		err = cmdSync(ctx, args)
+	case "ingest":
+		err = withConfig(func(c *config.Config) error { return locked(func() error { return doIngest(c, false) }) })
+	case "import":
+		err = withConfig(func(c *config.Config) error {
+			return locked(func() error {
+				_, err := ingest.Import(c, args, logf(false))
+				return err
+			})
+		})
+	case "push", "pull":
+		err = withConfig(func(c *config.Config) error {
+			return locked(func() error { return doS3(ctx, c, cmd == "push", cmd == "pull", false) })
+		})
+	case "compact":
+		err = withConfig(func(c *config.Config) error {
+			return locked(func() error { return doCompact(c, args, false) })
+		})
+	case "status":
+		err = cmdStatus(ctx)
+	case "search":
+		err = cmdSearch(ctx, args)
+	case "sessions":
+		err = cmdSessions(ctx, args)
+	case "session":
+		err = cmdSession(ctx, args)
+	case "sql":
+		err = cmdSQL(ctx, args)
+	case "mcp":
+		err = withConfig(func(c *config.Config) error { return mcpserver.Serve(ctx, c.StoreDir(), version) })
+	case "schedule":
+		err = cmdSchedule(args)
+	case "install-skill":
+		err = cmdInstallSkill(args)
+	case "version", "--version", "-v":
+		fmt.Println("agentlog", version)
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "agentlog:", err)
+		os.Exit(1)
+	}
+}
+
+func withConfig(fn func(*config.Config) error) error {
+	c, err := config.Load()
+	if err != nil {
+		return err
+	}
+	return fn(c)
+}
+
+func locked(fn func() error) error {
+	l, err := state.Acquire(config.StateDir())
+	if errors.Is(err, state.ErrLocked) {
+		fmt.Fprintln(os.Stderr, "agentlog: another run is active; exiting")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer l.Release()
+	return fn()
+}
+
+func logf(quiet bool) func(string, ...any) {
+	return func(f string, a ...any) {
+		if !quiet {
+			fmt.Printf(f+"\n", a...)
+		}
+	}
+}
+
+func doIngest(c *config.Config, quiet bool) error {
+	r, err := ingest.Run(c, nil)
+	if err != nil {
+		return err
+	}
+	if !quiet || r.Rows > 0 {
+		fmt.Printf("%s ingest: %d new rows from %d files in %s\n", stamp(), r.Rows, r.Files, r.Took.Round(time.Millisecond))
+	}
+	return nil
+}
+
+func stamp() string { return time.Now().Format("2006-01-02 15:04:05") }
+
+func doCompact(c *config.Config, months []string, onlyFinished bool) error {
+	dirs := store.OwnDirs(c.StoreDir(), c.Machine)
+	cur := time.Now().UTC().Format("2006-01")
+	var sel []string
+	for _, d := range dirs {
+		m := strings.TrimPrefix(filepath.Base(d), "month=")
+		if len(months) > 0 && !contains(months, m) {
+			continue
+		}
+		if onlyFinished && m == cur {
+			continue
+		}
+		sel = append(sel, d)
+	}
+	return store.Compact(sel, logf(false))
+}
+
+func contains(xs []string, x string) bool {
+	for _, y := range xs {
+		if y == x {
+			return true
+		}
+	}
+	return false
+}
+
+func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
+	if !c.S3.Enabled {
+		if !quiet {
+			fmt.Println("s3: disabled in config")
+		}
+		return nil
+	}
+	cl, err := s3sync.New(ctx, c)
+	if err != nil {
+		return err
+	}
+	if push {
+		st, err := cl.Push(ctx, c.StoreDir(), c.Machine)
+		if err != nil {
+			return err
+		}
+		if !quiet || st.Uploaded+st.Deleted > 0 {
+			fmt.Printf("%s push: %d files uploaded (%.1f MiB), %d moved to trash\n", stamp(), st.Uploaded, float64(st.Bytes)/(1<<20), st.Deleted)
+		}
+	}
+	if pull && c.S3.Pull {
+		st, err := cl.Pull(ctx, c.StoreDir(), c.Machine)
+		if err != nil {
+			return err
+		}
+		if !quiet || st.Downloaded+st.Deleted > 0 {
+			fmt.Printf("%s pull: %d files downloaded (%.1f MiB), %d removed\n", stamp(), st.Downloaded, float64(st.Bytes)/(1<<20), st.Deleted)
+		}
+	}
+	return nil
+}
+
+func cmdSync(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("sync", flag.ExitOnError)
+	quiet := fs.Bool("quiet", false, "print only when something changed (for the scheduled job)")
+	fs.Parse(args)
+	return withConfig(func(c *config.Config) error {
+		return locked(func() error {
+			if err := doIngest(c, *quiet); err != nil {
+				return err
+			}
+			if err := doCompact(c, nil, true); err != nil {
+				return err
+			}
+			if err := doS3(ctx, c, true, true, *quiet); err != nil {
+				return err
+			}
+			for _, dst := range c.Local.CopyTo {
+				n, rm, err := localcopy.Mirror(c.StoreDir(), config.Expand(dst))
+				if err != nil {
+					return fmt.Errorf("local copy to %s: %w", dst, err)
+				}
+				if !*quiet || n+rm > 0 {
+					fmt.Printf("%s local copy %s: %d copied, %d removed\n", stamp(), dst, n, rm)
+				}
+			}
+			return nil
+		})
+	})
+}
+
+// ---------------------------------------------------------------- detect / init
+
+type detected struct {
+	Name   string `json:"name"`
+	Kind   string `json:"kind"` // live or import
+	Desc   string `json:"description"`
+	Found  string `json:"found,omitempty"`
+	Files  int    `json:"files,omitempty"`
+	SizeMB int64  `json:"size_mb,omitempty"`
+}
+
+func detect() []detected {
+	home := config.Home()
+	var out []detected
+	for _, s := range sources.LiveSources {
+		files := sources.Find([]sources.Root{{Machine: "x", Dir: home}}, []string{s.Name}, nil)
+		var size int64
+		for _, f := range files {
+			if fi, err := os.Stat(f.Path); err == nil {
+				size += fi.Size()
+			}
+		}
+		d := detected{Name: s.Name, Kind: "live", Desc: s.Desc, Files: len(files), SizeMB: size >> 20}
+		if len(files) > 0 {
+			d.Found = fmt.Sprintf("%d files, %d MB", len(files), size>>20)
+		}
+		out = append(out, d)
+	}
+	for _, im := range sources.Importers {
+		out = append(out, detected{Name: im.Name, Kind: "import", Desc: im.Desc, Found: im.Detect(home)})
+	}
+	return out
+}
+
+func cmdDetect(args []string) error {
+	fs := flag.NewFlagSet("detect", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "print JSON")
+	fs.Parse(args)
+	d := detect()
+	if *asJSON {
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"home": config.Home(), "sources": d})
+	}
+	fmt.Println("Live sources (read on every sync):")
+	for _, x := range d {
+		if x.Kind == "live" {
+			fmt.Printf("  %-11s %-44s %s\n", x.Name, x.Desc, orNone(x.Found))
+		}
+	}
+	fmt.Println("\nOne-time imports (agentlog import <name>):")
+	for _, x := range d {
+		if x.Kind == "import" {
+			fmt.Printf("  %-11s %s\n              %s\n", x.Name, orNone(x.Found), x.Desc)
+		}
+	}
+	return nil
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "not found"
+	}
+	return s
+}
+
+func cmdSources() {
+	fmt.Println("Live sources:")
+	for _, s := range sources.LiveSources {
+		fmt.Printf("  %-11s %s\n              %s\n", s.Name, s.Desc, strings.Join(s.Globs, "\n              "))
+	}
+	fmt.Println("\nImporters:")
+	for _, im := range sources.Importers {
+		fmt.Printf("  %-11s %s\n", im.Name, im.Desc)
+	}
+}
+
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ",") }
+func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+
+func cmdInit(ctx context.Context, args []string) error {
+	c, err := config.Load()
+	if errors.Is(err, config.ErrNotConfigured) {
+		c = config.Default()
+	} else if err != nil {
+		return err
+	}
+	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	machine := fs.String("machine", c.Machine, "fixed name of this machine (lowercase, digits, dashes); never reuse or change it")
+	storeDir := fs.String("store", c.Store, "local Parquet store folder")
+	src := fs.String("sources", strings.Join(c.Sources, ","), "comma-separated live sources, or \"detected\" for every source found on this machine")
+	interval := fs.String("interval", c.Interval, "how often the scheduled sync runs (30m, 1h, 6h, ...)")
+	s3on := fs.Bool("s3", c.S3.Enabled, "sync with an S3-compatible bucket")
+	endpoint := fs.String("s3-endpoint", c.S3.Endpoint, "S3 endpoint URL (empty for AWS; https://<account>.r2.cloudflarestorage.com for R2)")
+	region := fs.String("s3-region", c.S3.Region, "S3 region (auto for R2)")
+	bucket := fs.String("s3-bucket", c.S3.Bucket, "bucket name")
+	prefix := fs.String("s3-prefix", c.S3.Prefix, "key prefix inside the bucket")
+	envFile := fs.String("s3-env-file", c.S3.EnvFile, "file with AGENTLOG_S3_ACCESS_KEY_ID and AGENTLOG_S3_SECRET_ACCESS_KEY (or R2_*/AWS_*)")
+	pull := fs.Bool("s3-pull", c.S3.Pull, "download the other machines' data too")
+	pathStyle := fs.Bool("s3-path-style", c.S3.PathStyle, "path-style URLs (MinIO)")
+	check := fs.Bool("check", true, "test the bucket after writing the config")
+	var copyTo, rootDirs multi
+	fs.Var(&copyTo, "copy-to", "extra local backup folder (repeatable)")
+	fs.Var(&rootDirs, "root-dir", "folder whose subfolders are extra homes, such as sandbox trace copies (repeatable)")
+	fs.Parse(args)
+	if *machine == "" {
+		h, _ := os.Hostname()
+		return fmt.Errorf("--machine is required, for example --machine %s", suggestMachine(h))
+	}
+	c.Machine, c.Store, c.Interval = *machine, *storeDir, *interval
+	if *src == "detected" {
+		c.Sources = nil
+		for _, d := range detect() {
+			if d.Kind == "live" && d.Files > 0 {
+				c.Sources = append(c.Sources, d.Name)
+			}
+		}
+	} else {
+		c.Sources = nil
+		for _, s := range strings.Split(*src, ",") {
+			if s = strings.TrimSpace(s); s == "" {
+				continue
+			}
+			if _, ok := sources.LiveByName(s); !ok {
+				return fmt.Errorf("unknown source %q (see agentlog sources)", s)
+			}
+			c.Sources = append(c.Sources, s)
+		}
+	}
+	c.S3 = config.S3{Enabled: *s3on, Endpoint: *endpoint, Region: *region, Bucket: *bucket, Prefix: *prefix,
+		EnvFile: *envFile, Pull: *pull, PathStyle: *pathStyle, AccessKeyID: c.S3.AccessKeyID, SecretAccessKey: c.S3.SecretAccessKey}
+	if len(copyTo) > 0 {
+		c.Local.CopyTo = copyTo
+	}
+	if len(rootDirs) > 0 {
+		c.RootDirs = rootDirs
+	}
+	if err := c.Save(); err != nil {
+		return err
+	}
+	fmt.Printf("wrote %s\n  machine %s, store %s, sources %s, every %s\n", config.Path(), c.Machine, c.Store, strings.Join(c.Sources, ","), c.Interval)
+	if c.S3.Enabled && *check {
+		cl, err := s3sync.New(ctx, c)
+		if err == nil {
+			err = cl.Check(ctx)
+		}
+		if err != nil {
+			return fmt.Errorf("config saved, but the bucket check failed: %w", err)
+		}
+		fmt.Printf("  s3://%s/%s: list and write OK\n", c.S3.Bucket, c.S3.Prefix)
+	}
+	fmt.Println("next: agentlog sync, then agentlog schedule install")
+	return nil
+}
+
+func suggestMachine(h string) string {
+	h = strings.ToLower(strings.TrimSuffix(h, ".local"))
+	var b strings.Builder
+	for _, r := range h {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+	}
+	s := strings.Trim(b.String(), "-")
+	if s == "" {
+		return "laptop"
+	}
+	return s
+}
+
+// ---------------------------------------------------------------- status
+
+func cmdStatus(ctx context.Context) error {
+	c, err := config.Load()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("config   %s\nmachine  %s\nstore    %s\nsources  %s\ninterval %s\nschedule %s\n", config.Path(), c.Machine, c.StoreDir(), strings.Join(c.Sources, ","), c.Interval, schedule.Status())
+	if c.S3.Enabled {
+		fmt.Printf("s3       s3://%s/%s (endpoint %s, pull %v)\n", c.S3.Bucket, c.S3.Prefix, orNone(c.S3.Endpoint), c.S3.Pull)
+	} else {
+		fmt.Println("s3       disabled")
+	}
+	for _, d := range c.Local.CopyTo {
+		fmt.Printf("copy to  %s\n", d)
+	}
+	q, err := store.Open(c.StoreDir())
+	if err != nil {
+		fmt.Println("\n" + err.Error())
+		return nil
+	}
+	defer q.Close()
+	r, err := q.Select(ctx, `SELECT agent, machine, count(*) AS events, count(DISTINCT session_id) AS sessions,
+		min(ts)::DATE AS first, max(ts)::DATE AS last FROM t GROUP BY ALL ORDER BY machine, agent`, 500, 100)
+	if err != nil {
+		return err
+	}
+	var size int64
+	filepath.Walk(c.StoreDir(), func(_ string, fi os.FileInfo, err error) error {
+		if err == nil && !fi.IsDir() && strings.HasSuffix(fi.Name(), ".parquet") {
+			size += fi.Size()
+		}
+		return nil
+	})
+	fmt.Printf("\n%s\nlocal store: %.2f GiB\n", r.Markdown(), float64(size)/(1<<30))
+	return nil
+}
+
+// ---------------------------------------------------------------- query commands
+
+func filterFlags(fs *flag.FlagSet) *store.Filter {
+	f := &store.Filter{}
+	fs.StringVar(&f.Agent, "agent", "", "agent (claude, codex, cursor, pi, ...)")
+	fs.StringVar(&f.Machine, "machine", "", "machine id, or prefix*")
+	fs.StringVar(&f.Project, "project", "", "substring of the working folder")
+	fs.StringVar(&f.Branch, "branch", "", "git branch")
+	fs.StringVar(&f.Since, "since", "", "YYYY-MM-DD or a duration such as 7d")
+	fs.StringVar(&f.Until, "until", "", "YYYY-MM-DD")
+	fs.BoolVar(&f.Subagents, "subagents", false, "include subagents and automatic sessions")
+	return f
+}
+
+func openQuery() (*store.Query, error) {
+	c, err := config.Load()
+	if err != nil {
+		return nil, err
+	}
+	return store.Open(c.StoreDir())
+}
+
+// printResult returns a printer, so it can wrap a (result, error) call directly.
+func printResult(asJSON bool) func(*store.Result, error) error {
+	return func(r *store.Result, err error) error {
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return json.NewEncoder(os.Stdout).Encode(r)
+		}
+		fmt.Print(r.Markdown())
+		return nil
+	}
+}
+
+// parseInterspersed lets flags follow positional words (agentlog search foo --agent codex).
+func parseInterspersed(fs *flag.FlagSet, args []string) []string {
+	var pos []string
+	for {
+		fs.Parse(args)
+		args = fs.Args()
+		if len(args) == 0 {
+			return pos
+		}
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+}
+
+func cmdSearch(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("search", flag.ExitOnError)
+	f := filterFlags(fs)
+	limit := fs.Int("limit", 20, "maximum events")
+	snippet := fs.Int("snippet", 300, "characters of text around the match")
+	asJSON := fs.Bool("json", false, "print JSON")
+	words := parseInterspersed(fs, args)
+	q, err := openQuery()
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	return printResult(*asJSON)(q.Search(ctx, strings.Join(words, " "), *f, *limit, *snippet))
+}
+
+func cmdSessions(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("sessions", flag.ExitOnError)
+	f := filterFlags(fs)
+	limit := fs.Int("limit", 20, "maximum sessions")
+	asJSON := fs.Bool("json", false, "print JSON")
+	words := parseInterspersed(fs, args)
+	q, err := openQuery()
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	return printResult(*asJSON)(q.Sessions(ctx, strings.Join(words, " "), *f, *limit))
+}
+
+func cmdSession(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("session", flag.ExitOnError)
+	offset := fs.Int("offset", 0, "events to skip")
+	limit := fs.Int("limit", 100, "events to print")
+	maxText := fs.Int("max-text", 2000, "characters per event")
+	all := fs.Bool("all", false, "include events without text")
+	asJSON := fs.Bool("json", false, "print JSON")
+	pos := parseInterspersed(fs, args)
+	if len(pos) != 1 {
+		return errors.New("usage: agentlog session <session-id>")
+	}
+	q, err := openQuery()
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	return printResult(*asJSON)(q.Session(ctx, pos[0], *offset, *limit, *maxText, *all))
+}
+
+func cmdSQL(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("sql", flag.ExitOnError)
+	maxRows := fs.Int("max-rows", 200, "maximum rows")
+	maxCell := fs.Int("max-cell", 2000, "characters per value")
+	asJSON := fs.Bool("json", false, "print JSON")
+	pos := parseInterspersed(fs, args)
+	if len(pos) == 0 {
+		return errors.New(`usage: agentlog sql "SELECT ... FROM t ..."`)
+	}
+	q, err := openQuery()
+	if err != nil {
+		return err
+	}
+	defer q.Close()
+	return printResult(*asJSON)(q.Select(ctx, strings.Join(pos, " "), *maxRows, *maxCell))
+}
+
+// ---------------------------------------------------------------- schedule / skills
+
+func cmdSchedule(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: agentlog schedule install|remove|status")
+	}
+	switch args[0] {
+	case "install":
+		return withConfig(func(c *config.Config) error {
+			d, _ := c.IntervalDuration()
+			exe, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			if exe, err = filepath.EvalSymlinks(exe); err != nil {
+				return err
+			}
+			msg, err := schedule.Install(exe, d, filepath.Join(config.StateDir(), "logs"))
+			if err == nil {
+				fmt.Println("installed:", msg)
+			}
+			return err
+		})
+	case "remove":
+		msg, err := schedule.Uninstall()
+		if err == nil {
+			fmt.Println(msg)
+		}
+		return err
+	case "status":
+		fmt.Println(schedule.Status())
+		return nil
+	}
+	return fmt.Errorf("unknown schedule command %q", args[0])
+}
+
+func cmdInstallSkill(args []string) error {
+	fs := flag.NewFlagSet("install-skill", flag.ExitOnError)
+	dirs := fs.String("dirs", "~/.agents/skills,~/.claude/skills", "comma-separated skill folders")
+	fs.Parse(args)
+	names, err := skills.Names()
+	if err != nil {
+		return err
+	}
+	sort.Strings(names)
+	for _, d := range strings.Split(*dirs, ",") {
+		d = config.Expand(strings.TrimSpace(d))
+		for _, n := range names {
+			dst := filepath.Join(d, n)
+			if err := skills.Write(n, dst); err != nil {
+				return err
+			}
+			fmt.Println("wrote", filepath.Join(dst, "SKILL.md"))
+		}
+	}
+	return nil
+}

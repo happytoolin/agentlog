@@ -1,0 +1,42 @@
+// Package skills embeds the agent skills that `agentlog install-skill` writes.
+package skills
+
+import (
+	"embed"
+	"io/fs"
+	"os"
+	"path/filepath"
+)
+
+//go:embed */SKILL.md
+var files embed.FS
+
+// Names lists the embedded skills.
+func Names() ([]string, error) {
+	entries, err := fs.ReadDir(files, ".")
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
+}
+
+// Write writes skill name to dir/SKILL.md. A symlink at dir is replaced.
+func Write(name, dir string) error {
+	b, err := files.ReadFile(name + "/SKILL.md")
+	if err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(dir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		os.Remove(dir)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "SKILL.md"), b, 0o644)
+}
