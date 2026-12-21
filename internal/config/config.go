@@ -28,11 +28,21 @@ type Config struct {
 	// out of cloud sandboxes. Subfolder <name> is stored as machine "<machine>.<name>".
 	RootDirs []string `toml:"root_dirs"`
 
-	S3    S3    `toml:"s3"`
-	Local Local `toml:"local"`
+	S3     S3     `toml:"s3"`
+	Local  Local  `toml:"local"`
+	Search Search `toml:"search"`
 
 	path string
 }
+
+// Search configures the local full-text index (SQLite, in the state folder, never synced).
+type Search struct {
+	// Index is on unless set to false. The index takes about a third of the store's size.
+	Index *bool `toml:"index,omitempty"`
+}
+
+// SearchIndexDisabled reports whether sync should skip the search index.
+func (c *Config) SearchIndexDisabled() bool { return c.Search.Index != nil && !*c.Search.Index }
 
 // S3 is an S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, Backblaze B2, ...).
 type S3 struct {

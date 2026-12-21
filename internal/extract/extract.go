@@ -27,7 +27,9 @@ func (c Ctx) Str(k string) string {
 var skipKeys = set("type", "id", "uuid", "parentUuid", "parentId", "role", "model", "signature", "encrypted_content",
 	"call_id", "tool_use_id", "toolCallId", "stop_reason", "stopReason", "status", "media_type",
 	"mimeType", "data", "image_url", "base_instructions", "timestamp", "requestId", "sessionId",
-	"cwd", "gitBranch", "version", "userType", "entrypoint", "provider", "api", "responseId")
+	"cwd", "gitBranch", "version", "userType", "entrypoint", "provider", "api", "responseId",
+	// Claude Code message metadata: usage tiers, request diagnostics, prompt transformations.
+	"usage", "input_transformations", "diagnostics", "context_management", "stop_details", "container", "stop_sequence")
 
 // contentKey is the part of an event that holds the conversation, per agent.
 var contentKey = map[string]string{"claude": "message", "codex": "payload", "pi": "message", "cursor": "message"}

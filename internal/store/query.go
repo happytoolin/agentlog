@@ -54,6 +54,7 @@ type Result struct {
 	Columns   []string `json:"columns"`
 	Rows      [][]any  `json:"rows"`
 	Truncated bool     `json:"truncated,omitempty"`
+	Note      string   `json:"note,omitempty"`
 }
 
 // ErrNotReadOnly is returned for statements other than SELECT.
@@ -181,5 +182,8 @@ func (r *Result) Markdown() string {
 		b.WriteString(" (truncated: add filters or a smaller limit)")
 	}
 	b.WriteString("\n")
+	if r.Note != "" {
+		b.WriteString(r.Note + "\n")
+	}
 	return b.String()
 }

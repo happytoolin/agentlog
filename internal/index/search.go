@@ -1,0 +1,622 @@
+package index
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"math"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/spa5k/agentlog/internal/store"
+)
+
+// Reader answers queries from the index. It is safe for concurrent use and reopens the
+// index when it was rebuilt.
+type Reader struct {
+	path string
+	mu   sync.Mutex
+	db   *sql.DB
+	fi   os.FileInfo
+}
+
+// NewReader returns a reader for the index in stateDir. The index must exist.
+func NewReader(stateDir string) *Reader { return &Reader{path: Path(stateDir)} }
+
+func (r *Reader) conn() (*sql.DB, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fi, err := os.Stat(r.path)
+	if err != nil {
+		return nil, fmt.Errorf("no search index yet: run `agentlog sync` or `agentlog index`")
+	}
+	if r.db != nil && os.SameFile(fi, r.fi) {
+		return r.db, nil
+	}
+	if r.db != nil {
+		r.db.Close()
+	}
+	db, err := open(r.path, true)
+	if err != nil {
+		return nil, err
+	}
+	r.db, r.fi = db, fi
+	return db, nil
+}
+
+// Close releases the database handle.
+func (r *Reader) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.db != nil {
+		return r.db.Close()
+	}
+	return nil
+}
+
+// Options control Search.
+type Options struct {
+	Tools   bool   // also search tool calls and output
+	Any     bool   // match any word instead of all
+	Sort    string // hybrid (default), relevance, recent
+	Session string // only this session
+	Limit   int    // sessions (or events with PerEvent)
+	Snippet int    // snippet length in tokens
+	// PerSession caps the hits shown per session (0 = no cap, 1 = one row per session).
+	PerSession int
+}
+
+// MatchExpr turns user words into an FTS5 query: each word or "quoted phrase" is a phrase,
+// a trailing * makes a prefix match. Punctuation inside a word (foo_bar.go, a-b) becomes a
+// phrase of its parts, so identifiers match exactly.
+func MatchExpr(q string, any bool) (string, error) {
+	var terms []string
+	for _, t := range splitQuery(q) {
+		prefix := strings.HasSuffix(t, "*") && len(t) > 1
+		t = strings.TrimSuffix(t, "*")
+		if strings.TrimSpace(t) == "" {
+			continue
+		}
+		p := `"` + strings.ReplaceAll(t, `"`, `""`) + `"`
+		if prefix {
+			p += "*"
+		}
+		terms = append(terms, p)
+	}
+	if len(terms) == 0 {
+		return "", fmt.Errorf("query is empty")
+	}
+	op := " AND "
+	if any {
+		op = " OR "
+	}
+	return strings.Join(terms, op), nil
+}
+
+func splitQuery(q string) []string {
+	var out []string
+	for {
+		q = strings.TrimSpace(q)
+		if q == "" {
+			return out
+		}
+		if q[0] == '"' {
+			if end := strings.IndexByte(q[1:], '"'); end >= 0 {
+				out = append(out, q[1:end+1])
+				q = q[end+2:]
+				continue
+			}
+			q = q[1:]
+		}
+		i := strings.IndexAny(q, " \t\n")
+		if i < 0 {
+			return append(out, q)
+		}
+		out = append(out, q[:i])
+		q = q[i:]
+	}
+}
+
+// filterSQL turns a store filter into conditions on sessions (alias s) and, for event
+// queries, on docs (alias d) for the time range.
+func filterSQL(f store.Filter, sessions bool) (string, []any, error) {
+	alias := "s"
+	var c []string
+	var args []any
+	add := func(cond string, a ...any) { c = append(c, cond); args = append(args, a...) }
+	if f.Agent != "" {
+		add(alias+".agent = ?", f.Agent)
+	}
+	if f.Machine != "" {
+		if strings.HasSuffix(f.Machine, "*") {
+			add(alias+".machine LIKE ?", strings.TrimSuffix(f.Machine, "*")+"%")
+		} else {
+			add(alias+".machine = ?", f.Machine)
+		}
+	}
+	if f.Project != "" {
+		add(alias+".cwd LIKE ?", "%"+f.Project+"%")
+	}
+	if f.Branch != "" {
+		add(alias+".branch = ?", f.Branch)
+	}
+	tsCol, endCol := "d.ts", "d.ts"
+	if sessions {
+		tsCol, endCol = "s.ended", "s.started"
+	}
+	if f.Since != "" {
+		ms, err := parseTime(f.Since)
+		if err != nil {
+			return "", nil, err
+		}
+		add(tsCol+" >= ?", ms)
+	}
+	if f.Until != "" {
+		ms, err := parseTime(f.Until)
+		if err != nil {
+			return "", nil, err
+		}
+		add(endCol+" <= ?", ms)
+	}
+	if !f.Subagents {
+		if sessions {
+			add("s.sub = 0")
+		} else {
+			add("d.sub = 0")
+		}
+	}
+	if len(c) == 0 {
+		return "1", nil, nil
+	}
+	return strings.Join(c, " AND "), args, nil
+}
+
+func parseTime(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if n := len(s); n > 1 {
+		if v, err := strconv.Atoi(s[:n-1]); err == nil {
+			unit := map[byte]time.Duration{'d': 24 * time.Hour, 'h': time.Hour, 'm': time.Minute, 'w': 7 * 24 * time.Hour}[s[n-1]]
+			if unit > 0 {
+				return time.Now().Add(-time.Duration(v) * unit).UnixMilli(), nil
+			}
+		}
+	}
+	for _, l := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02 15:04", "2006-01-02"} {
+		if t, err := time.Parse(l, s); err == nil {
+			return t.UnixMilli(), nil
+		}
+	}
+	return 0, fmt.Errorf("time %q: use YYYY-MM-DD, RFC3339, or a duration such as 7d", s)
+}
+
+type hit struct {
+	doc, text, ts, line  int64
+	kind                 int
+	agent, machine, sess string
+	role, source, tool   string
+	title                string
+	score                float64
+	hits                 int
+}
+
+// Search finds events by full-text match and ranks them by BM25 with a mild recency boost.
+func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Options) (*store.Result, error) {
+	db, err := r.conn()
+	if err != nil {
+		return nil, err
+	}
+	match, err := MatchExpr(query, o.Any)
+	if err != nil {
+		return nil, err
+	}
+	w, args, err := filterSQL(f, false)
+	if err != nil {
+		return nil, err
+	}
+	kinds := "d.kind IN (1, 2)"
+	if o.Tools {
+		kinds = "1"
+	}
+	if o.Session != "" {
+		id, err := r.resolveSession(ctx, db, o.Session)
+		if err != nil {
+			return nil, err
+		}
+		w += " AND s.session = ?"
+		args = append(args, id)
+	}
+	q := fmt.Sprintf(`SELECT d.id, d.text_id, d.kind, s.agent, s.machine, s.session, d.ts, coalesce(d.role, ''), coalesce(d.tool, ''),
+		p.path, d.line, coalesce(s.title, ''), bm25(fts)
+		FROM fts JOIN docs d ON d.text_id = fts.rowid JOIN ses s ON s.id = d.sid JOIN srcs p ON p.id = d.src
+		WHERE fts MATCH ? AND %s AND %s`, kinds, w)
+	rows, err := db.QueryContext(ctx, q, append([]any{match}, args...)...)
+	if err != nil {
+		return nil, fmt.Errorf("search: %w", err)
+	}
+	now := time.Now().UnixMilli()
+	var all []hit
+	for rows.Next() {
+		var h hit
+		var bm float64
+		if err := rows.Scan(&h.doc, &h.text, &h.kind, &h.agent, &h.machine, &h.sess, &h.ts, &h.role, &h.tool, &h.source, &h.line, &h.title, &bm); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		h.score = score(-bm, h.kind, h.ts, now, o.Sort)
+		all = append(all, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	total := len(all)
+	sessions := map[string]bool{}
+	for _, h := range all {
+		sessions[h.agent+"|"+h.machine+"|"+h.sess] = true
+	}
+	all = dedupeTexts(all)
+	sort.SliceStable(all, func(i, j int) bool {
+		if o.Sort == "recent" {
+			return all[i].ts > all[j].ts
+		}
+		return all[i].score > all[j].score
+	})
+	all = capPerSession(all, o.PerSession)
+	limit := o.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	more := len(all) > limit
+	if more {
+		all = all[:limit]
+	}
+	res := &store.Result{Columns: []string{"when", "agent", "machine", "session_id", "title", "session_hits", "role", "ref", "snippet"}, Rows: [][]any{}}
+	tok := max(8, min(64, o.Snippet))
+	for _, h := range all {
+		var snip string
+		db.QueryRowContext(ctx, `SELECT snippet(fts, 0, '«', '»', ' … ', ?) FROM fts WHERE fts MATCH ? AND rowid = ?`, tok, match, h.text).Scan(&snip)
+		title := h.title
+		role := h.role
+		if h.kind != KindMessage {
+			role = strings.TrimSpace(kindNames[h.kind] + " " + h.tool)
+		}
+		res.Rows = append(res.Rows, []any{fmtTS(h.ts), h.agent, h.machine, h.sess, title, h.hits, role, ref(h.source, h.line), snip})
+	}
+	res.Truncated = more
+	res.Note = fmt.Sprintf("%d matching events in %d sessions", total, len(sessions))
+	if !o.Tools {
+		res.Note += " (messages and summaries; set include_tools for tool calls and output)"
+	}
+	if total == 0 && !o.Any && len(splitQuery(query)) > 1 {
+		res.Note += "; no event has every word: try match_any"
+	}
+	return res, nil
+}
+
+func score(rel float64, kind int, ts, now int64, mode string) float64 {
+	switch kind {
+	case KindSummary:
+		rel *= 1.2
+	case KindTool:
+		rel *= 0.7
+	}
+	if mode == "relevance" || ts <= 0 {
+		return rel
+	}
+	days := math.Max(0, float64(now-ts)/86400000)
+	return rel / (1 + math.Log1p(days)/4)
+}
+
+// capPerSession keeps the first n hits of each session (hits must be sorted) and sets
+// hits to the number of matching events in the session.
+func capPerSession(hs []hit, n int) []hit {
+	count := map[string]int{}
+	for _, h := range hs {
+		count[h.agent+"|"+h.machine+"|"+h.sess] += h.hits
+	}
+	shown := map[string]int{}
+	var out []hit
+	for _, h := range hs {
+		k := h.agent + "|" + h.machine + "|" + h.sess
+		if n > 0 && shown[k] >= n {
+			continue
+		}
+		shown[k]++
+		h.hits = count[k]
+		out = append(out, h)
+	}
+	return out
+}
+
+// dedupeTexts keeps one hit per text within a session (repeated or replayed lines).
+func dedupeTexts(hs []hit) []hit {
+	seen := map[string]int{}
+	var out []hit
+	for _, h := range hs {
+		k := h.sess + "|" + strconv.FormatInt(h.text, 10)
+		if i, ok := seen[k]; ok {
+			out[i].hits++
+			if h.ts > out[i].ts {
+				out[i].ts, out[i].source, out[i].line, out[i].doc = h.ts, h.source, h.line, h.doc
+			}
+			continue
+		}
+		h.hits = 1
+		seen[k] = len(out)
+		out = append(out, h)
+	}
+	return out
+}
+
+func ref(source string, line int64) string { return source + "#" + strconv.FormatInt(line, 10) }
+
+func fmtTS(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	return time.UnixMilli(ms).UTC().Format("2006-01-02 15:04")
+}
+
+// resolveSession expands a session id prefix (at least 6 characters) to the full id.
+func (r *Reader) resolveSession(ctx context.Context, db *sql.DB, id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if len(id) >= 32 {
+		return id, nil
+	}
+	if len(id) < 6 {
+		return "", fmt.Errorf("session id %q: give at least 6 characters", id)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT DISTINCT session FROM ses WHERE session >= ? AND session < ? LIMIT 3`, id, id+"\U0010FFFF")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var s string
+		rows.Scan(&s)
+		ids = append(ids, s)
+	}
+	switch len(ids) {
+	case 0:
+		return id, nil
+	case 1:
+		return ids[0], nil
+	}
+	return "", fmt.Errorf("session id prefix %q matches several sessions: %s", id, strings.Join(ids, ", "))
+}
+
+// ResolveSession is resolveSession for callers outside the package.
+func (r *Reader) ResolveSession(ctx context.Context, id string) (string, error) {
+	db, err := r.conn()
+	if err != nil {
+		return "", err
+	}
+	return r.resolveSession(ctx, db, id)
+}
+
+// Sessions lists sessions newest first. With a query, only sessions with a matching event
+// are listed, best match first.
+func (r *Reader) Sessions(ctx context.Context, query string, f store.Filter, limit int, tools bool) (*store.Result, error) {
+	db, err := r.conn()
+	if err != nil {
+		return nil, err
+	}
+	if query != "" {
+		return r.Search(ctx, query, f, Options{Tools: tools, Limit: limit, Snippet: 24, PerSession: 1})
+	}
+	w, args, err := filterSQL(f, true)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`SELECT agent, machine, session, coalesce(started, 0), coalesce(ended, 0), coalesce(events, 0),
+		coalesce(cwd,''), coalesce(branch,''), coalesce(title,''), coalesce(first_prompt,'') FROM ses s WHERE events > 0 AND %s
+		ORDER BY ended DESC LIMIT ?`, w), append(args, limit+1)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	res := &store.Result{Columns: []string{"agent", "machine", "session_id", "started", "ended", "messages", "cwd", "branch", "title", "first_prompt"}, Rows: [][]any{}}
+	for rows.Next() {
+		var agent, machine, sess, cwd, branch, title, first string
+		var started, ended, events int64
+		if err := rows.Scan(&agent, &machine, &sess, &started, &ended, &events, &cwd, &branch, &title, &first); err != nil {
+			return nil, err
+		}
+		if len(res.Rows) == limit {
+			res.Truncated = true
+			break
+		}
+		res.Rows = append(res.Rows, []any{agent, machine, sess, fmtTS(started), fmtTS(ended), events, cwd, branch, title, oneLine(first, 160)})
+	}
+	return res, rows.Err()
+}
+
+func oneLine(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > n {
+		s = cutBytes(s, n) + "…"
+	}
+	return s
+}
+
+type event struct {
+	ts, line, text int64
+	kind           int
+	role, tool     string
+	source, body   string
+}
+
+func (r *Reader) events(ctx context.Context, db *sql.DB, q string, args ...any) ([]event, error) {
+	rows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []event
+	for rows.Next() {
+		var e event
+		if err := rows.Scan(&e.ts, &e.kind, &e.role, &e.tool, &e.source, &e.line, &e.text, &e.body); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+const eventCols = `d.ts, d.kind, coalesce(d.role, ''), coalesce(d.tool, ''), p.path, d.line, d.text_id, x.body
+	FROM docs d JOIN texts x ON x.id = d.text_id JOIN srcs p ON p.id = d.src`
+
+// Context returns the messages around one event (ref is source#line from search): before
+// and after count real messages, skipping tool calls and repeated lines.
+func (r *Reader) Context(ctx context.Context, session, refStr string, before, after, maxChars int, tools bool) (*store.Result, error) {
+	db, err := r.conn()
+	if err != nil {
+		return nil, err
+	}
+	session, err = r.resolveSession(ctx, db, session)
+	if err != nil {
+		return nil, err
+	}
+	i := strings.LastIndexByte(refStr, '#')
+	if i < 0 {
+		return nil, fmt.Errorf("ref %q: use the ref column from search (path#line)", refStr)
+	}
+	line, err := strconv.ParseInt(refStr[i+1:], 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("ref %q: %v", refStr, err)
+	}
+	source := refStr[:i]
+	var ts, src int64
+	if err := db.QueryRowContext(ctx, `SELECT d.ts, d.src FROM docs d JOIN srcs p ON p.id = d.src
+		WHERE d.sid IN (SELECT id FROM ses WHERE session = ?) AND p.path = ? AND d.line = ?`, session, source, line).Scan(&ts, &src); err != nil {
+		return nil, fmt.Errorf("event %s not found in session %s", refStr, session)
+	}
+	kinds := "d.kind IN (1, 2)"
+	if tools {
+		kinds = "1"
+	}
+	const inSession = `d.sid IN (SELECT id FROM ses WHERE session = ?)`
+	prev, err := r.events(ctx, db, `SELECT `+eventCols+` WHERE `+inSession+` AND `+kinds+` AND (d.ts, d.src, d.line) < (?, ?, ?)
+		ORDER BY d.ts DESC, d.src DESC, d.line DESC LIMIT ?`, session, ts, src, line, before*3+3)
+	if err != nil {
+		return nil, err
+	}
+	self, err := r.events(ctx, db, `SELECT `+eventCols+` WHERE `+inSession+` AND d.src = ? AND d.line = ?`, session, src, line)
+	if err != nil {
+		return nil, err
+	}
+	next, err := r.events(ctx, db, `SELECT `+eventCols+` WHERE `+inSession+` AND `+kinds+` AND (d.ts, d.src, d.line) > (?, ?, ?)
+		ORDER BY d.ts, d.src, d.line LIMIT ?`, session, ts, src, line, after*3+3)
+	if err != nil {
+		return nil, err
+	}
+	prev = collapse(prev, before)
+	for l, rr := 0, len(prev)-1; l < rr; l, rr = l+1, rr-1 {
+		prev[l], prev[rr] = prev[rr], prev[l]
+	}
+	next = collapse(next, after)
+	res := eventResult(append(append(prev, self...), next...), maxChars, source, line)
+	return res, nil
+}
+
+// collapse drops consecutive repeats of the same text and keeps n events.
+func collapse(es []event, n int) []event {
+	var out []event
+	for _, e := range es {
+		if len(out) > 0 && out[len(out)-1].text == e.text {
+			continue
+		}
+		out = append(out, e)
+		if len(out) == n {
+			break
+		}
+	}
+	return out
+}
+
+func eventResult(es []event, maxChars int, hitSource string, hitLine int64) *store.Result {
+	res := &store.Result{Columns: []string{"when", "role", "ref", "text"}, Rows: [][]any{}}
+	for _, e := range es {
+		role := e.role
+		if e.kind != KindMessage {
+			role = strings.TrimSpace(kindNames[e.kind] + " " + e.tool)
+		}
+		mark := ""
+		if e.source == hitSource && e.line == hitLine {
+			mark = "▶ "
+		}
+		body := e.body
+		if maxChars > 0 && len(body) > maxChars {
+			body = cutBytes(body, maxChars) + fmt.Sprintf("… [%d more bytes; read it with session or sql]", len(e.body)-maxChars)
+		}
+		res.Rows = append(res.Rows, []any{fmtTS(e.ts), mark + role, ref(e.source, e.line), body})
+	}
+	return res
+}
+
+// Session pages through one session's messages (and tool events with tools).
+func (r *Reader) Session(ctx context.Context, session string, offset, limit, maxChars int, tools bool) (*store.Result, error) {
+	db, err := r.conn()
+	if err != nil {
+		return nil, err
+	}
+	session, err = r.resolveSession(ctx, db, session)
+	if err != nil {
+		return nil, err
+	}
+	kinds := "d.kind IN (1, 2)"
+	if tools {
+		kinds = "1"
+	}
+	es, err := r.events(ctx, db, `SELECT `+eventCols+` WHERE d.sid IN (SELECT id FROM ses WHERE session = ?) AND `+kinds+`
+		ORDER BY d.ts, d.src, d.line LIMIT ? OFFSET ?`, session, limit+1, offset)
+	if err != nil {
+		return nil, err
+	}
+	more := len(es) > limit
+	if more {
+		es = es[:limit]
+	}
+	var title string
+	db.QueryRowContext(ctx, `SELECT coalesce(title,'') FROM ses WHERE session = ? ORDER BY title IS NULL LIMIT 1`, session).Scan(&title)
+	res := eventResult(es, maxChars, "", -1)
+	res.Truncated = more
+	if len(es) == 0 && offset == 0 {
+		return nil, fmt.Errorf("session %s has no indexed messages", session)
+	}
+	res.Note = "session " + session
+	if title != "" {
+		res.Note += ": " + title
+	}
+	if more {
+		res.Note += fmt.Sprintf("; next page: offset %d", offset+limit)
+	}
+	return res, nil
+}
+
+// Info describes the index for status and doctor.
+type Info struct {
+	Files, Docs, Texts, Sessions int64
+	Bytes                        int64
+	Updated                      string
+}
+
+// Stat reads index counts.
+func (r *Reader) Stat(ctx context.Context) (*Info, error) {
+	db, err := r.conn()
+	if err != nil {
+		return nil, err
+	}
+	in := &Info{}
+	db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM docs), (SELECT count(*) FROM texts),
+		(SELECT count(*) FROM ses), coalesce((SELECT v FROM meta WHERE k='updated'), '')`).Scan(&in.Files, &in.Docs, &in.Texts, &in.Sessions, &in.Updated)
+	if fi, err := os.Stat(r.path); err == nil {
+		in.Bytes = fi.Size()
+	}
+	return in, nil
+}

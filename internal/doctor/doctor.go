@@ -1,0 +1,228 @@
+// Package doctor compares the transcript files on this machine with what the store and the
+// search index hold, so missing or duplicated lines are visible instead of silent.
+package doctor
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/spa5k/agentlog/internal/config"
+	"github.com/spa5k/agentlog/internal/index"
+	"github.com/spa5k/agentlog/internal/ingest"
+	"github.com/spa5k/agentlog/internal/sources"
+	"github.com/spa5k/agentlog/internal/store"
+)
+
+// Report is the result of a check.
+type Report struct {
+	Files      int       // transcript files on disk
+	Complete   int       // files whose every line is stored
+	Active     int       // files written to in the last hour (may be ahead of the store)
+	Missing    []Problem // files with lines that are not stored
+	Duplicated []Problem // files with a line stored more than once
+	Gone       int       // stored files that no longer exist on disk (kept in the store)
+	Lines      int64     // lines on disk
+	Stored     int64     // distinct stored lines of those files
+	Index      *index.Info
+	IndexStale int // store files the index has not read yet
+	Took       time.Duration
+}
+
+// Problem is one file that does not match.
+type Problem struct {
+	Agent, Path string
+	Disk, Store int64
+}
+
+type stored struct{ rows, distinct int64 }
+
+// Run checks this machine's live sources against the store.
+func Run(ctx context.Context, c *config.Config) (*Report, error) {
+	t0 := time.Now()
+	rep := &Report{}
+	q, err := store.Open(c.StoreDir())
+	if err != nil {
+		return nil, err
+	}
+	defer q.Close()
+	res, err := q.Select(ctx, fmt.Sprintf(`SELECT machine, agent, source, count(*) AS n, count(DISTINCT line_no) AS d FROM t
+		WHERE (machine = %[1]s OR starts_with(machine, %[1]s || '.')) AND source IS NOT NULL GROUP BY ALL`, store.Quote(c.Machine)), 10_000_000, 10_000)
+	if err != nil {
+		return nil, err
+	}
+	have := map[string]stored{}
+	for _, r := range res.Rows {
+		machine, agent, source := fmt.Sprint(r[0]), fmt.Sprint(r[1]), fmt.Sprint(r[2])
+		k := key(machine, agent, source)
+		s := have[k]
+		s.rows += toInt(r[3])
+		s.distinct += toInt(r[4])
+		have[k] = s
+	}
+	seen := map[string]bool{}
+	files := sources.Find(ingest.Roots(c), c.Sources, nil)
+	for _, f := range files {
+		k := key(f.Machine, f.Agent, f.Rel())
+		if seen[k] {
+			continue // the .jsonl and .zst copy of one Codex session
+		}
+		seen[k] = true
+		n, mod, err := countLines(f.Path)
+		if err != nil {
+			continue
+		}
+		rep.Files++
+		rep.Lines += n
+		s := have[k]
+		rep.Stored += min(s.distinct, n)
+		switch {
+		case s.distinct >= n:
+			rep.Complete++
+		case time.Since(mod) < time.Hour:
+			rep.Active++
+		default:
+			rep.Missing = append(rep.Missing, Problem{f.Agent, f.Path, n, s.distinct})
+		}
+		if s.rows > s.distinct {
+			rep.Duplicated = append(rep.Duplicated, Problem{f.Agent, f.Path, s.distinct, s.rows})
+		}
+	}
+	live := map[string]bool{}
+	for _, n := range c.Sources {
+		live[n] = true
+	}
+	for k := range have {
+		parts := strings.SplitN(k, "|", 3)
+		if !seen[k] && live[parts[1]] && !strings.Contains(parts[2], "#") {
+			rep.Gone++
+		}
+	}
+	sort.Slice(rep.Missing, func(i, j int) bool {
+		return rep.Missing[i].Disk-rep.Missing[i].Store > rep.Missing[j].Disk-rep.Missing[j].Store
+	})
+	if index.Exists(config.StateDir()) {
+		r := index.NewReader(config.StateDir())
+		defer r.Close()
+		if in, err := r.Stat(ctx); err == nil {
+			rep.Index = in
+			rep.IndexStale = staleFiles(c.StoreDir(), in)
+		}
+	}
+	rep.Took = time.Since(t0)
+	return rep, nil
+}
+
+// key matches the ingest state key: Codex sessions are one file whether live or archived.
+func key(machine, agent, source string) string {
+	if agent == "codex" {
+		return machine + "|codex|" + strings.TrimSuffix(filepath.Base(source), ".zst")
+	}
+	return machine + "|" + agent + "|" + source
+}
+
+// countLines counts the complete non-blank lines, as ingest stores them.
+func countLines(path string) (int64, time.Time, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	var data []byte
+	if strings.HasSuffix(path, ".zst") {
+		data, err = sources.ReadZst(path)
+		if err == nil && len(data) > 0 && data[len(data)-1] != '\n' {
+			data = append(data, '\n')
+		}
+	} else {
+		data, err = os.ReadFile(path)
+	}
+	if err != nil {
+		return 0, fi.ModTime(), err
+	}
+	end := bytes.LastIndexByte(data, '\n')
+	if end < 0 {
+		return 0, fi.ModTime(), nil
+	}
+	var n int64
+	for _, l := range bytes.Split(data[:end], []byte{'\n'}) {
+		if len(bytes.TrimSpace(l)) > 0 {
+			n++
+		}
+	}
+	return n, fi.ModTime(), nil
+}
+
+func staleFiles(root string, in *index.Info) int {
+	n := 0
+	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() && p != root && strings.HasPrefix(d.Name(), ".") {
+			return filepath.SkipDir
+		}
+		if err == nil && !d.IsDir() && strings.HasSuffix(p, ".parquet") {
+			n++
+		}
+		return nil
+	})
+	return max(0, n-int(in.Files))
+}
+
+func toInt(v any) int64 {
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int32:
+		return int64(x)
+	case uint64:
+		return int64(x)
+	case float64:
+		return int64(x)
+	}
+	var n int64
+	fmt.Sscan(fmt.Sprint(v), &n)
+	return n
+}
+
+// Markdown renders the report.
+func (r *Report) Markdown(maxList int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "transcript files on this machine: %d (%d lines)\n", r.Files, r.Lines)
+	fmt.Fprintf(&b, "  complete in the store: %d\n", r.Complete)
+	fmt.Fprintf(&b, "  being written (last hour, next sync catches up): %d\n", r.Active)
+	fmt.Fprintf(&b, "  missing lines: %d files\n", len(r.Missing))
+	fmt.Fprintf(&b, "  stored more than once: %d files\n", len(r.Duplicated))
+	fmt.Fprintf(&b, "  kept in the store after the agent deleted the file: %d files\n", r.Gone)
+	if r.Lines > 0 {
+		fmt.Fprintf(&b, "  lines stored: %.3f%%\n", 100*float64(r.Stored)/float64(r.Lines))
+	}
+	list := func(title string, ps []Problem, a, bb string) {
+		if len(ps) == 0 {
+			return
+		}
+		fmt.Fprintf(&b, "\n%s:\n", title)
+		for i, p := range ps {
+			if i == maxList {
+				fmt.Fprintf(&b, "  … %d more\n", len(ps)-maxList)
+				break
+			}
+			fmt.Fprintf(&b, "  %s %s: %s %d, %s %d\n", p.Agent, p.Path, a, p.Disk, bb, p.Store)
+		}
+	}
+	list("missing lines (run agentlog sync; if it stays, report it)", r.Missing, "on disk", "stored")
+	list("stored more than once", r.Duplicated, "lines", "rows")
+	if r.Index == nil {
+		b.WriteString("\nsearch index: not built (run agentlog index)\n")
+	} else {
+		fmt.Fprintf(&b, "\nsearch index: %d store files, %d events, %d distinct texts, %d sessions, %.2f GiB, updated %s\n",
+			r.Index.Files, r.Index.Docs, r.Index.Texts, r.Index.Sessions, float64(r.Index.Bytes)/(1<<30), r.Index.Updated)
+		if r.IndexStale > 0 {
+			fmt.Fprintf(&b, "  %d store files not indexed yet (run agentlog index)\n", r.IndexStale)
+		}
+	}
+	fmt.Fprintf(&b, "\nchecked in %s\n", r.Took.Round(time.Millisecond))
+	return b.String()
+}

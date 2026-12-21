@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/spa5k/agentlog/internal/config"
+	"github.com/spa5k/agentlog/internal/doctor"
+	"github.com/spa5k/agentlog/internal/index"
 	"github.com/spa5k/agentlog/internal/ingest"
 	"github.com/spa5k/agentlog/internal/localcopy"
 	"github.com/spa5k/agentlog/internal/mcpserver"
@@ -43,12 +45,15 @@ Data:
   agentlog import [source...]         one-time import of old traces (see agentlog sources)
   agentlog push | pull                only the S3 part of sync
   agentlog compact [YYYY-MM...]       merge this machine's partitions into one file each
+  agentlog index [--rebuild]          update the local search index (sync does this too)
   agentlog status                     config, schedule, and what the store holds
+  agentlog doctor                     compare transcript files on disk with the store and the index
 
 Query:
-  agentlog search <words> [flags]     find events (see agentlog search -h)
-  agentlog sessions [flags]           list sessions
-  agentlog session <id>               print one session
+  agentlog search <words> [flags]     find messages, best match first (see agentlog search -h)
+  agentlog sessions [words] [flags]   list sessions, or the sessions that match words
+  agentlog session <id>               print one session's messages (an id prefix is enough)
+  agentlog context <id> <ref>         the messages around a search hit (ref from search)
   agentlog sql "<select>"             run read-only DuckDB SQL over view t
   agentlog mcp                        MCP server on stdio for agents
 
@@ -88,6 +93,12 @@ func main() {
 		err = withConfig(func(c *config.Config) error {
 			return locked(func() error { return doS3(ctx, c, cmd == "push", cmd == "pull", false) })
 		})
+	case "index":
+		err = cmdIndex(ctx, args)
+	case "doctor":
+		err = cmdDoctor(ctx, args)
+	case "context":
+		err = cmdContext(ctx, args)
 	case "compact":
 		err = withConfig(func(c *config.Config) error {
 			return locked(func() error { return doCompact(c, args, false) })
@@ -103,7 +114,7 @@ func main() {
 	case "sql":
 		err = cmdSQL(ctx, args)
 	case "mcp":
-		err = withConfig(func(c *config.Config) error { return mcpserver.Serve(ctx, c.StoreDir(), version) })
+		err = withConfig(func(c *config.Config) error { return mcpserver.Serve(ctx, c.StoreDir(), config.StateDir(), version) })
 	case "schedule":
 		err = cmdSchedule(args)
 	case "install-skill":
@@ -245,6 +256,9 @@ func cmdSync(ctx context.Context, args []string) error {
 				if !*quiet || n+rm > 0 {
 					fmt.Printf("%s local copy %s: %d copied, %d removed\n", stamp(), dst, n, rm)
 				}
+			}
+			if !c.SearchIndexDisabled() {
+				return doIndex(ctx, c, false, *quiet)
 			}
 			return nil
 		})
@@ -512,27 +526,51 @@ func parseInterspersed(fs *flag.FlagSet, args []string) []string {
 	}
 }
 
+// reader returns the search index reader, or nil when no index has been built.
+func reader() *index.Reader {
+	if !index.Exists(config.StateDir()) {
+		return nil
+	}
+	return index.NewReader(config.StateDir())
+}
+
 func cmdSearch(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("search", flag.ExitOnError)
 	f := filterFlags(fs)
-	limit := fs.Int("limit", 20, "maximum events")
-	snippet := fs.Int("snippet", 300, "characters of text around the match")
+	limit := fs.Int("limit", 20, "maximum hits")
+	perSession := fs.Int("per-session", 3, "hits per session (0 = no limit)")
+	tools := fs.Bool("tools", false, "also search tool calls and output")
+	anyWord := fs.Bool("any", false, "match any word instead of all")
+	sortBy := fs.String("sort", "hybrid", "hybrid (relevance with a mild boost for recent), relevance, or recent")
+	session := fs.String("session", "", "only this session (id or prefix)")
+	scan := fs.Bool("scan", false, "scan the whole store instead of the index (finds text the index cuts, slow)")
 	asJSON := fs.Bool("json", false, "print JSON")
 	words := parseInterspersed(fs, args)
+	query := strings.Join(words, " ")
+	if r := reader(); r != nil && !*scan {
+		defer r.Close()
+		return printResult(*asJSON)(r.Search(ctx, query, *f, index.Options{Tools: *tools, Any: *anyWord, Sort: *sortBy,
+			Session: *session, Limit: *limit, Snippet: 24, PerSession: *perSession}))
+	}
 	q, err := openQuery()
 	if err != nil {
 		return err
 	}
 	defer q.Close()
-	return printResult(*asJSON)(q.Search(ctx, strings.Join(words, " "), *f, *limit, *snippet))
+	return printResult(*asJSON)(q.Search(ctx, query, *f, *limit, 300))
 }
 
 func cmdSessions(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("sessions", flag.ExitOnError)
 	f := filterFlags(fs)
 	limit := fs.Int("limit", 20, "maximum sessions")
+	tools := fs.Bool("tools", false, "with words: also match tool calls and output")
 	asJSON := fs.Bool("json", false, "print JSON")
 	words := parseInterspersed(fs, args)
+	if r := reader(); r != nil {
+		defer r.Close()
+		return printResult(*asJSON)(r.Sessions(ctx, strings.Join(words, " "), *f, *limit, *tools))
+	}
 	q, err := openQuery()
 	if err != nil {
 		return err
@@ -546,11 +584,16 @@ func cmdSession(ctx context.Context, args []string) error {
 	offset := fs.Int("offset", 0, "events to skip")
 	limit := fs.Int("limit", 100, "events to print")
 	maxText := fs.Int("max-text", 2000, "characters per event")
-	all := fs.Bool("all", false, "include events without text")
+	tools := fs.Bool("tools", false, "include tool calls and output")
+	all := fs.Bool("all", false, "every stored event, from the store (metadata too, full text)")
 	asJSON := fs.Bool("json", false, "print JSON")
 	pos := parseInterspersed(fs, args)
 	if len(pos) != 1 {
 		return errors.New("usage: agentlog session <session-id>")
+	}
+	if r := reader(); r != nil && !*all {
+		defer r.Close()
+		return printResult(*asJSON)(r.Session(ctx, pos[0], *offset, *limit, *maxText, *tools))
 	}
 	q, err := openQuery()
 	if err != nil {
@@ -558,6 +601,39 @@ func cmdSession(ctx context.Context, args []string) error {
 	}
 	defer q.Close()
 	return printResult(*asJSON)(q.Session(ctx, pos[0], *offset, *limit, *maxText, *all))
+}
+
+func cmdContext(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("context", flag.ExitOnError)
+	before := fs.Int("before", 4, "messages before the hit")
+	after := fs.Int("after", 4, "messages after the hit")
+	maxText := fs.Int("max-text", 2000, "characters per event")
+	tools := fs.Bool("tools", false, "include tool calls and output")
+	asJSON := fs.Bool("json", false, "print JSON")
+	pos := parseInterspersed(fs, args)
+	if len(pos) != 2 {
+		return errors.New("usage: agentlog context <session-id> <ref>   (both from agentlog search)")
+	}
+	r := reader()
+	if r == nil {
+		return errors.New("no search index yet: run agentlog index")
+	}
+	defer r.Close()
+	return printResult(*asJSON)(r.Context(ctx, pos[0], pos[1], *before, *after, *maxText, *tools))
+}
+
+func cmdDoctor(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	list := fs.Int("list", 20, "files to list per problem")
+	fs.Parse(args)
+	return withConfig(func(c *config.Config) error {
+		rep, err := doctor.Run(ctx, c)
+		if err != nil {
+			return err
+		}
+		fmt.Print(rep.Markdown(*list))
+		return nil
+	})
 }
 
 func cmdSQL(ctx context.Context, args []string) error {
@@ -575,6 +651,27 @@ func cmdSQL(ctx context.Context, args []string) error {
 	}
 	defer q.Close()
 	return printResult(*asJSON)(q.Select(ctx, strings.Join(pos, " "), *maxRows, *maxCell))
+}
+
+func cmdIndex(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("index", flag.ExitOnError)
+	rebuild := fs.Bool("rebuild", false, "delete the index and build it again")
+	fs.Parse(args)
+	return withConfig(func(c *config.Config) error {
+		return locked(func() error { return doIndex(ctx, c, *rebuild, false) })
+	})
+}
+
+func doIndex(ctx context.Context, c *config.Config, rebuild, quiet bool) error {
+	st, err := index.Update(ctx, c.StoreDir(), config.StateDir(), rebuild)
+	if err != nil {
+		return fmt.Errorf("index: %w", err)
+	}
+	if !quiet || st.Added+st.Removed > 0 {
+		fmt.Printf("%s index: %d store files added, %d dropped, %d events, %d new texts in %s\n",
+			stamp(), st.Added, st.Removed, st.Docs, st.Texts, st.Took.Round(time.Millisecond))
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- schedule / skills

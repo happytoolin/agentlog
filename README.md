@@ -86,17 +86,45 @@ claude mcp add --scope user agentlog -- agentlog mcp
 codex mcp add agentlog -- agentlog mcp
 ```
 
-Tools: `search`, `sessions`, `session`, `stats`, `sql`. They all accept filters by agent, machine, project, branch and time,
-for example `since: "7d"`.
+Tools:
+
+| Tool | What it does |
+|---|---|
+| `search` | Ranked full-text search over messages and compaction summaries (BM25 with a mild recency boost). Tool calls and output are included only with `include_tools`. Each hit has a session title, how many hits the session has, and a `ref`. |
+| `context` | The messages around a hit (`session_id` + `ref`), with repeats and tool noise left out. |
+| `session` | One conversation, paged. A 6-character session id prefix is enough. |
+| `sessions` | Recent sessions with title, folder, branch and first prompt, or the sessions that match a query. |
+| `stats` | Events, sessions and tokens by agent, machine, model, month, day, project or branch. |
+| `sql` | One read-only DuckDB SELECT over every stored event, including the raw line. |
+
+Every tool accepts filters by agent, machine, project, branch and time, such as `since: "7d"`. Every response has a hard
+size limit and tells the agent how to page.
 
 The CLI offers the same queries:
 
 ```sh
 agentlog search "duckdb appender" --since 30d
+agentlog search "permission denied" --tools --project agentlog
 agentlog sessions --project agentlog
+agentlog context <session-id> <ref>
 agentlog session <session-id>
 agentlog sql "SELECT model, sum(output_tokens) FROM t WHERE ts > now() - INTERVAL 7 DAY GROUP BY 1 ORDER BY 2 DESC"
+agentlog doctor     # are all lines on disk in the store, and is the index current?
 ```
+
+### Search index
+
+`sync` keeps a local SQLite FTS5 index in the state folder (`index.db`). It is built from the Parquet store, never synced,
+and can be deleted or rebuilt at any time (`agentlog index --rebuild`). It stores:
+- what the user and agents said, with injected blocks such as system reminders and command output removed;
+- compaction summaries;
+- the first 1,500 characters of each tool call and its output.
+
+Identical texts are stored once. Session titles come from the agents' own title lines.
+
+On a store of 6.7M events (both of the author's machines), a full build takes about 2.5 minutes. The index is about 3.8 GB.
+Most searches answer in 1–20 ms; a word in 70,000 messages takes about 300 ms. Turn the index off with
+`[search] index = false`; search then scans the store (seconds).
 
 View `t` has these columns: `agent, machine, month, session_id, is_subagent, ts, type, role, model, tool, cwd, git_branch,
 input_tokens, output_tokens, cache_read_tokens, text, source, line_no, raw`.

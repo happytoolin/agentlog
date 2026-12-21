@@ -6,29 +6,39 @@ description: Search and read past AI agent sessions (Claude Code, Codex, Cursor,
 # Search past agent sessions
 
 agentlog stores every agent session from every machine of the user. If the
-`agentlog` MCP tools (search, sessions, session, stats, sql) are available, use
-them. Otherwise use the CLI below. Both are read-only.
+`agentlog` MCP tools (search, sessions, session, context, stats, sql) are
+available, use them. Otherwise use the CLI below. Both are read-only.
 
 ## Find
 
 ```sh
-agentlog search <words> [--agent codex] [--project workflow-builder] [--since 7d] [--limit 20]
+agentlog search <words> [--project workflow-builder] [--since 7d] [--agent codex] [--tools]
 agentlog sessions [<words>] [--machine laptop] [--branch main] [--since 2026-01-01]
 ```
 
-- `search` returns events whose text contains every word, newest first, with a
-  snippet, the session id and the folder.
-- `sessions` lists sessions with time range, folder, branch and first prompt.
-- Subagents and automatic sessions (Codex approval reviews) are hidden unless
-  you add `--subagents`.
+- `search` ranks messages and compaction summaries by relevance, with a mild
+  boost for recent ones. Every word must match (`--any` for any word). Quote a
+  phrase: `"rate limit"`. A trailing `*` matches a prefix: `deploy*`.
+- Use distinctive words: names, identifiers, file names, error text. Words like
+  `error` or `fix` match thousands of messages.
+- Tool calls and output are left out by default. Add `--tools` when you look for
+  a command, a file's content, or error output.
+- Each hit shows the session id, the session title, how many hits the session
+  has, and a `ref` (`path#line`) that points at the exact event.
+- `sessions` without words lists the newest sessions with title, folder,
+  branch and first prompt. With words, it lists the sessions that match, best first.
+- Subagents and automatic sessions are hidden unless you add `--subagents`.
 
 ## Read
 
 ```sh
-agentlog session <session-id> [--offset 0] [--limit 100] [--max-text 2000]
+agentlog context <session-id> <ref> [--before 4] [--after 4]   # messages around a hit
+agentlog session <session-id> [--offset 0] [--limit 100]       # the whole conversation, paged
 ```
 
-Read a long session a page at a time with `--offset`.
+- A session id prefix of 6 or more characters is enough.
+- `session` shows messages only, without repeats. Add `--tools` for tool events,
+  or `--all` for every stored event with its full text.
 
 ## Anything else: SQL
 
@@ -42,6 +52,10 @@ View `t` columns: `agent`, `machine`, `month`, `session_id`, `is_subagent`, `ts`
 `<db>#<table>`), `line_no`, `raw` (the exact original record; use
 `raw->>'$.path'` for other fields).
 
+SQL scans the Parquet store, so it sees full tool output that search only
+indexes in part. Filter by `month`, `agent` and `machine` first; they are
+partition columns and make queries fast.
+
 Examples:
 
 ```sql
@@ -49,11 +63,9 @@ Examples:
 SELECT agent, model, sum(output_tokens) FROM t
 WHERE month = strftime(now(), '%Y-%m') AND output_tokens IS NOT NULL GROUP BY ALL ORDER BY 3 DESC;
 
--- user prompts of one project last week (Claude Code)
-SELECT ts, left(text, 200) FROM t
-WHERE agent = 'claude' AND type = 'user' AND cwd ILIKE '%myproject%' AND ts > now() - INTERVAL 7 DAY
-  AND coalesce(raw->>'$.message.content[0].type', '') <> 'tool_result'
-ORDER BY ts DESC LIMIT 30;
+-- every command a session ran (Claude Code)
+SELECT ts, raw->>'$.message.content[0].input.command' AS cmd FROM t
+WHERE session_id = '<id>' AND tool = 'Bash' ORDER BY ts;
 ```
 
 Notes:
