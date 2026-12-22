@@ -52,6 +52,7 @@ func cases() []tc {
 		{"aws secret", "aws_secret_access_key = " + awsSecret, awsSecret, "aws-secret"},
 		{"aws secret json", `{"SecretAccessKey": "` + awsSecret + `"}`, awsSecret, "aws-secret"},
 		{"google", "key=" + goog, goog, "google"},
+		{"google ending in -", "key=" + goog[:38] + "-&x=1", goog[:38] + "-", "google"},
 		{"slack", "SLACK_BOT_TOKEN=" + slack, slack, "slack"},
 		{"stripe", "stripe " + stripe, stripe, "stripe"},
 		{"npm", "//registry.npmjs.org/:_authToken=" + npm, npm, "npm"},
@@ -70,6 +71,10 @@ var clean = []string{
 	"sk-learn-pipeline-for-the-whole-data-team-and-more-words",
 	"sk-" + strings.Repeat("a_b", 30),
 	"xoxo-gossip-girl-season-one-episode",
+	// Chance matches inside base64url data.
+	`{"data":"` + fake("", 60, alnum) + "/AIza" + fake("", 60, alnum) + `"}`,
+	`{"encrypted_content":"gAAAAAB` + fake("", 60, alnum+"_") + "-hf_" + fake("", 50, alnum) + `"}`,
+	`{"signature":"` + fake("", 60, alnum+"_") + "-sk-" + fake("", 40, alnum) + "-AIza" + fake("", 60, alnum) + `"}`,
 	"eyJhbGciOi is a JWT header prefix",
 	"Authorization: Bearer $TOKEN",
 	"AKIA is the AWS access key prefix",

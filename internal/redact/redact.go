@@ -27,8 +27,10 @@ type Rule struct {
 	Hints []string
 }
 
-// wordStart matches the start of text, a non-word character, or a JSON escape (\n, \t ...).
-const wordStart = `(^|[^A-Za-z0-9_]|\\[nrtbf])`
+// wordStart matches the start of text, a character that cannot be part of a token, or a
+// JSON escape (\n, \t ...). "-" counts as part of one: base64url data (encrypted reasoning,
+// signatures) is long enough to contain "-hf_" or "-sk-" by chance.
+const wordStart = `(^|[^A-Za-z0-9_-]|\\[nrtbf])`
 
 // Builtin are the rules applied by default. Each needs a fixed prefix or structure, so
 // ordinary text and code rarely match.
@@ -42,7 +44,8 @@ var Builtin = []Rule{
 	{Name: "aws", Pattern: `(?:AKIA|ASIA)[0-9A-Z]{16}\b`, Word: true, Hints: []string{"AKIA", "ASIA"}},
 	{Name: "aws-secret", Pattern: `((?i:aws_secret_access_key|secret_access_key|secretaccesskey)\\?["']?\s*[:=]\s*\\?["']?)[A-Za-z0-9/+]{40}\b`, Keep: true,
 		Hints: []string{"ecret_access_key", "ECRET_ACCESS_KEY", "ecretAccessKey"}},
-	{Name: "google", Pattern: `AIza[0-9A-Za-z_-]{35}`, Word: true, Hints: []string{"AIza"}},
+	// Exactly 39 characters: "AIza" also occurs by chance in longer base64 data.
+	{Name: "google", Pattern: `AIza[0-9A-Za-z_-]{34}(?:[0-9A-Za-z_]\b|-\B)`, Word: true, Hints: []string{"AIza"}},
 	{Name: "slack", Pattern: `xox[abposr]-[0-9][A-Za-z0-9-]{9,}`, Word: true, Hints: []string{"xox"}},
 	{Name: "stripe", Pattern: `[rs]k_live_[A-Za-z0-9]{20,}`, Word: true, Hints: []string{"k_live_"}},
 	{Name: "npm", Pattern: `npm_[A-Za-z0-9]{36}\b`, Word: true, Hints: []string{"npm_"}},

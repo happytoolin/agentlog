@@ -149,7 +149,8 @@ SELECT * FROM read_parquet('~/.agentlog/store/**/*.parquet', hive_partitioning =
 - `push` uploads this machine's folders. It removes a remote file only when compaction or redaction replaced it (listed in
   the folder's `.superseded` file), and moves it to `.trash/<date>/` in the bucket first. A file that is only missing
   locally is kept, and `pull` restores it. `agentlog trash` lists the trash; `agentlog trash empty` deletes it.
-- `pull` downloads the folders of the other machines.
+- `pull` downloads the folders of the other machines. `push` uploads each folder's `.superseded` file after the new files, and
+  `pull` ignores the files it names, so pulling while another machine replaces files does not leave both copies.
 
 ## Configuration
 

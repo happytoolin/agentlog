@@ -2,16 +2,23 @@
 //
 // Each machine owns its partitions (machine=<id> and machine=<id>.<sandbox>): it uploads
 // them and is the only writer of those keys. Pull downloads every other machine's
-// partitions. Objects that push deletes (merged by compaction) are first copied to
-// .trash/<date>/ in the same bucket.
+// partitions. Objects that push deletes (replaced by compaction or redaction) are first
+// copied to .trash/<date>/ in the same bucket.
+//
+// Replacing files is not atomic, so push works folder by folder in a fixed order: the new
+// files, then the folder's .superseded list, and after that the old files go to the trash.
+// Pull ignores files named in that list, so a machine that pulls in the middle does not
+// keep both the old and the new copy of the same rows.
 package s3sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,6 +29,7 @@ import (
 	awscfg "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/spa5k/agentlog/internal/config"
 	"github.com/spa5k/agentlog/internal/store"
 )
@@ -73,22 +81,73 @@ type Object struct {
 
 // List returns every Parquet object under the prefix (excluding .trash/).
 func (c *Client) List(ctx context.Context) (map[string]Object, error) {
-	out := map[string]Object{}
+	files, _, err := c.list(ctx)
+	return files, err
+}
+
+// list returns the Parquet objects, and the size of each folder's .superseded list.
+func (c *Client) list(ctx context.Context) (map[string]Object, map[string]int64, error) {
+	out, lists := map[string]Object{}, map[string]int64{}
 	p := s3.NewListObjectsV2Paginator(c.s3, &s3.ListObjectsV2Input{Bucket: &c.bucket, Prefix: aws.String(c.prefix)})
 	for p.HasMorePages() {
 		page, err := p.NextPage(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, o := range page.Contents {
 			k := strings.TrimPrefix(aws.ToString(o.Key), c.prefix)
-			if strings.HasPrefix(k, ".trash/") || !strings.HasSuffix(k, ".parquet") {
-				continue
+			switch {
+			case strings.HasPrefix(k, ".trash/"):
+			case strings.HasSuffix(k, ".parquet"):
+				out[k] = Object{Key: k, Size: aws.ToInt64(o.Size)}
+			case path.Base(k) == store.SupersededFile:
+				lists[path.Dir(k)] = aws.ToInt64(o.Size)
 			}
-			out[k] = Object{Key: k, Size: aws.ToInt64(o.Size)}
 		}
 	}
-	return out, nil
+	return out, lists, nil
+}
+
+// replaced reads the bucket's .superseded lists and returns the listed files that a newer
+// file has replaced. Only folders with more than one file can hold any.
+func (c *Client) replaced(ctx context.Context, files map[string]Object, lists map[string]int64) (map[string]bool, error) {
+	count := map[string]int{}
+	for k := range files {
+		count[path.Dir(k)]++
+	}
+	var dirs []string
+	for d, n := range count {
+		if _, ok := lists[d]; ok && n > 1 {
+			dirs = append(dirs, d)
+		}
+	}
+	out := map[string]bool{}
+	var omu sync.Mutex
+	err := parallel(ctx, dirs, 8, func(d string) error {
+		names, err := c.readList(ctx, d)
+		if err != nil {
+			return err
+		}
+		omu.Lock()
+		defer omu.Unlock()
+		for _, n := range strings.Fields(string(names)) {
+			if _, ok := files[d+"/"+n]; ok {
+				out[d+"/"+n] = true
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (c *Client) readList(ctx context.Context, dir string) ([]byte, error) {
+	key := c.prefix + dir + "/" + store.SupersededFile
+	o, err := c.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: &c.bucket, Key: &key})
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", key, err)
+	}
+	defer o.Body.Close()
+	return io.ReadAll(o.Body)
 }
 
 // Check verifies the bucket can be listed and written.
@@ -134,39 +193,73 @@ func machineOf(key string) string {
 // Stats counts what a sync did.
 type Stats struct{ Uploaded, Downloaded, Deleted, Restored, Bytes int64 }
 
-// Push uploads this machine's files that are missing or differ on the bucket, and
-// removes this machine's remote files that no longer exist locally.
+// Push uploads this machine's files that are missing or differ on the bucket, and moves
+// this machine's remote files that compaction or redaction replaced to the trash.
 func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) {
 	local, err := localFiles(root, func(m string) bool { return store.IsOwn(m, machine) })
 	if err != nil {
 		return Stats{}, err
 	}
-	remote, err := c.List(ctx)
+	remote, lists, err := c.list(ctx)
 	if err != nil {
 		return Stats{}, err
 	}
 	var st Stats
 	var todo []string
+	left := map[string]int{} // uploads left per folder
+	dirs := map[string]bool{}
 	for k, size := range local {
+		dirs[path.Dir(k)] = true
 		if r, ok := remote[k]; !ok || r.Size != size {
 			todo = append(todo, k)
+			left[path.Dir(k)]++
 		}
 	}
-	err = parallel(ctx, todo, 8, func(k string) error {
-		f, err := os.Open(filepath.Join(root, filepath.FromSlash(k)))
+	// Folder by folder, so that each .superseded list follows its new files closely.
+	sort.Strings(todo)
+	pushList := func(dir string) error {
+		k := dir + "/" + store.SupersededFile
+		fi, err := os.Stat(filepath.Join(root, filepath.FromSlash(k)))
+		if os.IsNotExist(err) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		fi, _ := f.Stat()
-		key := c.prefix + k
-		if _, err := c.s3.PutObject(ctx, &s3.PutObjectInput{Bucket: &c.bucket, Key: &key, Body: f, ContentLength: aws.Int64(fi.Size())}); err != nil {
-			return fmt.Errorf("upload %s: %w", k, err)
+		// The list only grows, so an equal size means it is already there.
+		if size, ok := lists[dir]; ok && size == fi.Size() {
+			return nil
 		}
-		st.add(&st.Uploaded, fi.Size())
+		_, err = c.upload(ctx, root, k)
+		return err
+	}
+	var lmu sync.Mutex
+	err = parallel(ctx, todo, 8, func(k string) error {
+		n, err := c.upload(ctx, root, k)
+		if err != nil {
+			return err
+		}
+		st.add(&st.Uploaded, n)
+		dir := path.Dir(k)
+		lmu.Lock()
+		left[dir]--
+		last := left[dir] == 0
+		lmu.Unlock()
+		if last {
+			return pushList(dir)
+		}
 		return nil
 	})
 	if err != nil {
+		return st, err
+	}
+	var quiet []string // folders without new files, whose list may still be missing
+	for d := range dirs {
+		if _, ok := left[d]; !ok {
+			quiet = append(quiet, d)
+		}
+	}
+	if err := parallel(ctx, quiet, 8, pushList); err != nil {
 		return st, err
 	}
 	// Remote files of this machine that compaction merged into another file. Files that are
@@ -191,14 +284,45 @@ func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) 
 	return st, nil
 }
 
+func (c *Client) upload(ctx context.Context, root, k string) (int64, error) {
+	f, err := os.Open(filepath.Join(root, filepath.FromSlash(k)))
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	key := c.prefix + k
+	if _, err := c.s3.PutObject(ctx, &s3.PutObjectInput{Bucket: &c.bucket, Key: &key, Body: f, ContentLength: aws.Int64(fi.Size())}); err != nil {
+		return 0, fmt.Errorf("upload %s: %w", k, err)
+	}
+	return fi.Size(), nil
+}
+
 // Pull downloads the other machines' files that are missing or differ locally, and
-// removes local copies of other machines' files that are gone remotely. It also restores
+// removes local copies of other machines' files that are gone or replaced remotely. It also restores
 // this machine's own files that are on the bucket but missing locally and were not merged
 // by compaction (for example after the store folder was lost).
 func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) {
-	remote, err := c.List(ctx)
+	remote, lists, err := c.list(ctx)
 	if err != nil {
 		return Stats{}, err
+	}
+	old, err := c.replaced(ctx, remote, lists)
+	if err != nil {
+		return Stats{}, err
+	}
+	if len(old) > 0 {
+		// A list is uploaded after the files that replace its entries, so a listing made
+		// after reading it has them; the first listing may not.
+		if remote, _, err = c.list(ctx); err != nil {
+			return Stats{}, err
+		}
+		for k := range old {
+			delete(remote, k)
+		}
 	}
 	local, err := localFiles(root, func(m string) bool { return !store.IsOwn(m, machine) })
 	if err != nil {
@@ -222,6 +346,10 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 	err = parallel(ctx, todo, 8, func(k string) error {
 		key := c.prefix + k
 		out, err := c.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: &c.bucket, Key: &key})
+		var gone *types.NoSuchKey
+		if errors.As(err, &gone) {
+			return nil // replaced since the listing: the next pull gets the new file
+		}
 		if err != nil {
 			return fmt.Errorf("download %s: %w", k, err)
 		}
