@@ -249,7 +249,7 @@ func Rewrite(dirs []string, logf func(string, ...any)) (int, error) {
 			return n, fmt.Errorf("rewrite %s: %w", d, err)
 		}
 		reason := "large row groups"
-		if maxGroup.Int64 <= rowGroupSize {
+		if maxGroup.Int64 <= maxRowGroup {
 			if err := loadCandidates(db, list); err != nil {
 				return n, fmt.Errorf("rewrite %s: find secrets: %w", d, err)
 			}
@@ -280,8 +280,10 @@ func loadCandidates(db *sql.DB, list string) error {
 	return err
 }
 
-// rowGroupSize matches ROW_GROUP_SIZE in ParquetOptions.
-const rowGroupSize = 10000
+// maxRowGroup is the largest row group Rewrite leaves alone. DuckDB treats ROW_GROUP_SIZE
+// in ParquetOptions (10000) as a minimum and writes 10240 to about 12000 rows; files from
+// before that option have up to 122880.
+const maxRowGroup = 30000
 
 func compactDB() (*sql.DB, error) {
 	db, err := sql.Open("duckdb", "")

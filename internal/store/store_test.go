@@ -192,6 +192,39 @@ func TestRewriteRedacts(t *testing.T) {
 	}
 }
 
+// A file agentlog wrote itself must not count as one with large row groups, although
+// DuckDB makes its row groups a little larger than asked. Older, really large ones count.
+func TestRewriteLargeRowGroups(t *testing.T) {
+	root := t.TempDir()
+	writeStore(t, root, "m", 40000, "big")
+	dirs := OwnDirs(root, "m")
+	quiet := func(string, ...any) {}
+	if n, err := Rewrite(dirs, quiet); err != nil || n != 0 {
+		t.Errorf("rewrite of a new file: %d folders, %v (want 0)", n, err)
+	}
+	files, _ := filepath.Glob(filepath.Join(dirs[0], "*.parquet"))
+	if len(files) != 1 {
+		t.Fatalf("files: %v", files)
+	}
+	db, err := compactDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	old := filepath.Join(dirs[0], "old.parquet")
+	if _, err := db.Exec("COPY (SELECT * FROM read_parquet(" + Quote(files[0]) + ", hive_partitioning=false)) TO " + Quote(old) + " (FORMAT parquet, ROW_GROUP_SIZE 122880)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{1, 0} {
+		if n, err := Rewrite(dirs, quiet); err != nil || n != want {
+			t.Errorf("rewrite %d of an old file: %d folders, %v (want %d)", i+1, n, err, want)
+		}
+	}
+}
+
 func TestRawOnlyInTRaw(t *testing.T) {
 	root := t.TempDir()
 	writeStore(t, root, "m", 3, "r1")
