@@ -152,6 +152,9 @@ droid plugin marketplace add https://github.com/spa5k/agentlog && droid plugin i
 In Codex, open `/hooks` once and approve the hooks; it skips them until you do. If you registered the MCP server or ran
 `agentlog install-skill` before, remove those copies, or the tools and skills appear twice.
 
+If `claude plugin update` says it could not refresh the marketplace, run `claude plugin marketplace remove agentlog` and then the
+two `claude` commands above again.
+
 The hooks start a sync in the background and never hold up the agent:
 
 | When | What happens |
