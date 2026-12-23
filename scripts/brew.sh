@@ -19,7 +19,6 @@ cat > "$tmp/agentlog.rb" <<EOT
 class Agentlog < Formula
   desc "Back up AI coding agent sessions and let your agents search them"
   homepage "https://github.com/$repo"
-  version "${v#v}"
   license "MIT"
 
   on_macos do
