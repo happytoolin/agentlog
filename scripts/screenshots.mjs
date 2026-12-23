@@ -1,11 +1,12 @@
 // Make the pictures in docs/ from invented sessions, never from real ones.
+// Run scripts/cards.mjs afterwards: it makes the share images from these.
 // Usage: PLAYWRIGHT=<path of playwright-core> [CHROME=<browser>] node scripts/screenshots.mjs
 //
 // It writes made-up transcripts in the agents' own formats to a temporary home folder, runs
 // the normal sync on them, and photographs `agentlog ui`.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -225,6 +226,12 @@ try {
       await page.mouse.move(900, 460);
       await page.screenshot({ path: join(docs, "search.png") });
     }
+    if (colorScheme === "dark") {
+      await page.setViewportSize({ width: 1200, height: 620 });
+      await page.getByText("Context compacted").first().evaluate((e) => e.scrollIntoView({ block: "center" }));
+      await page.mouse.move(900, 600);
+      await page.screenshot({ path: join(docs, "compaction.png") });
+    }
     // The server counts "last 30 days" from today, so ask it for the days before NOW instead.
     await page.route(/since=[36]0d/, (r) => r.continue({ url: r.request().url().replace("since=30d", "since=2026-02-10").replace("since=60d", "since=2026-01-11").replace("until=30d", "until=2026-02-10") }));
     await page.setViewportSize({ width: 1200, height: 1060 });
@@ -235,19 +242,6 @@ try {
     await page.screenshot({ path: join(docs, `insights-${colorScheme}.png`) });
     await page.close();
   }
-  const img = (f, type) => `data:${type};base64,${readFileSync(f).toString("base64")}`;
-  const card = await browser.newPage({ viewport: { width: 1280, height: 640 } });
-  await card.setContent(`<style>
-    body { margin: 0; height: 640px; overflow: hidden; position: relative; background: #f4f6ff; color: #1c1d20; font-family: system-ui, sans-serif; }
-    div { position: absolute; left: 72px; top: 178px; width: 400px; }
-    h1 { display: flex; align-items: center; gap: 18px; margin: 0 0 22px; font-size: 58px; letter-spacing: -1.5px; }
-    p { margin: 0; font-size: 28px; line-height: 1.35; color: #4b4e57; }
-    .sub { margin-top: 14px; font-size: 21px; opacity: .8; }
-    .shot { position: absolute; left: 540px; top: 72px; width: 1000px; border-radius: 14px; box-shadow: 0 0 0 1px #0001, 0 24px 70px #3b5bdb33; }
-  </style><div><h1><img width="68" src="${img(join(root, "internal/ui/static/icon.svg"), "image/svg+xml")}">agentlog</h1>
-  <p>Your agents forget.<br>agentlog doesn't.</p><p class="sub">A permanent archive of every coding agent session, and lossless context for your agents.</p></div>
-  <img class="shot" src="${img(join(docs, "ui-light.png"), "image/png")}">`);
-  await card.screenshot({ path: join(docs, "social.png") });
 } finally {
   await browser.close();
   ui.removeAllListeners("exit");
