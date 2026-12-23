@@ -18,7 +18,8 @@ brew install happytoolin/happytap/agentlog
 ```
 
 **macOS or Linux without Homebrew.** The script picks the latest release for this system, checks its SHA-256 and puts
-the program in `~/.local/bin`. It does not use `sudo` and changes nothing else.
+the program in `~/.local/bin`. It does not use `sudo`. In a terminal it then offers to connect the agents (`agentlog connect`); when
+you run it, it changes nothing else.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/happytoolin/agentlog/main/install.sh | sh

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Install the latest agentlog release for macOS or Linux.
 # Usage: curl -fsSL https://raw.githubusercontent.com/happytoolin/agentlog/main/install.sh | sh
+# It asks before it connects agentlog to your agents (agentlog connect), and does not without a terminal.
 # Settings: AGENTLOG_VERSION=v0.1.0 for another version, AGENTLOG_BIN=<folder> instead of ~/.local/bin.
 set -eu
 
@@ -56,7 +57,17 @@ main() {
     *":$bin:"*) ;;
     *) echo "Add $bin to your PATH, for example: export PATH=\"$bin:\$PATH\"" ;;
   esac
-  echo "Next: run 'agentlog guide', or ask your agent to set up agentlog."
+  # The script itself can come in on standard input, so ask on the terminal.
+  if "$bin/agentlog" help | grep -q 'agentlog connect'; then
+    if [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
+      printf '\nYour coding agents can use the archive through a plugin, or skills and an MCP server:\n'
+      "$bin/agentlog" connect </dev/tty || echo "Not every agent is connected. Try again with: agentlog connect"
+      echo
+    else
+      echo "To let your agents use it: agentlog connect"
+    fi
+  fi
+  echo "Next: choose what to back up. Run 'agentlog guide', or tell your agent: run agentlog guide and set up agentlog with me."
 }
 
 main "$@"

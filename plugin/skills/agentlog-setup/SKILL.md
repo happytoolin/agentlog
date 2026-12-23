@@ -104,24 +104,25 @@ anything already stored, so they are safe to run again.
 
 ## 7. Connect the agents
 
-For Claude Code, Codex and Factory Droid, install the plugin. It holds the MCP
-server, the skills, and hooks that sync after a turn and tell the agent where its
-earlier messages are after a compaction:
+Run `agentlog connect </dev/null`. It lists the agents it found and what it would
+add, and changes nothing. Show the user the list, ask which ones they want, then:
 
 ```sh
-claude plugin marketplace add happytoolin/agentlog && claude plugin install agentlog@agentlog
-codex plugin marketplace add happytoolin/agentlog && codex plugin add agentlog@agentlog
-droid plugin marketplace add https://github.com/happytoolin/agentlog && droid plugin install agentlog@agentlog
+agentlog connect --yes                # all of them
+agentlog connect claude cursor --yes  # only these
 ```
 
+- Claude Code, Codex and Factory Droid get the plugin: the MCP server, the skills,
+  and hooks that sync after a turn and tell the agent where its earlier messages
+  are after a compaction.
+- Cursor and pi get the skills and the MCP server. GitHub Copilot, OpenCode and
+  Z Code get the skills, which use the command line.
 - Tell the user to open `/hooks` in Codex once and approve the hooks. Do not
   approve them for the user or bypass the approval.
-- If the MCP server or the skills were added separately before, offer to remove
-  those copies, or they appear twice.
+- If it says that a skill shows twice, offer to remove the older copy.
 
-For other agents, add the skills to their own folder, such as
-`agentlog install-skill --dirs ~/.pi/agent/skills`, and a stdio MCP server with
-command `agentlog mcp`.
+For another agent, use `agentlog install-skill --dirs <its skill folder>` and a
+stdio MCP server with command `agentlog mcp`.
 
 ## 8. Confirm
 

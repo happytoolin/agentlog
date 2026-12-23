@@ -39,7 +39,8 @@ Setup:
   agentlog init [flags]               write the config (see agentlog init -h)
   agentlog schedule install|remove|status
   agentlog guide                      print the setup guide, for an agent to follow
-  agentlog install-skill              add the agentlog skills for Claude Code, Codex, pi and others
+  agentlog connect [agent...] [--yes] add the plugin, or the skills and MCP server, to the agents found here
+  agentlog install-skill [--dirs]     only write the skills into the given folders
 
 Data:
   agentlog sync [--quiet]             ingest new lines, merge finished months, push/pull S3, copy to local backups
@@ -140,6 +141,8 @@ func main() {
 		if g, err = skills.Text("agentlog-setup"); err == nil {
 			fmt.Print(g)
 		}
+	case "connect":
+		err = cmdConnect(ctx, args)
 	case "install-skill":
 		err = cmdInstallSkill(args)
 	case "version", "--version", "-v":

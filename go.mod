@@ -12,6 +12,7 @@ require (
 	github.com/klauspost/compress v1.21.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/tidwall/gjson v1.21.3
+	github.com/tidwall/sjson v1.2.12
 	modernc.org/sqlite v1.64.0
 )
 

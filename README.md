@@ -190,18 +190,31 @@ tools and skills.
 
 ## Use it from agents
 
-### Plugin for Claude Code, Codex and Factory Droid
+```sh
+agentlog connect
+```
 
-One plugin holds the MCP server, the skills and the hooks. Install the `agentlog` binary first, then:
+It finds the agents on this machine, shows what it will add, and asks first. Name agents to connect only those
+(`agentlog connect claude cursor`), and run it again after an update.
+
+| Agent | Gets |
+|---|---|
+| Claude Code, Codex, Factory Droid | The plugin: MCP server, skills and hooks |
+| Cursor, pi | Skills and MCP server |
+| GitHub Copilot, OpenCode, Z Code | Skills, which use the command line |
+
+In Codex, open `/hooks` once and approve the hooks; it skips them until you do. For any other agent, `agentlog install-skill --dirs <folder>`
+writes the skills, and `agentlog mcp` is the MCP server on stdio.
+
+### Plugin
+
+To install it by hand:
 
 ```sh
 claude plugin marketplace add happytoolin/agentlog && claude plugin install agentlog@agentlog
 codex plugin marketplace add happytoolin/agentlog && codex plugin add agentlog@agentlog
 droid plugin marketplace add https://github.com/happytoolin/agentlog && droid plugin install agentlog@agentlog
 ```
-
-In Codex, open `/hooks` once and approve the hooks; it skips them until you do. If you registered the MCP server or ran
-`agentlog install-skill` before, remove those copies, or the tools and skills appear twice.
 
 If `claude plugin update` says it could not refresh the marketplace, run `claude plugin marketplace remove agentlog` and then the
 two `claude` commands above again.
@@ -216,10 +229,6 @@ The hooks start a sync in the background and never hold up the agent:
 | After a compaction | The agent gets a short note: its earlier messages are still in agentlog, under this session id, and how to look them up |
 
 The hooks need `sh`; on Windows that is Git Bash. Keep the scheduled sync: it covers the other agents and anything a hook missed.
-
-### Other agents
-
-`agentlog install-skill` adds the skills, and `agentlog mcp` is the MCP server on stdio.
 
 ### Tools
 

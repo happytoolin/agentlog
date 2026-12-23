@@ -2,6 +2,7 @@
 package skills
 
 import (
+	"bytes"
 	"embed"
 	"io/fs"
 	"os"
@@ -35,6 +36,13 @@ func Text(name string) (string, error) {
 		s = strings.TrimLeft(body, "\n")
 	}
 	return s, err
+}
+
+// Current reports whether dir holds this version of skill name.
+func Current(name, dir string) bool {
+	want, _ := files.ReadFile(name + "/SKILL.md")
+	have, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+	return err == nil && bytes.Equal(want, have)
 }
 
 // Write writes skill name to dir/SKILL.md. A symlink at dir is replaced.

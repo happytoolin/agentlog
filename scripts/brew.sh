@@ -51,6 +51,7 @@ class Agentlog < Formula
     <<~EOS
       To set it up, tell your coding agent:
         Run \`agentlog guide\` and set up agentlog with me.
+      To only give your agents its plugin or skills: agentlog connect
     EOS
   end
 
