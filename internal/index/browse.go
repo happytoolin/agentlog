@@ -413,7 +413,7 @@ func addUsage(ctx context.Context, db *sql.DB, p *Page, w string, sid, sub int64
 		return err
 	}
 	defer rows.Close()
-	const near = `SELECT used FROM usage WHERE sid = ? AND sub <= ? AND (ts, src, line) `
+	const near = `SELECT used FROM usage WHERE used > 0 AND sid = ? AND sub <= ? AND (ts, src, line) `
 	for i := 0; i < len(p.Messages) && rows.Next(); i++ {
 		m := &p.Messages[i]
 		var name string
@@ -437,7 +437,7 @@ func addUsage(ctx context.Context, db *sql.DB, p *Page, w string, sid, sub int64
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	err = db.QueryRowContext(ctx, `SELECT used, coalesce(size, 0) FROM usage WHERE sid = ? AND sub <= ? ORDER BY ts DESC, src DESC, line DESC LIMIT 1`,
+	err = db.QueryRowContext(ctx, `SELECT used, coalesce(size, 0) FROM usage WHERE used > 0 AND sid = ? AND sub <= ? ORDER BY ts DESC, src DESC, line DESC LIMIT 1`,
 		sid, sub).Scan(&p.Used, &p.Size)
 	if err == sql.ErrNoRows {
 		return nil

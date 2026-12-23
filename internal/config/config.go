@@ -34,6 +34,8 @@ type Config struct {
 	Search Search `toml:"search"`
 	Redact Redact `toml:"redact"`
 
+	Charts []Chart `toml:"charts,omitempty"`
+
 	path string
 }
 
@@ -43,14 +45,38 @@ type Search struct {
 	Index *bool `toml:"index,omitempty"`
 }
 
-// Redact configures secret redaction. Known key formats (Anthropic, OpenAI, GitHub, AWS,
-// Google, Slack, Stripe, npm, Hugging Face, JWTs, bearer headers, private keys) are
-// replaced with [REDACTED:<kind>] before rows are stored or uploaded.
+// Redact configures what is replaced with [REDACTED:<kind>] before rows are stored or
+// uploaded. See the package redact.
 type Redact struct {
 	// Off stores text exactly as the agents wrote it.
 	Off bool `toml:"off,omitempty"`
+	// Presets are built-in sets of rules: "secrets" (used when this is not set), "gitleaks"
+	// and "pii". An empty list leaves only Rules and Patterns.
+	Presets []string `toml:"presets,omitempty"`
+	// Rules are files in the gitleaks format.
+	Rules []string `toml:"rules,omitempty"`
 	// Patterns are extra RE2 regular expressions to redact.
 	Patterns []string `toml:"patterns,omitempty"`
+	// Skip names rules to leave out, for example "email".
+	Skip []string `toml:"skip,omitempty"`
+	// Allow are RE2 patterns: a match that contains one is kept.
+	Allow []string `toml:"allow,omitempty"`
+}
+
+// Options are the settings in the form that redact.Configure takes.
+func (r Redact) Options() redact.Options {
+	o := redact.Options{Off: r.Off, Presets: r.Presets, Patterns: r.Patterns, Skip: r.Skip, Allow: r.Allow}
+	for _, f := range r.Rules {
+		o.Files = append(o.Files, Expand(f))
+	}
+	return o
+}
+
+// Chart is a chart of the user's own on the Insights page: a SELECT over the views t and
+// t_raw, whose first column is the label and whose second is the number.
+type Chart struct {
+	Title string `toml:"title"`
+	SQL   string `toml:"sql"`
 }
 
 // SearchIndexDisabled reports whether sync should skip the search index.
@@ -153,7 +179,7 @@ func Load() (*Config, error) {
 	if err := c.Validate(); err != nil {
 		return c, err
 	}
-	return c, redact.Configure(c.Redact.Off, c.Redact.Patterns)
+	return c, redact.Configure(c.Redact.Options())
 }
 
 // Validate checks the values that would corrupt the store if wrong.

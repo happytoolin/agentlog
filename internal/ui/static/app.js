@@ -1,4 +1,5 @@
 import { agentIcon, agentName } from "./icons.js";
+import { insights } from "./insights.js";
 
 const $ = (id) => document.getElementById(id);
 const PAGE = 100;
@@ -54,6 +55,7 @@ function marked(snippet) {
 const filtered = () => state.project || ["q", "agent", "machine", "since"].some((id) => $(id).value);
 
 async function loadList(more = false) {
+  if (!more && state.insights) loadInsights();
   const run = ++state.listRun;
   state.search?.abort(); // the server stops a search nobody waits for
   state.search = new AbortController();
@@ -240,6 +242,7 @@ function toast(text, undo) {
 const RESUME = { claude: (id) => `claude --resume ${id}`, codex: (id) => `codex resume ${id}`, pi: (id) => `pi --session ${id}` };
 
 function openSession(s) {
+  if (state.insights) toggleInsights(false);
   state.open = s;
   state.hit = s.ref || "";
   document.body.classList.add("reading");
@@ -297,7 +300,7 @@ function closeSession() {
   document.body.classList.remove("reading");
   document.title = "agentlog";
   $("reader").hidden = true;
-  $("empty").hidden = false;
+  $("empty").hidden = !!state.insights;
 }
 
 const readParams = (extra) => {
@@ -481,6 +484,33 @@ $("resume").onclick = async () => {
   toast(f ? "Copied the resume command" : "Copied the session ID");
 };
 
+// ---- insights
+
+const view = insights({ h, api, root: $("insights"), setProject: (p) => setProject(p), setAgent: (a) => { $("agent").value = a; loadList(); } });
+view.onBack(() => toggleInsights(false));
+const loadInsights = () => view.load({ agent: $("agent").value, machine: $("machine").value, since: $("since").value, project: state.project }, state.charts);
+
+function toggleInsights(on) {
+  state.insights = on;
+  view.hide();
+  if (on) {
+    closeSession();
+    if ($("since").value) loadInsights();
+    else { // a page over all time takes seconds, so it opens with the last month
+      $("since").value = "30d";
+      loadList();
+    }
+  }
+  document.body.classList.toggle("reading", on);
+  $("insights").hidden = !on;
+  $("empty").hidden = on;
+  $("show-insights").setAttribute("aria-pressed", on);
+}
+$("show-insights").onclick = () => {
+  if (state.deleted) toggleTrash();
+  toggleInsights(!state.insights);
+};
+
 // ---- filters
 
 function setProject(cwd) {
@@ -494,6 +524,7 @@ function setProject(cwd) {
 $("project").onclick = () => setProject("");
 
 function toggleTrash() {
+  if (state.insights) toggleInsights(false);
   state.deleted = !state.deleted;
   $("trash").textContent = state.deleted ? "Back to sessions" : "Recently deleted";
   document.querySelectorAll("aside header input, aside header select").forEach((e) => (e.disabled = state.deleted));
@@ -508,6 +539,7 @@ for (const id of ["agent", "machine", "since"]) $(id).onchange = () => loadList(
 
 async function loadMeta() {
   const m = await api("meta");
+  state.charts = m.charts;
   for (const [id, all] of [["agent", "All agents"], ["machine", "All machines"]]) {
     const el = $(id), was = el.value;
     el.replaceChildren(new Option(all, ""), ...(m.facets[id] || []).map((f) => new Option(`${id === "agent" ? agentName(f.name) : f.name} (${f.count})`, f.name)));
@@ -527,6 +559,7 @@ document.onkeydown = (e) => {
   const field = e.target.matches("input:not([type=checkbox]), select");
   if (e.key === "Escape") {
     if (state.picked.size) { state.picked.clear(); drawList(); }
+    else if (state.insights) toggleInsights(false);
     else if (e.target === $("q")) { $("q").value = ""; $("q").blur(); loadList(); }
     return;
   }

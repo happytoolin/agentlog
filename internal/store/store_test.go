@@ -140,7 +140,7 @@ func TestRewriteRedacts(t *testing.T) {
 	key := "ghp_" + strings.Repeat("aB3", 12)
 	ts := time.Date(2026, 2, 2, 3, 4, 5, 0, time.UTC)
 	// Write as an older version would have: without redaction.
-	redact.Configure(true, nil)
+	redact.Configure(redact.Options{Off: true})
 	w, err := NewWriter(root, "old")
 	if err != nil {
 		t.Fatal(err)
@@ -156,7 +156,7 @@ func TestRewriteRedacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.Close()
-	redact.Configure(false, nil)
+	redact.Configure(redact.Options{})
 	writeStore(t, root, "m", 3, "clean") // 2026-01, nothing to redact
 
 	dirs := OwnDirs(root, "m")

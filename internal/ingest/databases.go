@@ -37,8 +37,8 @@ func Databases(c *config.Config) (int64, error) {
 			continue
 		}
 		var n int64
-		if name == "t3" {
-			n, err = t3(c, st)
+		if l, ok := linkers[name]; ok {
+			n, err = links(c, st, name, l)
 		} else {
 			var res []ImportStats
 			if res, err = Import(c, []string{name}, func(string, ...any) {}); err == nil {
@@ -52,7 +52,7 @@ func Databases(c *config.Config) (int64, error) {
 		total += n
 		// Sessions that changed just now were skipped: read again next time, even if
 		// nothing changes any more.
-		if name == "t3" || time.Since(time.Unix(0, max(sig[1], sig[3]))) > 2*sources.Quiet {
+		if _, ok := linkers[name]; ok || time.Since(time.Unix(0, max(sig[1], sig[3]))) > 2*sources.Quiet {
 			st.Files[key] = &state.File{Sig: sig}
 		}
 	}
@@ -72,15 +72,26 @@ func dbSig(p string) []int64 {
 	return sig
 }
 
-// t3 stores one row per session that T3 Code runs, and a new one when it changes. The
+type linker struct {
+	read        func(home string) ([]sources.Link, error)
+	typ, source string
+}
+
+// linkers are the sources that only say which session started which.
+var linkers = map[string]linker{
+	"t3":   {sources.T3Links, sources.T3Type, sources.T3Source},
+	"orca": {sources.OrcaLinks, sources.OrcaType, sources.OrcaSource},
+}
+
+// links stores one row per session that a linker knows, and a new one when it changes. The
 // caller saves st after the rows are written.
-func t3(c *config.Config, st *state.State) (int64, error) {
-	links, err := sources.T3Links(config.Home())
+func links(c *config.Config, st *state.State, name string, lk linker) (int64, error) {
+	links, err := lk.read(config.Home())
 	if err != nil || len(links) == 0 {
 		return 0, err
 	}
 	now := time.Now().UTC()
-	w, err := store.NewWriter(c.StoreDir(), "t3-"+now.Format("20060102T150405"))
+	w, err := store.NewWriter(c.StoreDir(), name+"-"+now.Format("20060102T150405"))
 	if err != nil {
 		return 0, err
 	}
@@ -92,14 +103,14 @@ func t3(c *config.Config, st *state.State) (int64, error) {
 			return 0, err
 		}
 		h := sha256.Sum256(raw)
-		key, hash := "t3|"+l.Agent+"|"+l.Session, hex.EncodeToString(h[:8])
+		key, hash := name+"|"+l.Agent+"|"+l.ID, hex.EncodeToString(h[:8])
 		if old := st.Files[key]; old != nil && old.Path == hash {
 			continue
 		}
 		// The row has no time, because it is no event of the session, and it goes to the
 		// current month, so finished months are not rewritten for it.
-		row := trace.Row{Agent: l.Agent, Machine: c.Machine, SessionID: l.Session, Type: sources.T3Type,
-			Cwd: l.Cwd, GitBranch: l.Branch, Source: sources.T3Source, Raw: string(raw)}
+		row := trace.Row{Agent: l.Agent, Machine: c.Machine, SessionID: l.ID, Type: lk.typ,
+			Cwd: l.Cwd, GitBranch: l.Branch, Source: lk.source, Raw: string(raw)}
 		if err := w.Add(store.Partition{Agent: l.Agent, Machine: c.Machine, Month: now.Format("2006-01")}, &row); err != nil {
 			return 0, err
 		}

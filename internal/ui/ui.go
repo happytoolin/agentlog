@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/spa5k/agentlog/internal/config"
 	"github.com/spa5k/agentlog/internal/deletions"
 	"github.com/spa5k/agentlog/internal/index"
 	"github.com/spa5k/agentlog/internal/store"
@@ -26,6 +27,7 @@ var static embed.FS
 type Options struct {
 	Root, StateDir, Machine, Version string
 	Port                             int
+	Charts                           []config.Chart
 	Ready                            func(url string, alreadyRunning bool)
 }
 
@@ -83,6 +85,8 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions", s.api(s.sessions))
 	mux.HandleFunc("GET /api/session", s.api(s.session))
 	mux.HandleFunc("GET /api/related", s.api(s.related))
+	mux.HandleFunc("GET /api/metrics", s.api(s.metrics))
+	mux.HandleFunc("GET /api/chart", s.api(s.chart))
 	mux.HandleFunc("GET /api/event", s.api(s.event))
 	mux.HandleFunc("POST /api/delete", s.api(func(r *http.Request) (any, error) { return s.change(r, false) }))
 	mux.HandleFunc("POST /api/restore", s.api(func(r *http.Request) (any, error) { return s.change(r, true) }))
@@ -142,8 +146,12 @@ func (s *server) meta(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	titles := []string{}
+	for _, c := range s.Charts {
+		titles = append(titles, c.Title)
+	}
 	return map[string]any{"facets": f, "updated": updated, "machine": s.Machine, "version": s.Version,
-		"grace_days": int(deletions.Grace.Hours() / 24)}, nil
+		"charts": titles, "grace_days": int(deletions.Grace.Hours() / 24)}, nil
 }
 
 func intParam(r *http.Request, name string, def, most int) int {
@@ -174,6 +182,35 @@ func (s *server) session(r *http.Request) (any, error) {
 func (s *server) related(r *http.Request) (any, error) {
 	parent, helpers, err := s.idx.Related(r.Context(), r.URL.Query().Get("agent"), r.URL.Query().Get("session"))
 	return map[string]any{"parent": parent, "helpers": helpers}, err
+}
+
+// metrics returns one list of groups per by parameter, such as by=day,agent.
+func (s *server) metrics(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	var by [][]string
+	for _, b := range q["by"] {
+		if b == "" {
+			by = append(by, nil)
+			continue
+		}
+		by = append(by, strings.Split(b, ","))
+	}
+	out, err := s.idx.Metrics(r.Context(), store.Filter{Agent: q.Get("agent"), Machine: q.Get("machine"), Project: q.Get("project"), Since: q.Get("since")}, by)
+	return map[string]any{"groups": out}, err
+}
+
+// chart runs one of the user's own charts from the config.
+func (s *server) chart(r *http.Request) (any, error) {
+	i := intParam(r, "i", -1, len(s.Charts))
+	if i < 0 || i >= len(s.Charts) {
+		return nil, badRequest{errors.New("no such chart")}
+	}
+	q, err := store.Open(s.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer q.Close()
+	return q.Select(r.Context(), s.Charts[i].SQL, 100, 200)
 }
 
 // event returns the whole stored text of one event; the index holds only its first part.

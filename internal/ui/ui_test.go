@@ -339,3 +339,56 @@ func TestModelsAndContext(t *testing.T) {
 	check("claude", keep, "model-b [model-b model-a] 300/0 [user  0 0] [assistant model-a 0 0] [user  1000 300] [assistant model-b 0 0]")
 	check("codex", cp, "gpt-x [gpt-x] 4000/16000 [user  0 0] [assistant gpt-x 0 0]")
 }
+
+func TestMetrics(t *testing.T) {
+	e := newEnv(t)
+	const day = `"timestamp":"2026-01-02T12:04:0%dZ"`
+	claude := func(file, ses string, sec int, body string) {
+		e.write(".claude/projects/x/"+file+".jsonl", fmt.Sprintf(`{"sessionId":%q,"cwd":"/w/app",`+day+`,%s}`+"\n", ses, sec, body))
+	}
+	reply := func(out int, content string) string {
+		return fmt.Sprintf(`"type":"assistant","message":{"id":"msg_1","role":"assistant","model":"claude-opus-5-20260101","usage":{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":%d},"content":[%s]}`, out, content)
+	}
+	// One call on two lines, and copied into a second session that goes on from the first.
+	for _, id := range []string{"a", "b"} {
+		claude(id, id, 1, `"type":"user","message":{"role":"user","content":"please fix the tests"}`)
+		claude(id, id, 2, reply(5, `{"type":"text","text":"Looking."}`))
+		claude(id, id, 3, reply(7, `{"type":"tool_use","name":"Bash","input":{"command":"go test"}}`))
+	}
+	usage := func(in, cached, out int) string {
+		return fmt.Sprintf(`{"input_tokens":%d,"cached_input_tokens":%d,"output_tokens":%d,"total_tokens":%d}`, in, cached, out, in+out)
+	}
+	codex := func(id string, lines ...string) {
+		body := `{"timestamp":"2026-01-02T12:04:05Z","type":"session_meta","payload":{"id":"` + id + `","cwd":"/w/api"}}` + "\n" +
+			`{"timestamp":"2026-01-02T12:04:05Z","type":"turn_context","payload":{"model":"gpt-6"}}` + "\n"
+		for _, l := range lines {
+			body += `{"timestamp":"2026-01-02T12:04:06Z",` + l + "}\n"
+		}
+		e.write(".codex/sessions/2026/01/02/rollout-"+id+".jsonl", body)
+	}
+	total := `"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":` + usage(50, 20, 3) + `,"last_token_usage":` + usage(50, 20, 3) + `}}`
+	codex("old", total, total) // an old version: only running totals, written twice
+	codex("new", total, `"type":"token_usage_record","payload":{"type":"","model":"gpt-6","response_id":"r1","usage":`+usage(60, 40, 4)+`}`)
+	e.sync()
+	e.serve()
+	var r struct{ Groups [][]index.Group }
+	e.get("/api/metrics?by=agent&by=model&by=tool&by=day,agent&by=", &r)
+	line := func(i int) string {
+		var out []string
+		for _, g := range r.Groups[i] {
+			out = append(out, fmt.Sprintf("%s:%d/%d/%d/%d/%d/%d/%d", strings.Join(g.Keys, "+"), g.Sessions, g.Prompts, g.ToolCalls, g.Calls, g.Input, g.Cached, g.Output))
+		}
+		return strings.Join(out, " ")
+	}
+	for i, want := range []string{
+		"claude:1/1/1/1/12/100/7 codex:2/0/0/2/50/60/7",
+		"claude-opus-5:1/0/1/1/12/100/7 gpt-6:2/0/0/2/50/60/7",
+		"Bash:1/0/1/0/0/0/0",
+		"2026-01-02+claude:1/1/1/1/12/100/7 2026-01-02+codex:2/0/0/2/50/60/7",
+		":3/1/1/3/62/160/14",
+	} {
+		if got := line(i); got != want {
+			t.Errorf("grouping %d:\n got %s\nwant %s", i, got, want)
+		}
+	}
+}

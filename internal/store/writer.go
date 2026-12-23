@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -262,11 +263,8 @@ func Rewrite(dirs []string, logf func(string, ...any)) (int, error) {
 		}
 		reason := "large row groups"
 		if maxGroup.Int64 <= maxRowGroup {
-			if err := loadCandidates(db, list); err != nil {
-				return n, fmt.Errorf("rewrite %s: find secrets: %w", d, err)
-			}
 			var secrets int64
-			if err := db.QueryRow("SELECT count(*) FROM cand WHERE " + redact.Matches("text") + " OR " + redact.Matches("raw")).Scan(&secrets); err != nil {
+			if err := eachSecret(db, list, func([]string) { secrets++ }); err != nil {
 				return n, fmt.Errorf("rewrite %s: find secrets: %w", d, err)
 			}
 			if secrets == 0 {
@@ -328,12 +326,47 @@ func quoteAll(ss []string) string {
 	return strings.Join(q, ", ")
 }
 
-// loadCandidates fills temp table cand with the text and raw of the rows of the listed
-// files that may hold a secret: one cheap scan, then exact checks on few rows.
-func loadCandidates(db *sql.DB, list string) error {
-	_, err := db.Exec(fmt.Sprintf("CREATE OR REPLACE TEMP TABLE cand AS SELECT text, raw FROM read_parquet([%s], union_by_name=true) WHERE %s OR %s",
+// eachSecret calls fn for every row of the listed files whose text or raw line holds a
+// secret, with the names of the rules that found it.
+func eachSecret(db *sql.DB, list string, fn func(kinds []string)) error {
+	rows, err := db.Query(fmt.Sprintf("SELECT coalesce(text, ''), coalesce(raw, '') FROM read_parquet([%s], union_by_name=true) WHERE %s OR %s",
 		list, redact.Candidate("text"), redact.Candidate("raw")))
-	return err
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var text, raw string
+		if err := rows.Scan(&text, &raw); err != nil {
+			return err
+		}
+		kinds := redact.Kinds(raw)
+		for _, k := range redact.Kinds(text) {
+			if !slices.Contains(kinds, k) {
+				kinds = append(kinds, k)
+			}
+		}
+		if len(kinds) > 0 {
+			fn(kinds)
+		}
+	}
+	return rows.Err()
+}
+
+// redactFn makes redact.String a function of DuckDB, so stored rows are rewritten exactly
+// like new rows are written.
+type redactFn struct{}
+
+func (redactFn) Config() duckdb.ScalarFuncConfig {
+	t, err := duckdb.NewTypeInfo(duckdb.TYPE_VARCHAR)
+	if err != nil {
+		panic(err)
+	}
+	return duckdb.ScalarFuncConfig{InputTypeInfos: []duckdb.TypeInfo{t}, ResultTypeInfo: t}
+}
+
+func (redactFn) Executor() duckdb.ScalarFuncExecutor {
+	return duckdb.ScalarFuncExecutor{RowExecutor: func(v []driver.Value) (any, error) { return redact.String(v[0].(string)), nil }}
 }
 
 // maxRowGroup is the largest row group Rewrite leaves alone. DuckDB treats ROW_GROUP_SIZE
@@ -352,6 +385,15 @@ func compactDB() (*sql.DB, error) {
 			db.Close()
 			return nil, err
 		}
+	}
+	conn, err := db.Conn(context.Background())
+	if err == nil {
+		err = duckdb.RegisterScalarUDF(conn, "redact", redactFn{})
+		conn.Close()
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
 	}
 	return db, nil
 }
@@ -374,7 +416,7 @@ func mergeDir(db *sql.DB, d string, parts []string, redactRows bool, purge []str
 		quotedList(parts))
 	rawKey := "raw"
 	if redactRows {
-		rawKey = redact.SQL("raw")
+		rawKey = "redact(raw)"
 	}
 	if _, err := db.Exec(`CREATE OR REPLACE TEMP TABLE dup AS
 		SELECT fname, rn FROM (
@@ -392,7 +434,7 @@ func mergeDir(db *sql.DB, d string, parts []string, redactRows bool, purge []str
 	for _, c := range strings.Split(columnNames(), ", ") {
 		e := "r." + c
 		if redactRows && (c == "text" || c == "raw") {
-			e = redact.SQL(e) + " AS " + c
+			e = "redact(" + e + ") AS " + c
 		}
 		cols = append(cols, e)
 	}

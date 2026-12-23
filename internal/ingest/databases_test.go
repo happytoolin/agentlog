@@ -12,6 +12,7 @@ import (
 	"github.com/spa5k/agentlog/internal/config"
 	"github.com/spa5k/agentlog/internal/deletions"
 	"github.com/spa5k/agentlog/internal/index"
+	"github.com/spa5k/agentlog/internal/sources"
 	"github.com/spa5k/agentlog/internal/store"
 )
 
@@ -204,4 +205,65 @@ func TestT3Links(t *testing.T) {
 		t.Fatal(err)
 	}
 	same(t, "descendants (not the fork)", fmt.Sprint(len(got)), "2")
+}
+
+// Orca's layout as of December 2026 (columns that agentlog does not read are left out).
+func TestOrca(t *testing.T) {
+	home, c := setup(t, "claude", "codex", "orca")
+	orca, _ := sources.LiveByName("orca")
+	base := filepath.Dir(orca.DB)
+	ses := func(agent, id, path string) string {
+		return fmt.Sprintf(`{"agent":"%s","connectionId":null,"providerSession":{"key":"session_id","id":"%s","transcriptPath":"%s","cwd":"/w"}}`, agent, id, path)
+	}
+	database(t, home, orca.DB,
+		`CREATE TABLE runs(id text, objective text)`,
+		`CREATE TABLE tasks(id text, task_title text, display_name text)`,
+		`CREATE TABLE dispatch_contexts(id text, run_id text, task_id text, creator_dispatch_id text, creator_pane_key text)`,
+		`CREATE TABLE worker_terminal_resources(id text, owner_dispatch_id text, pane_key text, resume_session text, created_at text)`,
+		`INSERT INTO runs VALUES ('run1','Ship it')`,
+		`INSERT INTO tasks VALUES ('t1','Build the API',NULL),('t2',NULL,'Write tests'),('t3','Docs',NULL)`,
+		`INSERT INTO dispatch_contexts VALUES ('d1','run1','t1',NULL,'pane0'),('d2','run1','t2','d1','pane1'),('d3','run1','t3',NULL,'pane2'),('d4','run1','t3',NULL,NULL)`,
+		`INSERT INTO worker_terminal_resources VALUES ('w1','d1','pane1','`+ses("claude", "other-id", "/x/claude-1.jsonl")+`','1'),
+			('w2','d2','pane2','`+ses("codex", "codex-1", "/x/rollout-codex-1.jsonl")+`','2'),
+			('w3','d3','pane3','`+ses("claude", "claude-2", "/x/claude-2.jsonl")+`','3'),
+			('w4','d4','pane4','`+ses("grok", "g", "")+`','4')`)
+	write := func(rel, text string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	line := func(n int) string {
+		return fmt.Sprintf(`{"type":"user","sessionId":"claude-1","message":{"role":"user","content":"line %d"}}`+"\n", n)
+	}
+	// The session was moved from the default home to an account, and went on there.
+	write(".claude/projects/p/claude-1.jsonl", line(1)+line(2))
+	write(base+"/claude-profiles/a1/home/projects/p/claude-1.jsonl", line(1)+line(2)+line(3))
+	write(base+"/codex-accounts/a2/home/sessions/2026/rollout-codex-1.jsonl", `{"type":"session_meta","payload":{"id":"codex-1"}}`+"\n")
+	write(base+"/codex-runtime-home/home/sessions/2026/rollout-codex-2.jsonl", `{"type":"session_meta","payload":{"id":"codex-2"}}`+"\n")
+	// An account whose history is linked to the default home is not read twice.
+	linked := filepath.Join(home, base, "claude-profiles/a3/home")
+	if err := os.MkdirAll(linked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, ".claude/projects"), filepath.Join(linked, "projects")); err != nil {
+		t.Skip(err)
+	}
+	if fs := sources.Find(Roots(c), []string{"claude"}, nil); len(fs) != 2 {
+		t.Errorf("claude files: %v", fs)
+	}
+	if _, err := Run(c, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(c, nil); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "transcripts", rows(t, c, `SELECT session_id, count(*) FROM t GROUP BY 1 ORDER BY 1`), "[[claude-1 3] [codex-1 1] [codex-2 1]]")
+	read(t, c, 3)
+	read(t, c, 0)
+	same(t, "links", rows(t, c, `SELECT agent, session_id, raw->>'$.title', raw->>'$.parent.session', raw->>'$.objective' FROM t_raw WHERE type = 'orca/worker' ORDER BY session_id`),
+		"[[claude claude-1 Build the API <nil> Ship it] [claude claude-2 Docs codex-1 Ship it] [codex codex-1 Write tests claude-1 Ship it]]")
 }

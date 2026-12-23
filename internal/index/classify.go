@@ -29,6 +29,7 @@ var titleTypes = map[string]int{
 	"db/session":                    2, // OpenCode, Z Code
 	"agent-name":                    1,
 	"t3/thread":                     1, // T3 Code
+	"orca/worker":                   1, // Orca
 }
 
 // row is the part of a stored event the index needs.

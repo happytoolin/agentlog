@@ -60,6 +60,28 @@ const sessions = [
     ["user", "Alert us when the tide feed stops."], ["assistant", "There is an alert now when no data came in for 20 minutes."]] },
 ];
 
+// Older sessions, for the charts: a few each day in the four weeks before, more on workdays.
+let seed = 7;
+const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+const some = (...weighted) => { let x = rnd() * weighted.reduce((a, [, w]) => a + w, 0); return weighted.find(([, w]) => (x -= w) < 0)[0]; };
+const TOOLS = { claude: [["Bash", 5], ["Read", 4], ["Edit", 3], ["Grep", 2]], codex: [["shell", 6], ["apply_patch", 2]] };
+const TASKS = ["Tidy the station list", "Speed up the map", "Update the packages", "Fix the unit switch", "Check the feed parser", "Clean up old migrations", "Write the release notes"];
+for (let day = 27; day > 2; day--) {
+  const date = new Date(+NOW - day * 864e5), weekend = [0, 6].includes(date.getDay());
+  for (let n = weekend ? some([0, 2], [1, 1]) : 2 + Math.floor(rnd() * 4); n > 0; n--) {
+    const agent = some(["claude", 10], ["codex", 6], ["pi", 3], ["opencode", 2], ["zcode", 1]);
+    const title = TASKS[Math.floor(rnd() * TASKS.length)], turns = [];
+    for (let i = 4 + Math.floor(rnd() * 14); i > 0; i--) {
+      if (rnd() < 0.4 || !turns.length) turns.push(["user", `${title}, part ${i}.`]);
+      for (let c = TOOLS[agent] ? Math.floor(rnd() * 4) : 0; c > 0; c--) turns.push(["tool", some(...TOOLS[agent]), {}, "done"]);
+      turns.push(["assistant", `Part ${i} is done.`, Math.round(1500 + rnd() * 5000)]);
+    }
+    date.setHours(some([9, 3], [10, 5], [11, 5], [13, 2], [14, 5], [15, 6], [16, 5], [17, 3], [20, 1], [21, 2]), Math.floor(rnd() * 60), 0);
+    sessions.push({ key: `old-${sessions.length}`, agent, machine: some(["laptop", 6], ["desktop", 4], ["sandbox", 1]), t: +date,
+      cwd: some([APP, 6], [SITE, 2], [INFRA, 2]), branch: "main", title, turns });
+  }
+}
+
 // ---- transcripts in the agents' own formats
 
 const homeOf = (m) => join(tmp, m);
@@ -79,13 +101,18 @@ function database(machine, path, statements) {
 const events = (s) => s.turns.flatMap((x, i) => {
   const ts = new Date(s.t + i * 95e3).toISOString();
   return x[0] === "tool" ? [{ ts, kind: "call", name: x[1], input: x[2], call: `call_${i}` }, { ts, kind: "output", name: x[1], text: x[3], call: `call_${i}` }]
-    : [{ ts, kind: x[0], text: x[1] }];
+    : [{ ts, kind: x[0], text: x[1], out: x[2] ?? 9_000 + (x[1].length * 37) % 6_000 }];
 });
 const MODELS = { claude: "claude-opus-5-5", codex: "gpt-6.3", pi: "glm-5.4", opencode: "glm-5.2", zcode: "GLM-5.4" };
 // used is the tokens in the context after a reply: it grows, and drops after a summary.
 const used = (s, e) => {
   const all = events(s), i = all.findIndex((x) => x.ts === e.ts), cut = all.findLastIndex((x, n) => n < i && x.kind === "summary");
   return cut < 0 ? 24_000 + i * (all.some((x) => x.kind === "summary") ? 24_600 : 5_300) : 31_000 + (i - cut) * 1_400;
+};
+// sent splits what a reply had in its context: new input, input from the cache, and output.
+const sent = (s, e) => {
+  const all = used(s, e) - e.out, cached = Math.round(Math.max(all, 0) * 0.9);
+  return { all, cached, fresh: all - cached, out: e.out, total: used(s, e) };
 };
 const text = (t) => [{ type: "text", text: t }];
 
@@ -95,33 +122,35 @@ const writers = {
       type: ["user", "output", "summary"].includes(e.kind) ? "user" : "assistant", timestamp: e.ts, isCompactSummary: e.kind === "summary" || undefined, sessionId: s.id, cwd: s.cwd, gitBranch: s.branch,
       message: e.kind === "call" ? { role: "assistant", content: [{ type: "tool_use", id: e.call, name: e.name, input: e.input }] }
         : e.kind === "output" ? { role: "user", content: [{ type: "tool_result", tool_use_id: e.call, content: e.text }] }
-        : e.kind === "assistant" ? { role: e.kind, model: MODELS.claude, content: text(e.text), usage: { input_tokens: used(s, e), output_tokens: 0 } }
+        : e.kind === "assistant" ? { role: e.kind, id: `msg_${s.key}_${e.ts}`, model: MODELS.claude, content: text(e.text),
+          usage: { input_tokens: sent(s, e).fresh, cache_read_input_tokens: sent(s, e).cached, output_tokens: e.out } }
         : { role: "user", content: text(e.text) },
     })), { type: "ai-title", aiTitle: s.title, sessionId: s.id }]),
   codex: (s) => write(s.machine, `.codex/sessions/rollout-${s.id}.jsonl`, [
     { timestamp: new Date(s.t).toISOString(), type: "session_meta", payload: { id: s.id, cwd: s.cwd, git: { branch: s.branch } } },
     { timestamp: new Date(s.t).toISOString(), type: "turn_context", payload: { model: MODELS.codex } },
-    ...events(s).map((e) => ({ timestamp: e.ts, type: "response_item", payload: e.kind === "call" ? { type: "function_call", name: e.name, call_id: e.call, arguments: JSON.stringify(e.input) }
-      : e.kind === "output" ? { type: "function_call_output", call_id: e.call, output: e.text } : { type: "message", role: e.kind, content: text(e.text) } })),
-    { timestamp: new Date(s.t).toISOString(), type: "event_msg", payload: { type: "thread_name_updated", thread_name: s.title } },
-    { timestamp: events(s).at(-1).ts, type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { total_tokens: used(s, events(s).at(-1)) }, model_context_window: 258_400 } } }]),
+    ...events(s).flatMap((e, i) => [{ timestamp: e.ts, type: "response_item", payload: e.kind === "call" ? { type: "function_call", name: e.name, call_id: e.call, arguments: JSON.stringify(e.input) }
+      : e.kind === "output" ? { type: "function_call_output", call_id: e.call, output: e.text } : { type: "message", role: e.kind, content: text(e.text) } },
+      ...(e.kind === "assistant" ? [{ timestamp: e.ts, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { total_tokens: (i + 1) * 1e6 }, model_context_window: 258_400,
+        last_token_usage: { input_tokens: sent(s, e).all, cached_input_tokens: sent(s, e).cached, output_tokens: e.out, total_tokens: used(s, e) } } } }] : [])]),
+    { timestamp: new Date(s.t).toISOString(), type: "event_msg", payload: { type: "thread_name_updated", thread_name: s.title } }]),
   cursor: (s) => write(s.machine, `.cursor/projects/demo/agent-transcripts/${s.id}.jsonl`, events(s).map((e) => ({ role: e.kind, message: { content: text(e.text) } }))),
   pi: (s) => write(s.machine, `.pi/agent/sessions/demo/${s.id}.jsonl`, [{ type: "session", id: s.id, timestamp: new Date(s.t).toISOString(), cwd: s.cwd },
     { type: "session_info", name: s.title, timestamp: new Date(s.t).toISOString() },
     ...events(s).map((e) => ({ type: "message", timestamp: e.ts, message: { role: e.kind, content: text(e.text),
-      ...(e.kind === "assistant" ? { model: MODELS.pi, usage: { input: used(s, e), output: 0, totalTokens: used(s, e) } } : {}) } }))]),
+      ...(e.kind === "assistant" ? { model: MODELS.pi, usage: { input: sent(s, e).fresh, cacheRead: sent(s, e).cached, output: e.out, totalTokens: used(s, e) } } : {}) } }))]),
   droid: (s) => write(s.machine, `.factory/sessions/demo/${s.id}.jsonl`,
     events(s).map((e) => ({ type: "message", timestamp: e.ts, cwd: s.cwd, message: { role: e.kind, content: text(e.text) } }))),
   opencode: (s) => table(s, ".local/share/opencode/opencode.db"),
   zcode: (s) => table(s, ".zcode/cli/db/db.sqlite"),
 };
 const table = (s, path) => database(s.machine, path, [
-  ["CREATE TABLE session(id text, parent_id text, directory text, title text, version text, time_created int, time_updated int)"],
-  ["CREATE TABLE message(id text, session_id text, time_created int, time_updated int, data text)"],
-  ["CREATE TABLE part(id text, message_id text, session_id text, time_created int, time_updated int, data text)"],
+  ["CREATE TABLE IF NOT EXISTS session(id text, parent_id text, directory text, title text, version text, time_created int, time_updated int)"],
+  ["CREATE TABLE IF NOT EXISTS message(id text, session_id text, time_created int, time_updated int, data text)"],
+  ["CREATE TABLE IF NOT EXISTS part(id text, message_id text, session_id text, time_created int, time_updated int, data text)"],
   ["INSERT INTO session VALUES (?, NULL, ?, ?, '1', ?, ?)", s.id, s.cwd, s.title, s.t, s.t],
-  ...events(s).flatMap((e, i) => [["INSERT INTO message VALUES (?, ?, ?, 0, ?)", `m${i}`, s.id, Date.parse(e.ts), JSON.stringify({ role: e.kind, ...(e.kind === "assistant" ? { modelID: MODELS[s.agent], tokens: { input: used(s, e), output: 0, total: used(s, e) } } : {}) })],
-    ["INSERT INTO part VALUES (?, ?, ?, ?, 0, ?)", `p${i}`, `m${i}`, s.id, Date.parse(e.ts), JSON.stringify({ type: "text", text: e.text })]])]);
+  ...events(s).flatMap((e, i) => [["INSERT INTO message VALUES (?, ?, ?, 0, ?)", `${s.key}-m${i}`, s.id, Date.parse(e.ts), JSON.stringify({ role: e.kind, ...(e.kind === "assistant" ? { modelID: MODELS[s.agent], tokens: { input: sent(s, e).fresh, output: e.out, total: used(s, e), cache: { read: sent(s, e).cached, write: 0 } } } : {}) })],
+    ["INSERT INTO part VALUES (?, ?, ?, ?, 0, ?)", `${s.key}-p${i}`, `${s.key}-m${i}`, s.id, Date.parse(e.ts), JSON.stringify({ type: "text", text: e.text })]])]);
 
 // T3 Code's database says which session started which.
 function links(machine) {
@@ -190,6 +219,14 @@ try {
       await page.mouse.move(900, 460);
       await page.screenshot({ path: join(docs, "search.png") });
     }
+    // The server counts "last 30 days" from today, so ask it for the days before NOW instead.
+    await page.route(/since=30d/, (r) => r.continue({ url: r.request().url().replace("since=30d", "since=2026-02-10") }));
+    await page.setViewportSize({ width: 1200, height: 1010 });
+    await page.goto(url);
+    await page.getByRole("button", { name: "Insights" }).click();
+    await page.locator(".plot path").first().waitFor();
+    await page.locator(".tile").first().hover();
+    await page.screenshot({ path: join(docs, `insights-${colorScheme}.png`) });
     await page.close();
   }
   const img = (f, type) => `data:${type};base64,${readFileSync(f).toString("base64")}`;

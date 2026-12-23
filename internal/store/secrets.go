@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"github.com/spa5k/agentlog/internal/redact"
 )
 
 // SecretCounts counts, per machine and kind, the stored rows whose text or raw line holds
@@ -18,11 +16,6 @@ func SecretCounts(root string) (*Result, error) {
 		return nil, err
 	}
 	defer db.Close()
-	names := redact.Names()
-	var cols []string
-	for _, n := range names {
-		cols = append(cols, fmt.Sprintf("count(*) FILTER (WHERE %s OR %s)", redact.MatchesKind("text", n), redact.MatchesKind("raw", n)))
-	}
 	dirs, _ := filepath.Glob(filepath.Join(root, "agent=*", "machine=*", "month=*"))
 	sort.Strings(dirs)
 	type key struct{ machine, kind string }
@@ -33,21 +26,12 @@ func SecretCounts(root string) (*Result, error) {
 			continue
 		}
 		machine := strings.TrimPrefix(filepath.Base(filepath.Dir(d)), "machine=")
-		vals := make([]int64, len(names))
-		ptrs := make([]any, len(names))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		if err := loadCandidates(db, quotedList(parts)); err != nil {
-			return nil, fmt.Errorf("%s: %w", d, err)
-		}
-		if err := db.QueryRow("SELECT " + strings.Join(cols, ", ") + " FROM cand").Scan(ptrs...); err != nil {
-			return nil, fmt.Errorf("%s: %w", d, err)
-		}
-		for i, v := range vals {
-			if v > 0 {
-				counts[key{machine, names[i]}] += v
+		if err := eachSecret(db, quotedList(parts), func(kinds []string) {
+			for _, k := range kinds {
+				counts[key{machine, k}]++
 			}
+		}); err != nil {
+			return nil, fmt.Errorf("%s: %w", d, err)
 		}
 	}
 	res := &Result{Columns: []string{"machine", "kind", "rows"}, Rows: [][]any{}}

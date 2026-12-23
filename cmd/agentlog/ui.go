@@ -29,7 +29,7 @@ func cmdUI(ctx context.Context, args []string) error {
 			return fmt.Errorf("no search index yet: run `agentlog sync` or `agentlog index`")
 		}
 		return ui.Serve(ctx, ui.Options{Root: c.StoreDir(), StateDir: config.StateDir(), Machine: c.Machine,
-			Version: version, Port: *port, Ready: func(url string, running bool) {
+			Version: version, Port: *port, Charts: c.Charts, Ready: func(url string, running bool) {
 				if running {
 					fmt.Println("agentlog ui is already running:", url)
 				} else {

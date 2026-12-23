@@ -47,6 +47,20 @@ the session itself before you guess or ask again: `agentlog search <words> --ses
 <session-id> [--tools]`, then `context` with the ref. Search `--since 1d` with
 words from the summary if you do not know the session id.
 
+## Usage: sessions, prompts, tool calls and tokens
+
+```sh
+agentlog stats --by day,model --since 30d [--agent codex] [--project tidepool] [--csv]
+```
+
+Group by any of: agent, machine, model, project, branch, tool, day, week, month,
+weekday, hour. Each model call counts once. For charts, point the user to the
+Insights page of `agentlog ui`. Cursor and goose record no tokens.
+
+When the user wants to improve how they work with agents, start here: compare
+tokens and tool calls by project, model and tool, then read the sessions behind
+the outliers before you draw a conclusion.
+
 ## Anything else: SQL
 
 ```sh
@@ -67,9 +81,9 @@ partition columns and make queries fast.
 Examples:
 
 ```sql
--- output tokens by model this month
-SELECT agent, model, sum(output_tokens) FROM t
-WHERE month = strftime(now(), '%Y-%m') AND output_tokens IS NOT NULL GROUP BY ALL ORDER BY 3 DESC;
+-- which tools failed with a permission error this month
+SELECT agent, count(*) FROM t
+WHERE month = strftime(now(), '%Y-%m') AND text ILIKE '%permission denied%' GROUP BY 1 ORDER BY 2 DESC;
 
 -- every command a session ran (Claude Code)
 SELECT ts, raw->>'$.message.content[0].input.command' AS cmd FROM t_raw
@@ -77,8 +91,8 @@ WHERE session_id = '<id>' AND tool = 'Bash' ORDER BY ts;
 ```
 
 Notes:
-- Claude Code repeats a message's usage on each content line; for exact Claude
-  token totals keep one row per `raw->>'$.message.id'` (from `t_raw`).
+- Do not sum tokens in SQL: agents write one model call on several lines and copy
+  lines into resumed sessions, so the sum is too high. Use `stats`.
 - Data can be up to one sync interval old; the current session may be partial.
 
 ## Rules

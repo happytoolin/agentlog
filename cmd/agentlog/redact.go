@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,9 +53,13 @@ func doRedact(c *config.Config, force, quiet bool) (int, error) {
 func cmdRedact(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("redact", flag.ExitOnError)
 	check := fs.Bool("check", false, "only count stored rows that hold secrets, per machine and kind")
+	with := fs.String("with", "", "with --check or --try: use these presets instead of the config's, such as secrets,gitleaks,pii")
+	try := fs.Bool("try", false, "redact standard input and print it; changes nothing")
 	asJSON := fs.Bool("json", false, "print JSON (with --check)")
 	fs.Usage = func() {
-		fmt.Fprint(os.Stderr, `usage: agentlog redact [--check]
+		fmt.Fprint(os.Stderr, `usage: agentlog redact
+       agentlog redact --check [--with presets]
+       agentlog redact --try [--with presets] < file
 
 Without flags: rewrite this machine's store files so they hold no secrets by the current
 rules, then rebuild the search index. Run agentlog sync afterwards (or wait for the
@@ -67,6 +72,23 @@ see agentlog trash.
 	}
 	fs.Parse(args)
 	return withConfig(func(c *config.Config) error {
+		if *with != "" {
+			if !*check && !*try {
+				return errors.New("--with only works with --check or --try; to use the presets, set them in the config")
+			}
+			o := c.Redact.Options()
+			o.Off, o.Presets = false, strings.Split(*with, ",")
+			if err := redact.Configure(o); err != nil {
+				return err
+			}
+		}
+		if *try {
+			b, err := io.ReadAll(os.Stdin)
+			if err == nil {
+				_, err = fmt.Print(redact.String(string(b)))
+			}
+			return err
+		}
 		if *check {
 			return printResult(*asJSON)(store.SecretCounts(c.StoreDir()))
 		}

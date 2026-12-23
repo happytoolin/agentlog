@@ -14,24 +14,26 @@ const T3Source = t3Rel + "#threads"
 // T3Type is the type of the rows that say which T3 Code thread a session belongs to.
 const T3Type = "t3/thread"
 
-// T3Session names a session in the store.
-type T3Session struct {
-	Agent   string `json:"agent"`
-	Session string `json:"session"`
+// Session names a session in the store.
+type Session struct {
+	Agent string `json:"agent"`
+	ID    string `json:"session"`
 }
 
-// T3Link describes one agent session that T3 Code runs. T3 starts the normal agents, which
-// write their own transcripts; only T3 knows which session started which.
-type T3Link struct {
-	T3Session    `json:"-"`
-	Cwd          string     `json:"-"`
-	Branch       string     `json:"-"`
-	Thread       string     `json:"t3_thread"`
-	Title        string     `json:"title,omitempty"`
-	Relationship string     `json:"relationship,omitempty"` // subagent or fork
-	Parent       *T3Session `json:"parent,omitempty"`
-	ParentThread string     `json:"parent_thread,omitempty"`
-	RootThread   string     `json:"root_thread,omitempty"`
+// Link describes one agent session that T3 Code or Orca runs. They start the normal agents,
+// which write their own transcripts; only they know which session started which.
+type Link struct {
+	Session      `json:"-"`
+	Cwd          string   `json:"-"`
+	Branch       string   `json:"-"`
+	Thread       string   `json:"t3_thread,omitempty"`
+	Worker       string   `json:"orca_worker,omitempty"`
+	Title        string   `json:"title,omitempty"`
+	Relationship string   `json:"relationship,omitempty"` // subagent or fork
+	Parent       *Session `json:"parent,omitempty"`
+	ParentThread string   `json:"parent_thread,omitempty"`
+	RootThread   string   `json:"root_thread,omitempty"`
+	Objective    string   `json:"objective,omitempty"`
 }
 
 func detectT3(home string) string {
@@ -42,25 +44,25 @@ func detectT3(home string) string {
 }
 
 // t3Session maps a provider's own thread id to the agent and session id in the store.
-func t3Session(driver, id string) (T3Session, bool) {
+func t3Session(driver, id string) (Session, bool) {
 	switch driver {
 	case "claudeAgent":
-		return T3Session{"claude", id}, id != ""
+		return Session{"claude", id}, id != ""
 	case "cursor":
-		return T3Session{"cursor", strings.TrimPrefix(id, "agent-")}, id != ""
+		return Session{"cursor", strings.TrimPrefix(id, "agent-")}, id != ""
 	case "pi": // the path of the transcript: <time>_<session id>.jsonl
 		stem := strings.TrimSuffix(filepath.Base(filepath.ToSlash(id)), ".jsonl")
 		if i := strings.LastIndexByte(stem, '_'); i >= 0 {
 			stem = stem[i+1:]
 		}
-		return T3Session{"pi", stem}, id != ""
+		return Session{"pi", stem}, id != ""
 	}
-	return T3Session{driver, id}, driver != "" && id != ""
+	return Session{driver, id}, driver != "" && id != ""
 }
 
 // T3Links reads the sessions of T3 Code's threads and their parents. It does not read
 // T3's own copies of the messages.
-func T3Links(home string) ([]T3Link, error) {
+func T3Links(home string) ([]Link, error) {
 	p := filepath.Join(home, t3Rel)
 	if _, err := os.Stat(p); err != nil {
 		return nil, nil
@@ -91,11 +93,11 @@ func T3Links(home string) ([]T3Link, error) {
 	}
 	type link struct {
 		thread string
-		ses    T3Session
+		ses    Session
 	}
 	var links []link
-	byProvider := map[string]T3Session{}
-	last := map[string]T3Session{} // the latest session of a thread
+	byProvider := map[string]Session{}
+	last := map[string]Session{} // the latest session of a thread
 	err = rowMaps(db, `SELECT provider_thread_id, thread_id, driver, json_extract(payload_json, '$.nativeThreadRef.nativeId') native
 		FROM `+pre+`provider_threads ORDER BY updated_at, provider_thread_id`, nil, func(m map[string]any) error {
 		ses, ok := t3Session(s(m["driver"]), s(m["native"]))
@@ -113,7 +115,7 @@ func T3Links(home string) ([]T3Link, error) {
 	}
 	// The run that started a helper names the exact session, also when its thread has
 	// switched sessions since.
-	starter := map[string]T3Session{}
+	starter := map[string]Session{}
 	err = rowMaps(db, `SELECT a.child_thread_id child, r.provider_thread_id pt FROM `+pre+`subagents a
 		JOIN `+pre+`runs r ON r.run_id = a.run_id WHERE a.child_thread_id IS NOT NULL ORDER BY a.started_at DESC`, nil,
 		func(m map[string]any) error {
@@ -127,7 +129,7 @@ func T3Links(home string) ([]T3Link, error) {
 	}
 	// Subagents that run inside an agent have a thread but no session of their own: go up
 	// until a thread has one.
-	parentOf := func(id string) *T3Session {
+	parentOf := func(id string) *Session {
 		for range 32 {
 			if ses, ok := starter[id]; ok {
 				return &ses
@@ -141,15 +143,15 @@ func T3Links(home string) ([]T3Link, error) {
 		}
 		return nil
 	}
-	seen := map[T3Session]bool{}
-	var out []T3Link
+	seen := map[Session]bool{}
+	var out []Link
 	for _, l := range links {
 		if seen[l.ses] {
 			continue
 		}
 		seen[l.ses] = true
 		th := threads[l.thread]
-		x := T3Link{T3Session: l.ses, Cwd: th.cwd, Branch: th.branch, Thread: l.thread, Title: th.title,
+		x := Link{Session: l.ses, Cwd: th.cwd, Branch: th.branch, Thread: l.thread, Title: th.title,
 			Relationship: th.rel, ParentThread: th.parent}
 		if th.root != l.thread {
 			x.RootThread = th.root

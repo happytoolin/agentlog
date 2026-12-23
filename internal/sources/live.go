@@ -24,8 +24,10 @@ type Live struct {
 
 // LiveSources are all incremental sources agentlog knows.
 var LiveSources = []Live{
-	{"claude", "Claude Code sessions and subagents", []string{".claude/projects/**/*.jsonl"}, ""},
-	{"codex", "Codex CLI/app sessions (also archived .zst)", []string{".codex/sessions/**/*.jsonl", ".codex/sessions/**/*.zst", ".codex/archived_sessions/*.jsonl", ".codex/archived_sessions/*.zst"}, ""},
+	{"claude", "Claude Code sessions and subagents (also Orca's accounts)", append([]string{".claude/projects/**/*.jsonl"},
+		orcaGlobs("claude-profiles/*/home/projects/**/*.jsonl")...), ""},
+	{"codex", "Codex CLI/app sessions, also archived .zst (also Orca's accounts)", append([]string{".codex/sessions/**/*.jsonl", ".codex/sessions/**/*.zst", ".codex/archived_sessions/*.jsonl", ".codex/archived_sessions/*.zst"},
+		orcaGlobs("codex-runtime-home/home/sessions/**/*.jsonl", "codex-runtime-home/home/sessions/**/*.zst", "codex-accounts/*/home/sessions/**/*.jsonl", "codex-accounts/*/home/sessions/**/*.zst")...), ""},
 	{"cursor", "Cursor agent transcripts", []string{".cursor/projects/*/agent-transcripts/**/*.jsonl"}, ""},
 	{"pi", "pi coding agent sessions", []string{".pi/agent/sessions/**/*.jsonl"}, ""},
 	{"droid", "Factory droid sessions", []string{".factory/sessions/**/*.jsonl"}, ""},
@@ -37,12 +39,16 @@ var LiveSources = []Live{
 	{"opencode", "OpenCode sessions (database, versions 1 and 2)", nil, opencodeRel},
 	{"zcode", "Z Code sessions (database)", nil, zcodeRel},
 	{"t3", "T3 Code: which session started which (their messages come from the sources above)", nil, t3Rel},
+	{"orca", "Orca: which worker started which (their messages come from the sources above)", nil, orcaRel},
 }
 
 // Detect says what a database source holds under home, or "" if nothing.
 func (l Live) Detect(home string) string {
 	if l.Name == "t3" {
 		return detectT3(home)
+	}
+	if l.Name == "orca" {
+		return detectOrca(home)
 	}
 	if im, ok := ImporterByName(l.Name); ok {
 		return im.Detect(home)
@@ -78,12 +84,23 @@ func (f File) Rel() string {
 
 // Key identifies the file in the state. Codex moves a finished session from sessions/ to
 // archived_sessions/<name>.zst; both paths map to one key, so the archived copy only
-// contributes lines not stored yet. Copies of a session in other Codex homes share it too.
-func (f File) Key() string {
-	if f.Agent == "codex" {
-		return f.Machine + "|codex|" + strings.TrimSuffix(filepath.Base(f.Path), ".zst")
+// contributes lines not stored yet. Copies of a session in other Codex homes share it too,
+// and so do the copies of a Claude Code session that Orca makes when it changes accounts.
+func (f File) Key() string { return Key(f.Machine, f.Agent, f.Rel()) }
+
+// Key is File.Key for the source path of a stored row.
+func Key(machine, agent, rel string) string {
+	switch agent {
+	case "codex":
+		rel = strings.TrimSuffix(rel[strings.LastIndexByte(rel, '/')+1:], ".zst")
+	case "claude":
+		if _, after, ok := strings.Cut(rel, "/claude-profiles/"); ok {
+			if _, session, ok := strings.Cut(after, "/projects/"); ok {
+				rel = ".claude/projects/" + session
+			}
+		}
 	}
-	return f.Machine + "|" + f.Agent + "|" + f.Rel()
+	return machine + "|" + agent + "|" + rel
 }
 
 // Root is a home-like folder and the machine id its data is stored under.
@@ -154,6 +171,10 @@ func glob(root, pattern string) []string {
 		for _, m := range matches {
 			if i < len(parts)-1 {
 				if fi, err := os.Stat(m); err != nil || !fi.IsDir() {
+					continue
+				}
+				// Orca links the history of its accounts to ~/.claude: do not read it twice.
+				if fi, err := os.Lstat(m); err == nil && i > 0 && fi.Mode()&os.ModeSymlink != 0 && strings.Contains(pattern, "claude-profiles/") {
 					continue
 				}
 			}

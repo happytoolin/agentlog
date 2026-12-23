@@ -1,54 +1,123 @@
-<img src="internal/ui/static/icon.svg" width="56" alt="">
+<div align="center">
+
+<img src="internal/ui/static/icon.svg" width="72" alt="">
 
 # agentlog
 
-Back up every AI coding agent session on every machine you use, and let your agents search them.
+**Every AI coding session, from every machine, in one place that you and your agents can search.**
 
-agentlog reads the transcripts that Claude Code, Codex, Cursor, pi, Factory droid, VS Code Copilot, OpenCode and Z Code
-write, and appends each new line to a local Parquet store. A scheduled `agentlog sync` keeps that store up to date. It can also push to an
-S3-compatible bucket (Cloudflare R2, AWS S3, MinIO) so that each machine has the sessions of all the others.
-Agents query the store through an MCP server or a skill.
+[![CI](https://github.com/spa5k/agentlog/actions/workflows/ci.yml/badge.svg)](https://github.com/spa5k/agentlog/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/spa5k/agentlog?include_prereleases&sort=semver&label=release)](https://github.com/spa5k/agentlog/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+[Quick start](#quick-start) · [Agents](#supported-agents) · [Use it from agents](#use-it-from-agents) · [Insights](#insights) · [Redaction](#redaction) · [Reference](docs/reference.md)
+
+</div>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/ui-dark.png">
   <img src="docs/ui-light.png" alt="agentlog ui: sessions of several agents and machines, with one conversation open">
 </picture>
 
-<sub>`agentlog ui`, with invented sessions.</sub>
+<div align="center"><sub>All pictures show invented sessions.</sub></div>
 
-- **Lossless.** Each event keeps the original line in `raw`, plus parsed columns (time, role, model,
-  tool, project, branch, tokens, text).
-- **Secrets redacted.** API keys and tokens in known formats (Anthropic, OpenAI, GitHub, AWS, Google, Slack, Stripe,
-  npm, Hugging Face, JWTs, `Authorization: Bearer` headers, private keys) are replaced with `[REDACTED:<kind>]` before
-  anything is stored or uploaded. This is the one change made to `raw`. See [Redaction](#redaction).
-- **Incremental.** Only new lines are read. A normal run takes well under a second.
-- **Multi-machine.** Each machine writes only its own `machine=<name>` folders, so machines never conflict.
-- **Read-only for agents.** The MCP tools and `agentlog sql` accept only SELECT statements. They run in a DuckDB sandbox that can read the store and nothing else.
+Coding agents write a transcript of each session, each in its own format and on one machine. agentlog copies them,
+line by line, into one local Parquet store. A bucket of your own (Cloudflare R2, AWS S3, MinIO) can share the store between machines.
 
-## Set it up with your agent
+- **Complete.** Each event keeps its original line next to parsed columns: time, role, model, tool, project, branch, tokens and text.
+- **Searchable by agents.** An MCP server, skills and hooks give an agent its past sessions, and what a compaction removed.
+- **Private.** One binary, no account and no telemetry. API keys and tokens in known formats are redacted before anything is stored.
+- **Measured.** Charts and `agentlog stats` count prompts, tool calls and tokens, with each model call counted once.
+- **Yours to change.** Choose the sources, redaction rules and charts in one TOML file, and read the store with any Parquet tool.
 
-Install the binary (see [Install](#install)), then:
+> [!NOTE]
+> agentlog is in alpha. Commands and settings can still change.
+
+## Supported agents
+
+<table>
+  <tr>
+    <td align="center" width="110"><a href="https://claude.com/product/claude-code"><img src="docs/logos/claude.svg" width="44" alt=""><br><sub>Claude Code</sub></a></td>
+    <td align="center" width="110"><a href="https://github.com/openai/codex"><img src="docs/logos/codex.svg" width="44" alt=""><br><sub>Codex</sub></a></td>
+    <td align="center" width="110"><a href="https://cursor.com"><img src="docs/logos/cursor.svg" width="44" alt=""><br><sub>Cursor</sub></a></td>
+    <td align="center" width="110"><a href="https://github.com/earendil-works/pi"><img src="docs/logos/pi.svg" width="44" alt=""><br><sub>pi</sub></a></td>
+    <td align="center" width="110"><a href="https://factory.ai"><img src="docs/logos/droid.svg" width="44" alt=""><br><sub>Factory Droid</sub></a></td>
+    <td align="center" width="110"><a href="https://github.com/features/copilot"><img src="docs/logos/copilot.svg" width="44" alt=""><br><sub>VS Code Copilot</sub></a></td>
+  </tr>
+  <tr>
+    <td align="center" width="110"><a href="https://opencode.ai"><img src="docs/logos/opencode.svg" width="44" alt=""><br><sub>OpenCode</sub></a></td>
+    <td align="center" width="110"><a href="https://z.ai"><img src="docs/logos/zcode.svg" width="44" alt=""><br><sub>Z Code</sub></a></td>
+    <td align="center" width="110"><a href="https://github.com/block/goose"><img src="docs/logos/goose.svg" width="44" alt=""><br><sub>goose <i>(import)</i></sub></a></td>
+    <td align="center" width="110"><a href="https://t3.codes"><img src="docs/logos/t3.svg" width="44" alt=""><br><sub>T3 Code <i>(links)</i></sub></a></td>
+    <td align="center" width="110"><a href="https://github.com/stablyai/orca"><img src="docs/logos/orca.svg" width="44" alt=""><br><sub>Orca <i>(links)</i></sub></a></td>
+  </tr>
+</table>
+
+T3 Code and Orca run other agents. Their messages come from those agents' own transcripts; from T3 Code and Orca, agentlog
+reads which session started which, so helpers are listed under the session that started them.
+
+<details>
+<summary><b>What each source reads</b></summary>
+
+| Source | Reads |
+|---|---|
+| `claude` | `~/.claude/projects/**/*.jsonl` (sessions and subagents), and the accounts Orca keeps |
+| `codex` | `~/.codex/sessions`, `~/.codex/archived_sessions` (also `.zst`), and the accounts Orca keeps |
+| `cursor` | `~/.cursor/projects/*/agent-transcripts` |
+| `pi` | `~/.pi/agent/sessions` |
+| `droid` | `~/.factory/sessions` |
+| `copilot` | VS Code `chatSessions` (macOS, Linux, Windows) |
+| `opencode` | `~/.local/share/opencode/opencode.db`, the layouts of OpenCode 1 and 2 |
+| `zcode` | `~/.zcode/cli/db/db.sqlite` |
+| `t3` | `~/.t3/userdata/statev2.sqlite`: links between sessions |
+| `orca` | `orchestration.db` in Orca's data folder: links between workers |
+
+- OpenCode, Z Code, T3 Code and Orca use databases. Their sessions are read once they have been unchanged for 10 minutes, because
+  agents rewrite rows while they stream.
+- Orca support follows the table layout in Orca's source code and has only been tested with made-up data; please
+  report problems. Chats that Orca runs itself without the agent's own transcript (such as Cursor and Devin) are not covered. Orca does not
+  record which session coordinates a run, so the workers of a top-level coordinator show no parent.
+
+One-time imports (`agentlog import [name]`) skip rows that are already stored:
+
+| Import | Reads |
+|---|---|
+| `files` | Other Codex homes and restored transcript files |
+| `cursor-ide` | Chats of the Cursor editor |
+| `goose` | goose's session database |
+| `codex-db` | Codex threads whose transcript files are gone |
+| `tracedecay` | TraceDecay's session stores |
+
+`root_dirs` in the config adds extra home folders. Each subfolder is read as machine `<machine>.<subfolder>`. Use this
+for traces that you copy back from Daytona, E2B or containers.
+
+</details>
+
+## Quick start
+
+**1. Install.** Download the archive for your system from [Releases](https://github.com/spa5k/agentlog/releases) (macOS and Linux on arm64 and
+amd64, Windows on amd64) and put `agentlog` on your `PATH`. Or build it with Go 1.26+ and a C compiler:
 
 ```sh
-agentlog install-skill
+CGO_ENABLED=1 go install github.com/spa5k/agentlog/cmd/agentlog@latest
 ```
 
-Then ask your agent: *"set up agentlog"*. The `agentlog-setup` skill walks it through finding your agent data,
-choosing sources and how often to sync, choosing local backup folders, and setting up an optional S3 bucket. S3 keys
-go into a file you edit yourself, never into the chat. Your agent then schedules the job and registers the MCP server.
+**2. Set it up with your agent.** Run `agentlog install-skill`, then ask your agent to *"set up agentlog"*. It finds your agent
+data, asks what to back up, how often and where, and schedules the job. S3 keys go into a file you edit yourself, never
+into the chat.
 
-## Set it up by hand
+**Or by hand:**
 
 ```sh
 agentlog detect                       # what agent data is on this machine
-agentlog init --machine laptop --sources detected --interval 1h \
-  --copy-to /Volumes/Backup/agentlog  # optional extra local copy
-agentlog sync                         # first run reads everything
-agentlog schedule install             # launchd / systemd timer / cron / Task Scheduler
-agentlog import                       # optional: one-time import of older data (see `agentlog sources`)
+agentlog init --machine laptop --sources detected --interval 1h
+agentlog sync                         # the first run reads everything
+agentlog schedule install             # launchd, systemd timer, cron or Task Scheduler
+agentlog ui                           # browse it
 ```
 
-With an S3 bucket (R2 shown):
+<details>
+<summary><b>Share between machines with an S3 bucket</b></summary>
 
 ```sh
 mkdir -p ~/.config/agentlog
@@ -66,34 +135,7 @@ agentlog init --machine laptop --s3 \
 `init` checks the bucket by writing and then deleting a test object. Give every machine its own fixed `--machine` name,
 and point them all at the same bucket.
 
-## Sources
-
-| Source | Reads |
-|---|---|
-| `claude` | `~/.claude/projects/**/*.jsonl` (sessions and subagents) |
-| `codex` | `~/.codex/sessions`, `~/.codex/archived_sessions` (also `.zst`) |
-| `cursor` | `~/.cursor/projects/*/agent-transcripts` |
-| `pi` | `~/.pi/agent/sessions` |
-| `droid` | `~/.factory/sessions` |
-| `copilot` | VS Code `chatSessions` (macOS, Linux, Windows) |
-| `opencode` | `~/.local/share/opencode/opencode.db`, the layouts of OpenCode 1 and 2 |
-| `zcode` | `~/.zcode/cli/db/db.sqlite` |
-| `t3` | `~/.t3/userdata/statev2.sqlite`: only which session started which. The messages come from the agents T3 Code runs |
-
-The last three are databases. Their sessions are read once they have been unchanged for 10 minutes, because agents
-rewrite rows while they stream.
-
-One-time importers (`agentlog import [name]`):
-- `files`: other Codex homes and restored transcript files.
-- `cursor-ide`: Cursor editor chats.
-- `goose`.
-- `codex-db`: Codex threads whose rollout files are gone.
-- `tracedecay`.
-
-Imports skip rows that are already in the store.
-
-`root_dirs` in the config adds extra home folders. Each subfolder is read as machine `<machine>.<subfolder>`. Use this
-for sandbox traces that you copy back from Daytona, E2B or containers.
+</details>
 
 ## Use it from agents
 
@@ -123,52 +165,39 @@ The hooks need `sh`; on Windows that is Git Bash. Keep the scheduled sync: it co
 
 ### Other agents
 
-`agentlog install-skill` adds the skills, and the MCP server runs on stdio:
+`agentlog install-skill` adds the skills, and `agentlog mcp` is the MCP server on stdio.
 
-```sh
-agentlog mcp    # for Claude Code without the plugin: claude mcp add --scope user agentlog -- agentlog mcp
-```
-
-Tools:
+### Tools
 
 | Tool | What it does |
 |---|---|
-| `search` | Ranked full-text search over messages and compaction summaries (BM25 with a mild recency boost). Tool calls and output are included only with `include_tools`. Each hit has a session title, how many hits the session has, and a `ref`. |
-| `context` | The messages around a hit (`session_id` + `ref`), with repeats and tool noise left out. |
-| `session` | One conversation, paged. A 6-character session id prefix is enough. |
-| `sessions` | Recent sessions with title, folder, branch and first prompt, or the sessions that match a query. |
-| `stats` | Events, sessions and tokens by agent, machine, model, month, day, project or branch. |
-| `sql` | One read-only DuckDB SELECT over every stored event (view `t`, or `t_raw` with the raw line). |
+| `search` | Ranked full-text search over messages and compaction summaries; with `include_tools`, also tool calls and output |
+| `context` | The messages around a hit |
+| `session` | One conversation, paged |
+| `sessions` | Recent sessions, or the ones that match a query |
+| `stats` | Sessions, prompts, tool calls and tokens by agent, model, project, tool, day and more |
+| `sql` | One read-only DuckDB SELECT over every stored event |
 
-Every tool accepts filters by agent, machine, project, branch and time, such as `since: "7d"`. Every response has a hard
-size limit and tells the agent how to page.
-
-The CLI offers the same queries:
+Every tool filters by agent, machine, project, branch and time, has a hard size limit, and tells the agent how to page. The tools
+cannot change the store. The CLI has the same queries:
 
 ```sh
 agentlog search "duckdb appender" --since 30d
 agentlog search "permission denied" --tools --project agentlog
 agentlog sessions --project agentlog
 agentlog context <session-id> <ref>
-agentlog session <session-id>
-agentlog sql "SELECT model, sum(output_tokens) FROM t WHERE ts > now() - INTERVAL 7 DAY GROUP BY 1 ORDER BY 2 DESC"
-agentlog doctor     # are all lines on disk in the store, and is the index current?
+agentlog sql "SELECT tool, count(*) FROM t WHERE month = '2026-03' GROUP BY 1 ORDER BY 2 DESC"
 ```
 
-### Browse and delete in the browser
+## Browse in the browser
 
-```sh
-agentlog ui          # opens http://127.0.0.1:7717
-```
+`agentlog ui` opens a page on this machine only. It lists and searches the sessions of every machine and shows
+conversations with their tool calls, models, context size and compactions. It also deletes sessions.
 
-The page is part of the binary and is served on this machine only. It lists the sessions of every machine, searches them,
-shows a conversation with or without its tool calls, the model of each reply and how full the context was, and deletes sessions (one, a range with shift-click, or all shown).
+![Search results with one hit open](docs/search.png)
 
-Sessions that another session started are listed under that session instead of on their own. *Show helper sessions* lists
-them all; a search always includes the ones that are not built-in subagents.
-
-Where the agent compacted its context, the page shows the summary and the tokens before and after. Cursor and goose do not
-record models or tokens. Only Codex records the size of its context, so only its sessions show a percentage.
+<details>
+<summary><b>How deleting works</b></summary>
 
 - A deleted session disappears at once from the page, search, SQL and the MCP tools on this machine, and from the others
   after they sync. For 7 days you can restore it under *Recently deleted*.
@@ -180,102 +209,90 @@ record models or tokens. Only Codex records the size of its context, so only its
 - Deletes are shared as `.deleted/<machine>.jsonl` in the store and the bucket. Every machine needs a version of agentlog
   that has `agentlog ui`; older versions ignore the lists.
 
-### Search index
+</details>
 
-`sync` keeps a local SQLite FTS5 index in the state folder (`index.db`). It is built from the Parquet store, never synced,
-and can be deleted or rebuilt at any time (`agentlog index --rebuild`). It stores:
-- what the user and agents said, with injected blocks such as system reminders and command output removed;
-- compaction summaries;
-- the model of each reply, and the tokens in the context after each model call;
-- the first 1,500 characters of each tool call and its output.
+Cursor and goose do not record models or tokens. Only Codex records the size of its context, so only its sessions show a
+percentage.
 
-Identical texts are stored once. Session titles come from the agents' own title lines.
+## Insights
 
-On a store of 6.7M events (both of the author's machines), a full build takes about 3 minutes. The index is about 3.8 GB.
-Most searches answer in 1–20 ms; a word in 70,000 messages takes about 300 ms. Turn the index off with
-`[search] index = false`; search then scans the store (seconds).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/insights-dark.png">
+  <img src="docs/insights-light.png" alt="The Insights page: output tokens per day by agent, and the most used agents, models, projects and tools">
+</picture>
 
-The index also links sessions to the session that started them: T3 Code threads, and the subagents of Codex, Cursor,
-OpenCode and Z Code. (Claude Code stores its subagents under the parent's session id.) In SQL, the T3 links are the rows
-with `type = 't3/thread'` in `t_raw`: `raw->>'$.parent.session'`, `raw->>'$.relationship'` and `raw->>'$.title'`.
+The *Insights* page of `agentlog ui` shows how you use your agents: over time, by agent, model, project, tool and machine, and
+by hour of the week. It follows the filters of the list, and a click on an agent or project narrows it further.
 
-View `t` has these columns: `agent, machine, month, session_id, is_subagent, ts, type, role, model, tool, cwd, git_branch,
-input_tokens, output_tokens, cache_read_tokens, text, source, line_no`. View `t_raw` adds `raw`, the source line as JSON.
-`raw` is most of the store's bytes, so it is kept out of `t`: `SELECT *` stays cheap, and only queries that need it read it.
+`agentlog stats` gives the same numbers in the terminal, or as CSV and JSON for a spreadsheet or a script:
 
-The store is plain Hive-partitioned Parquet, so DuckDB, Polars, pandas or Spark can read it directly:
-
-```sql
-SELECT * FROM read_parquet('~/.agentlog/store/**/*.parquet', hive_partitioning = true, union_by_name = true);
+```sh
+agentlog stats --by day,model --since 30d
+agentlog stats --by project,agent --since 2026-01-01 --csv > usage.csv
 ```
 
-## Store layout
+Agents write one model call on several lines and copy lines into resumed sessions. Insights and `stats` count each call
+once; a plain `sum(output_tokens)` in SQL does not, and can be several times too high.
 
-```
-<store>/agent=<agent>/machine=<machine>/month=<YYYY-MM>/part-*.parquet | compact-*.parquet
-```
-
-- `sync` merges the part files of each finished month into one compact file.
-- `push` uploads this machine's folders. It removes a remote file only when compaction or redaction replaced it (listed in
-  the folder's `.superseded` file), and moves it to `.trash/<date>/` in the bucket first. A file that is only missing
-  locally is kept, and `pull` restores it. `agentlog trash` lists the trash; `agentlog trash empty` deletes it.
-- `pull` downloads the folders of the other machines. `push` uploads each folder's `.superseded` file after the new files, and
-  `pull` ignores the files it names, so pulling while another machine replaces files does not leave both copies.
-
-## Configuration
-
-`~/.config/agentlog/config.toml` (override the location with `AGENTLOG_HOME` or `AGENTLOG_CONFIG`). The state is kept in
-`~/.local/state/agentlog` (override with `AGENTLOG_STATE`). Run `agentlog status` to see what is set up.
+Add charts of your own to the config. The first column is the label and the second is the number:
 
 ```toml
-machine = "laptop"
-store = "~/.agentlog/store"
-sources = ["claude", "codex", "cursor", "pi"]
-interval = "1h"
-root_dirs = []
-
-[s3]
-enabled = true
-endpoint = "https://<account-id>.r2.cloudflarestorage.com"
-region = "auto"
-bucket = "agent-traces"
-prefix = ""
-pull = true
-env_file = "~/.config/agentlog/s3.env"
-
-[local]
-copy_to = ["/Volumes/Backup/agentlog"]
-
-[redact]
-# off = true          # store text exactly as the agents wrote it
-patterns = []         # extra RE2 patterns to redact, such as "corp-[0-9a-f]{32}"
+[[charts]]
+title = "Test runs per project"
+sql = """
+SELECT regexp_extract(cwd, '[^/]+$'), count(*) FROM t
+WHERE tool IS NOT NULL AND text LIKE '%npm test%' GROUP BY 1 ORDER BY 2 DESC LIMIT 10
+"""
 ```
 
-### Redaction
+## Redaction
 
-Secrets are redacted when a line is stored, so they never reach the store, the bucket, the local copies or the
-search index. Run `agentlog redact --check` to count the stored rows that still hold secrets, per machine and kind.
+Text is redacted when a line is stored, so what the rules match never reaches the store, the bucket, the local copies or the search
+index. It is replaced with `[REDACTED:<kind>]`. This is the only change made to the original line.
 
-When the rules change (a new agentlog version, or new `patterns`), the next `sync` rewrites this machine's store files
-that hold secrets, and push replaces them in the bucket. Each machine rewrites its own files, so run the new version on
-every machine. The replaced files go to `.trash/` in the bucket: run `agentlog trash empty` after the rewrite to
-delete those copies for good.
+| Preset | Finds | Speed per core |
+|---|---|---|
+| `secrets` (default) | Keys and tokens with a fixed format: Anthropic, OpenAI, GitHub, AWS, Google, Slack, Stripe, npm, Hugging Face, JWTs, bearer headers, private keys | about 50 MB/s |
+| `gitleaks` | The rules of [gitleaks](https://github.com/gitleaks/gitleaks), without its broad `generic-api-key` rule | about 12 MB/s |
+| `pii` | Email addresses, phone numbers, credit cards, IBANs and US social security numbers | about 55 MB/s |
 
-Redaction covers the store only. The agents' own transcript files (such as `~/.claude/projects`) and any other backups
-keep the original text.
+Combine presets, and add your own rules or an existing `.gitleaks.toml`:
 
-## Install
+```toml
+[redact]
+presets = ["secrets", "gitleaks", "pii"]
+rules = ["~/code/app/.gitleaks.toml"]     # rule files in the gitleaks format
+patterns = ["corp-[0-9a-f]{32}"]          # RE2 patterns
+skip = ["phone"]                          # rules to leave out
+allow = ["@example\\.com$"]               # keep a match that contains one of these
+```
 
-DuckDB is linked in with cgo. The release workflow builds Linux (amd64, arm64) and Windows (amd64) on
-GitHub runners. The macOS archives (arm64, amd64) are built on a Mac with `scripts/release-darwin.sh <tag>`.
+Try rules before you turn them on. Neither command changes anything:
 
-- Releases: download the archive for your OS from [Releases](https://github.com/spa5k/agentlog/releases) and put
-  `agentlog` on your `PATH`.
-- From source, with Go 1.26+ and a C compiler:
-  `CGO_ENABLED=1 go install github.com/spa5k/agentlog/cmd/agentlog@latest`
+```sh
+agentlog redact --check --with secrets,gitleaks,pii   # count what they find in the store
+agentlog redact --try --with pii < notes.txt          # print a text as it would be stored
+```
 
-## License
+> [!WARNING]
+> When the rules change, the next `sync` rewrites the sessions that this machine already stored. That cannot be undone in the store.
 
-MIT. The agents' names and icons are trademarks of their owners. The icons come from
-[Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT), [pi](https://github.com/earendil-works/pi) (MIT) and
-[Factory](https://github.com/Factory-AI/factory).
+- Each machine rewrites only its own files, so change the config on every machine.
+- The bucket keeps the replaced files in `.trash/` until you run `agentlog trash empty`.
+- `pii` finds things with a recognisable format. It does not find names or postal addresses.
+- The agents' own transcript files (such as `~/.claude/projects`) keep the original text.
+- `off = true` stores text exactly as the agents wrote it.
+
+## More
+
+- [Reference](docs/reference.md): all settings, the store layout, SQL columns, the search index, and how sync works.
+- `agentlog doctor` checks that every line on disk is in the store and that the index is current.
+- `agentlog help` lists all commands.
+
+## License and credits
+
+agentlog is [MIT](LICENSE) licensed. The `gitleaks` preset uses the rules of [gitleaks](https://github.com/gitleaks/gitleaks) (MIT).
+
+The agents' names and logos are trademarks of their owners, who are not affiliated with agentlog. The logos come from
+[Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT), [pi](https://github.com/earendil-works/pi) (MIT),
+[Factory](https://github.com/Factory-AI/factory), [T3 Code](https://github.com/pingdotgg/t3code) (MIT) and [Orca](https://github.com/stablyai/orca) (MIT).

@@ -126,30 +126,3 @@ func (q *Query) Session(ctx context.Context, id string, offset, limit, maxText i
 		Quote(id), cond, limit, offset)
 	return q.Select(ctx, sql, limit, maxText)
 }
-
-// Stats counts events, sessions and tokens grouped by the given columns.
-func (q *Query) Stats(ctx context.Context, by []string, f Filter) (*Result, error) {
-	allowed := map[string]string{"agent": "agent", "machine": "machine", "model": "model", "month": "month",
-		"day": "ts::DATE", "project": "cwd", "branch": "git_branch"}
-	var cols, names []string
-	for _, b := range by {
-		e, ok := allowed[b]
-		if !ok {
-			return nil, fmt.Errorf("group by %q: use agent, machine, model, month, day, project or branch", b)
-		}
-		cols = append(cols, e+" AS "+b)
-		names = append(names, b)
-	}
-	if len(cols) == 0 {
-		cols, names = []string{"agent", "machine"}, []string{"agent", "machine"}
-	}
-	w, err := f.where()
-	if err != nil {
-		return nil, err
-	}
-	sql := fmt.Sprintf(`SELECT %s, count(*) AS events, count(DISTINCT session_id) AS sessions,
-		sum(output_tokens) AS output_tokens, min(ts)::DATE AS first, max(ts)::DATE AS last
-		FROM t WHERE %s GROUP BY ALL ORDER BY events DESC LIMIT 500`, strings.Join(cols, ", "), w)
-	_ = names
-	return q.Select(ctx, sql, 500, 200)
-}

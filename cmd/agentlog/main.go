@@ -21,6 +21,7 @@ import (
 	"github.com/spa5k/agentlog/internal/ingest"
 	"github.com/spa5k/agentlog/internal/localcopy"
 	"github.com/spa5k/agentlog/internal/mcpserver"
+	"github.com/spa5k/agentlog/internal/redact"
 	"github.com/spa5k/agentlog/internal/s3sync"
 	"github.com/spa5k/agentlog/internal/schedule"
 	"github.com/spa5k/agentlog/internal/sources"
@@ -57,6 +58,7 @@ Query:
   agentlog sessions [words] [flags]   list sessions, or the sessions that match words
   agentlog session <id>               print one session's messages (an id prefix is enough)
   agentlog context <id> <ref>         the messages around a search hit (ref from search)
+  agentlog stats [--by day,model]     sessions, prompts, tool calls and tokens (--csv and --json to export)
   agentlog sql "<select>"             run read-only DuckDB SQL over view t (t_raw adds the raw line)
   agentlog mcp                        MCP server on stdio for agents
   agentlog hook                       for the hooks of the agentlog plugin (reads the event on stdin)
@@ -120,6 +122,8 @@ func main() {
 		err = cmdSessions(ctx, args)
 	case "session":
 		err = cmdSession(ctx, args)
+	case "stats":
+		err = cmdStats(ctx, args)
 	case "sql":
 		err = cmdSQL(ctx, args)
 	case "mcp":
@@ -448,6 +452,7 @@ func cmdInit(ctx context.Context, args []string) error {
 	envFile := fs.String("s3-env-file", c.S3.EnvFile, "file with AGENTLOG_S3_ACCESS_KEY_ID and AGENTLOG_S3_SECRET_ACCESS_KEY (or R2_*/AWS_*)")
 	pull := fs.Bool("s3-pull", c.S3.Pull, "download the other machines' data too")
 	pathStyle := fs.Bool("s3-path-style", c.S3.PathStyle, "path-style URLs (MinIO)")
+	redactSets := fs.String("redact", strings.Join(c.Redact.Presets, ","), "what to redact: secrets (the default), gitleaks, pii, comma-separated")
 	check := fs.Bool("check", true, "test the bucket after writing the config")
 	var copyTo, rootDirs multi
 	fs.Var(&copyTo, "copy-to", "extra local backup folder (repeatable)")
@@ -484,6 +489,12 @@ func cmdInit(ctx context.Context, args []string) error {
 	}
 	if len(rootDirs) > 0 {
 		c.RootDirs = rootDirs
+	}
+	if *redactSets != "" {
+		c.Redact.Presets = strings.Split(*redactSets, ",")
+	}
+	if err := redact.Configure(c.Redact.Options()); err != nil {
+		return err
 	}
 	if err := c.Save(); err != nil {
 		return err
@@ -664,6 +675,25 @@ func cmdSessions(ctx context.Context, args []string) error {
 	}
 	defer q.Close()
 	return printResult(*asJSON)(q.Sessions(ctx, strings.Join(words, " "), *f, *limit))
+}
+
+func cmdStats(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("stats", flag.ExitOnError)
+	f := filterFlags(fs)
+	by := fs.String("by", "agent", "group by, comma-separated: "+strings.Join(index.Dimensions, ", "))
+	asCSV := fs.Bool("csv", false, "print CSV")
+	asJSON := fs.Bool("json", false, "print JSON")
+	fs.Parse(args)
+	r := reader()
+	if r == nil {
+		return errors.New("no search index yet: run `agentlog sync` or `agentlog index`")
+	}
+	defer r.Close()
+	res, err := r.Stats(ctx, strings.Split(*by, ","), *f)
+	if err == nil && *asCSV {
+		return index.WriteCSV(os.Stdout, res)
+	}
+	return printResult(*asJSON)(res, err)
 }
 
 func cmdSession(ctx context.Context, args []string) error {

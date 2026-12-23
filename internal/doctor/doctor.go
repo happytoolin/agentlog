@@ -64,7 +64,7 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 	have := map[string]stored{}
 	for _, r := range res.Rows {
 		machine, agent, source := fmt.Sprint(r[0]), fmt.Sprint(r[1]), fmt.Sprint(r[2])
-		k := key(machine, agent, source)
+		k := sources.Key(machine, agent, source)
 		s := have[k]
 		s.rows += toInt(r[3])
 		s.distinct += toInt(r[4])
@@ -73,7 +73,7 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 	seen := map[string]bool{}
 	files := sources.Find(ingest.Roots(c), c.Sources, nil)
 	for _, f := range files {
-		k := key(f.Machine, f.Agent, f.Rel())
+		k := f.Key()
 		if seen[k] {
 			continue // the .jsonl and .zst copy of one Codex session
 		}
@@ -132,14 +132,6 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 	}
 	rep.Took = time.Since(t0)
 	return rep, nil
-}
-
-// key matches the ingest state key: Codex sessions are one file whether live or archived.
-func key(machine, agent, source string) string {
-	if agent == "codex" {
-		return machine + "|codex|" + strings.TrimSuffix(filepath.Base(source), ".zst")
-	}
-	return machine + "|" + agent + "|" + source
 }
 
 // countLines counts the lines ingest stores, streaming the file.

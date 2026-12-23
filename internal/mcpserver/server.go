@@ -84,7 +84,7 @@ type contextIn struct {
 }
 
 type statsIn struct {
-	By []string `json:"by,omitempty" jsonschema:"group by any of: agent, machine, model, month, day, project, branch"`
+	By []string `json:"by,omitempty" jsonschema:"group by any of: agent, machine, model, project, branch, tool, day, week, month, weekday (1 is Monday), hour"`
 	store.Filter
 }
 
@@ -219,9 +219,17 @@ func New(root, stateDir, version string) *mcp.Server {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "stats", Annotations: ro,
-		Description: "Count events, sessions and output tokens, grouped by agent, machine, model, month, day, project or branch."},
+		Description: "How the agents are used: sessions, prompts of the user, tool calls, model calls and tokens, grouped by agent, model, project, tool, day and more. Each model call counts once; use this for token counts, not sql, because agents write one call on several lines."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in statsIn) (*mcp.CallToolResult, any, error) {
-			return srv.withQuery(func(q *store.Query) (*store.Result, error) { return q.Stats(ctx, in.By, in.Filter) })
+			r := srv.index()
+			if r == nil {
+				return result(nil, fmt.Errorf("no search index yet: run `agentlog index`"))
+			}
+			res, err := r.Stats(ctx, in.By, in.Filter)
+			if err == nil && len(res.Rows) > 500 {
+				res.Rows, res.Truncated = res.Rows[:500], true
+			}
+			return result(res, err)
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "sql", Annotations: ro,

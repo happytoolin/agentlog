@@ -27,7 +27,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "8" // 8: models and context use, pi compaction summaries
+const version = "9" // 9: tokens of every model call, Orca links
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -37,7 +37,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, content='texts', content
 	tokenize="unicode61 remove_diacritics 2");
 CREATE TABLE IF NOT EXISTS ses(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, machine TEXT NOT NULL, session TEXT NOT NULL,
 	sub INTEGER DEFAULT 0, cwd TEXT, branch TEXT, started INTEGER, ended INTEGER, events INTEGER, title TEXT, first_prompt TEXT,
-	model INTEGER,
+	model INTEGER, exact INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(agent, machine, session));
 CREATE INDEX IF NOT EXISTS ses_session ON ses(session);
 CREATE INDEX IF NOT EXISTS ses_ended ON ses(ended);
@@ -56,11 +56,17 @@ CREATE INDEX IF NOT EXISTS links_sid ON links(sid);
 CREATE INDEX IF NOT EXISTS links_parent ON links(parent, parent_agent);
 CREATE INDEX IF NOT EXISTS links_file ON links(file);
 CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
--- How many tokens the context held after each model call, and its size if the agent says so.
+-- Model calls. used is how many tokens the context held afterwards (0 if the line does not say),
+-- size is the size of the context if the agent says so. call identifies the call, because agents
+-- write one call on several lines and copy lines into other sessions. running marks rows that
+-- come from the running totals of Codex: they count only in sessions without exact ones.
 CREATE TABLE IF NOT EXISTS usage(file INTEGER NOT NULL, sid INTEGER NOT NULL, ts INTEGER, src INTEGER, line INTEGER,
-	sub INTEGER NOT NULL, used INTEGER NOT NULL, size INTEGER);
+	sub INTEGER NOT NULL, used INTEGER NOT NULL, size INTEGER, call INTEGER, running INTEGER NOT NULL DEFAULT 0,
+	model INTEGER, input INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS usage_sid ON usage(sid, ts, src, line);
 CREATE INDEX IF NOT EXISTS usage_file ON usage(file);
+CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
+CREATE INDEX IF NOT EXISTS docs_ts ON docs(ts);
 `
 
 // Path is the index file inside the state folder.
@@ -443,8 +449,8 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 			WHEN agent = 'codex' AND type = 'response_item/message' THEN (raw->'$.payload.content')::VARCHAR
 			WHEN agent = 'codex' AND type = 'response_item/reasoning' THEN to_json([raw->'$.payload.summary', raw->'$.payload.content'])::VARCHAR
 			WHEN agent = 'pi' AND type = 'compaction' THEN (raw->'$.summary')::VARCHAR END,
-		CASE WHEN type = 't3/thread' THEN CASE raw->>'$.relationship' WHEN 'subagent' THEN raw->>'$.parent.agent' END ELSE agent END,
-		CASE type WHEN 't3/thread' THEN raw->>'$.parent.session'
+		CASE WHEN type IN ('t3/thread', 'orca/worker') THEN CASE raw->>'$.relationship' WHEN 'subagent' THEN raw->>'$.parent.agent' END ELSE agent END,
+		CASE type WHEN 't3/thread' THEN raw->>'$.parent.session' WHEN 'orca/worker' THEN raw->>'$.parent.session'
 			WHEN 'db/session' THEN raw->>'$.parent_id'
 			WHEN 'session_meta' THEN CASE raw->>'$.payload.id' WHEN session_id THEN raw->>'$.payload.parent_thread_id' END END,
 		coalesce(model, ''),
@@ -453,7 +459,19 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 			ELSE coalesce(TRY_CAST(raw->>'$.message.usage.totalTokens' AS BIGINT), TRY_CAST(raw->>'$.data.tokens.total' AS BIGINT),
 				input_tokens + coalesce(output_tokens, 0) + coalesce(cache_read_tokens, 0)
 				+ coalesce(TRY_CAST(raw->>'$.message.usage.cache_creation_input_tokens' AS BIGINT), TRY_CAST(raw->>'$.data.tokens.cache.write' AS BIGINT), 0)) END, 0),
-		CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.model_context_window' AS BIGINT) END
+		CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.model_context_window' AS BIGINT) END,
+		CASE WHEN type = 'event_msg/token_count' THEN (raw->'$.payload.info.total_token_usage')::VARCHAR
+			WHEN input_tokens IS NULL THEN NULL
+			WHEN agent = 'claude' THEN raw->>'$.message.id'
+			WHEN agent = 'codex' THEN raw->>'$.payload.response_id'
+			WHEN agent = 'pi' THEN ts::VARCHAR || (raw->>'$.id')
+			ELSE raw->>'$.id' END,
+		coalesce(CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.last_token_usage.input_tokens' AS BIGINT)
+			ELSE input_tokens + CASE agent WHEN 'claude' THEN coalesce(TRY_CAST(raw->>'$.message.usage.cache_creation_input_tokens' AS BIGINT), 0)
+				WHEN 'pi' THEN coalesce(TRY_CAST(raw->>'$.message.usage.cacheWrite' AS BIGINT), 0) ELSE 0 END END, 0),
+		coalesce(CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.last_token_usage.cached_input_tokens' AS BIGINT) ELSE cache_read_tokens END, 0),
+		coalesce(CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.last_token_usage.output_tokens' AS BIGINT)
+			WHEN agent = 'opencode' THEN output_tokens + coalesce(TRY_CAST(raw->>'$.data.tokens.reasoning' AS BIGINT), 0) ELSE output_tokens END, 0)
 		FROM read_parquet(%[1]s, hive_partitioning = true, union_by_name = true)
 		WHERE text IS NOT NULL OR input_tokens IS NOT NULL OR type IN (%[2]s, 'session_meta', 'event_msg/token_count')`, store.Quote(abs), titleList)
 	rows, err := duck.QueryContext(ctx, q)
@@ -486,7 +504,7 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 	if err != nil {
 		return err
 	}
-	insUsage, err := tx.Prepare("INSERT INTO usage(file, sid, ts, src, line, sub, used, size) VALUES(?,?,?,?,?,?,?,?)")
+	insUsage, err := tx.Prepare("INSERT INTO usage(file, sid, ts, src, line, sub, used, size, call, running, model, input, cached, output) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 	if err != nil {
 		return err
 	}
@@ -494,12 +512,12 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 	for rows.Next() {
 		var agent, machine, session, typ, role, tool, cwd, branch, text, source, model string
 		var sub, toolResult, compact bool
-		var ts, line, used int64
+		var ts, line, used, input, cached, output int64
 		var size sql.NullInt64
-		var title, content, parentAgent, parent sql.NullString
+		var title, content, parentAgent, parent, call sql.NullString
 		if err := rows.Scan(&agent, &machine, &session, &sub, &ts, &typ, &role, &tool, &cwd, &branch,
 			&text, &source, &line, &toolResult, &compact, &title, &content, &parentAgent, &parent,
-			&model, &used, &size); err != nil {
+			&model, &used, &size, &call, &input, &cached, &output); err != nil {
 			return err
 		}
 		if content.Valid {
@@ -540,8 +558,21 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 		if err != nil {
 			return err
 		}
-		if used > 0 {
-			if _, err := insUsage.Exec(fid, sid, ts, srcID, line, sub, used, size); err != nil {
+		modelID, err := w.model(tx, model)
+		if err != nil {
+			return err
+		}
+		if used > 0 || input+cached+output > 0 {
+			if agent == "codex" || agent == "zcode" {
+				input = max(0, input-cached) // their input counts the cached part too
+			}
+			if call.String == "" {
+				call.String = fmt.Sprint(source, "#", line)
+			}
+			h := fnv.New64a()
+			h.Write([]byte(agent + "|" + call.String))
+			if _, err := insUsage.Exec(fid, sid, ts, srcID, line, sub, used, size, int64(h.Sum64()), typ == "event_msg/token_count",
+				modelID, input, cached, output); err != nil {
 				return err
 			}
 		}
@@ -584,10 +615,6 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 			}
 			w.texts[h] = tid
 		}
-		modelID, err := w.model(tx, model)
-		if err != nil {
-			return err
-		}
 		if _, err := insDoc.Exec(fid, tid, kind, sid, ts, role, tool, srcID, line, sub, modelID); err != nil {
 			return err
 		}
@@ -617,6 +644,7 @@ func (w *writer) refreshSessions() error {
 			AND sub <= (SELECT min(sub) FROM docs WHERE sid = ?1)),
 		sub = coalesce((SELECT min(sub) FROM docs WHERE sid = ?1), 0),
 		model = (SELECT model FROM docs WHERE sid = ?1 AND model IS NOT NULL ORDER BY sub, ts DESC, src DESC, line DESC LIMIT 1),
+		exact = EXISTS (SELECT 1 FROM usage WHERE sid = ?1 AND running = 0 AND output > 0),
 		title = (SELECT title FROM titles WHERE sid = ?1 ORDER BY prio DESC, ts DESC, rowid DESC LIMIT 1),
 		first_prompt = (SELECT substr(x.body, 1, 400) FROM docs d JOIN texts x ON x.id = d.text_id
 			WHERE d.sid = ?1 AND d.kind = 1 AND d.role = 'user' ORDER BY d.sub, d.ts, d.src, d.line LIMIT 1)
