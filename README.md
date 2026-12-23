@@ -9,7 +9,7 @@
 **A permanent archive of every coding agent session, and lossless context for the agents that wrote them.**
 
 [![CI](https://github.com/happytoolin/agentlog/actions/workflows/ci.yml/badge.svg)](https://github.com/happytoolin/agentlog/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/happytoolin/agentlog?include_prereleases&sort=semver&label=release)](https://github.com/happytoolin/agentlog/releases)
+[![Release](https://img.shields.io/github/v/release/happytoolin/agentlog?include_prereleases&sort=date&label=release)](https://github.com/happytoolin/agentlog/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 [Quick start](#quick-start) · [Agents](#supported-agents) · [Lossless context](#lossless-context) · [Use it from agents](#use-it-from-agents) · [Insights](#insights) · [Redaction](#redaction) · [Reference](docs/reference.md)
@@ -42,7 +42,7 @@ replaces a long conversation with a short summary. What is left sits on one mach
 [How it works](#lossless-context)
 
 > [!NOTE]
-> agentlog is in alpha. Commands and settings can still change.
+> agentlog is early. Commands and settings can still change.
 
 ## Supported agents
 

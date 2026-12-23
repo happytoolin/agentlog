@@ -20,6 +20,7 @@ class Agentlog < Formula
   desc "Permanent archive and lossless context for AI coding agent sessions"
   homepage "https://github.com/$repo"
   license "MIT"
+  version_scheme 1
 
   on_macos do
     on_arm do
