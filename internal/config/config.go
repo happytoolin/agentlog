@@ -2,7 +2,6 @@
 package config
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"os"
@@ -99,8 +98,11 @@ type S3 struct {
 	Prefix   string `toml:"prefix"`
 	// Pull mirrors the other machines' data into the local store.
 	Pull bool `toml:"pull"`
-	// Keys. Leave empty to use AGENTLOG_S3_ACCESS_KEY_ID / AGENTLOG_S3_SECRET_ACCESS_KEY,
-	// an env_file, or the standard AWS credential chain.
+	// Keychain: the keys are in the system's keychain (agentlog keys set).
+	Keychain bool `toml:"keychain,omitempty"`
+	// KeyCommand prints the keys, for example from a password manager.
+	KeyCommand string `toml:"key_command,omitempty"`
+	// Keys in the config itself. See S3Keys for the other places.
 	AccessKeyID     string `toml:"access_key_id"`
 	SecretAccessKey string `toml:"secret_access_key"`
 	// EnvFile is a KEY=VALUE file with the keys (AGENTLOG_S3_*, AWS_*, or R2_*).
@@ -250,57 +252,4 @@ func (c *Config) Save() error {
 		return err
 	}
 	return os.Rename(tmp, p)
-}
-
-// S3Keys returns the access key pair from the config, the environment, or env_file.
-// Empty strings mean: use the default AWS credential chain.
-func (c *Config) S3Keys() (id, secret string, err error) {
-	id, secret = c.S3.AccessKeyID, c.S3.SecretAccessKey
-	if id != "" && secret != "" {
-		return id, secret, nil
-	}
-	env := map[string]string{}
-	if c.S3.EnvFile != "" {
-		env, err = ReadEnvFile(Expand(c.S3.EnvFile))
-		if err != nil {
-			return "", "", err
-		}
-	}
-	get := func(names ...string) string {
-		for _, n := range names {
-			if v := os.Getenv(n); v != "" {
-				return v
-			}
-			if v := env[n]; v != "" {
-				return v
-			}
-		}
-		return ""
-	}
-	id = get("AGENTLOG_S3_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID")
-	secret = get("AGENTLOG_S3_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY")
-	return id, secret, nil
-}
-
-// ReadEnvFile reads KEY=VALUE lines. Quotes around values are removed.
-func ReadEnvFile(p string) (map[string]string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	out := map[string]string{}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		out[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
-	}
-	return out, sc.Err()
 }

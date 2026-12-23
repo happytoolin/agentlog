@@ -63,30 +63,38 @@ with its file count and size, and each one-time import that was found.
 
 Pass the presets as `--redact`, such as `--redact secrets,gitleaks,pii`.
 
-## 4. Keys: never ask the user to paste them into the chat
-
-Create the key file, open it in their editor, and let them fill it in:
-
-```sh
-mkdir -p ~/.config/agentlog && chmod 700 ~/.config/agentlog
-printf 'AGENTLOG_S3_ACCESS_KEY_ID=\nAGENTLOG_S3_SECRET_ACCESS_KEY=\n' > ~/.config/agentlog/s3.env
-chmod 600 ~/.config/agentlog/s3.env
-```
-
-Then open it (`code ~/.config/agentlog/s3.env`, `open -t …`, `notepad …`) and wait
-until the user says it is saved. Do not print the file.
-
-## 5. Write the config
+## 4. Write the config
 
 ```sh
 agentlog init --machine <id> --sources detected --interval 1h \
   [--store <dir>] [--copy-to <dir>] [--redact <presets>] \
-  [--s3 --s3-bucket <bucket> --s3-endpoint <url> --s3-region <region> \
-   --s3-env-file ~/.config/agentlog/s3.env]
+  [--s3 --s3-bucket <bucket> --s3-endpoint <url> --s3-region <region> --check=false]
 ```
 
-`init` tests the bucket (list and write) when S3 is on. If it fails, fix the
-endpoint, bucket or key permissions and run `init` again with the same flags.
+`--check=false` leaves out the bucket test, because the keys come next.
+
+## 5. S3 keys: never ask the user to paste them into the chat
+
+Ask the user to run this in a terminal of their own (it needs one, so you cannot run
+it for them), and wait until they say it worked:
+
+```sh
+agentlog keys set
+```
+
+It asks for the two keys, tests them on the bucket (list and write), and stores them
+in the system's keychain. `agentlog keys` shows where the keys come from, never the
+keys. If the test fails, fix the endpoint, bucket or key permissions with `init`.
+
+- On a server without a keychain, or a Mac used only over SSH: `agentlog keys set --file`
+  stores them in `~/.config/agentlog/s3.env`, which only the user can read.
+- With a password manager: set `key_command` under `[s3]` in the config to a command
+  that prints `AGENTLOG_S3_ACCESS_KEY_ID=…` and `AGENTLOG_S3_SECRET_ACCESS_KEY=…`. It
+  has to work without a question, because the scheduled sync runs it.
+- Already in a file: `agentlog keys set --current` moves them into the keychain. It
+  asks nothing, so you can run it when the user agrees. Then offer to delete the file.
+
+Do not print a key file, and do not read keys out of the keychain.
 
 ## 6. First sync, schedule
 

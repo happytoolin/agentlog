@@ -39,6 +39,7 @@ Setup:
   agentlog init [flags]               write the config (see agentlog init -h)
   agentlog schedule install|remove|status
   agentlog guide                      print the setup guide, for an agent to follow
+  agentlog keys [set|remove]          keep the S3 keys in the system's keychain
   agentlog connect [agent...] [--yes] add the plugin, or the skills and MCP server, to the agents found here
   agentlog install-skill [--dirs]     only write the skills into the given folders
 
@@ -141,6 +142,8 @@ func main() {
 		if g, err = skills.Text("agentlog-setup"); err == nil {
 			fmt.Print(g)
 		}
+	case "keys":
+		err = cmdKeys(ctx, args)
 	case "connect":
 		err = cmdConnect(ctx, args)
 	case "install-skill":
@@ -492,8 +495,11 @@ func cmdInit(ctx context.Context, args []string) error {
 			c.Sources = append(c.Sources, s)
 		}
 	}
-	c.S3 = config.S3{Enabled: *s3on, Endpoint: *endpoint, Region: *region, Bucket: *bucket, Prefix: *prefix,
-		EnvFile: *envFile, Pull: *pull, PathStyle: *pathStyle, AccessKeyID: c.S3.AccessKeyID, SecretAccessKey: c.S3.SecretAccessKey}
+	if *envFile != c.S3.EnvFile {
+		c.S3.Keychain, c.S3.KeyCommand = false, "" // the user chose the file
+	}
+	c.S3.Enabled, c.S3.Endpoint, c.S3.Region, c.S3.Bucket, c.S3.Prefix = *s3on, *endpoint, *region, *bucket, *prefix
+	c.S3.EnvFile, c.S3.Pull, c.S3.PathStyle = *envFile, *pull, *pathStyle
 	if len(copyTo) > 0 {
 		c.Local.CopyTo = copyTo
 	}
@@ -516,7 +522,11 @@ func cmdInit(ctx context.Context, args []string) error {
 			err = cl.Check(ctx)
 		}
 		if err != nil {
-			return fmt.Errorf("config saved, but the bucket check failed: %w", err)
+			hint := ""
+			if k, kerr := c.S3Keys(); kerr != nil || k.ID == "" {
+				hint = "\nTo store its keys, run this in a terminal: agentlog keys set"
+			}
+			return fmt.Errorf("config saved, but the bucket check failed: %w%s", err, hint)
 		}
 		fmt.Printf("  s3://%s/%s: list and write OK\n", c.S3.Bucket, c.S3.Prefix)
 	}
@@ -552,6 +562,9 @@ func cmdStatus(ctx context.Context) error {
 	fmt.Printf("config   %s\nmachine  %s\nstore    %s\nsources  %s\ninterval %s\nschedule %s\n", config.Path(), c.Machine, c.StoreDir(), strings.Join(c.Sources, ","), c.Interval, schedule.Status())
 	if c.S3.Enabled {
 		fmt.Printf("s3       s3://%s/%s (endpoint %s, pull %v)\n", c.S3.Bucket, c.S3.Prefix, orNone(c.S3.Endpoint), c.S3.Pull)
+		if w := c.KeyWarning(); w != "" {
+			fmt.Println("warning  " + w)
+		}
 	} else {
 		fmt.Println("s3       disabled")
 	}

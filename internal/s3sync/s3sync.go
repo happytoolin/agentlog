@@ -42,7 +42,7 @@ type Client struct {
 }
 
 func New(ctx context.Context, c *config.Config) (*Client, error) {
-	id, secret, err := c.S3Keys()
+	keys, err := c.S3Keys()
 	if err != nil {
 		return nil, err
 	}
@@ -51,8 +51,8 @@ func New(ctx context.Context, c *config.Config) (*Client, error) {
 		region = "auto"
 	}
 	opts := []func(*awscfg.LoadOptions) error{awscfg.WithRegion(region)}
-	if id != "" && secret != "" {
-		opts = append(opts, awscfg.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(id, secret, "")))
+	if keys.ID != "" {
+		opts = append(opts, awscfg.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(keys.ID, keys.Secret, keys.Token)))
 	}
 	ac, err := awscfg.LoadDefaultConfig(ctx, opts...)
 	if err != nil {

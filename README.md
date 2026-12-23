@@ -151,20 +151,23 @@ agentlog ui                           # browse it
 <summary><b>Share between machines with an S3 bucket</b></summary>
 
 ```sh
-mkdir -p ~/.config/agentlog
-cat > ~/.config/agentlog/s3.env <<'EOT'
-AGENTLOG_S3_ACCESS_KEY_ID=
-AGENTLOG_S3_SECRET_ACCESS_KEY=
-EOT
-chmod 600 ~/.config/agentlog/s3.env   # then fill in the keys in your editor
-
-agentlog init --machine laptop --s3 \
-  --s3-endpoint https://<account-id>.r2.cloudflarestorage.com \
-  --s3-bucket agent-traces --s3-env-file ~/.config/agentlog/s3.env
+agentlog init --machine laptop --s3 --check=false \
+  --s3-endpoint https://<account-id>.r2.cloudflarestorage.com --s3-bucket agent-traces
+agentlog keys set   # asks for the keys, tests them, and stores them in your system's keychain
 ```
 
-`init` checks the bucket by writing and then deleting a test object. Give every machine its own fixed `--machine` name,
-and point them all at the same bucket.
+Use a key that works for this one bucket only. Give every machine its own fixed `--machine` name, and point them all at the
+same bucket.
+
+| Where the keys can live | How |
+|---|---|
+| macOS Keychain, Windows Credential Manager, Linux Secret Service | `agentlog keys set`, or `agentlog keys set --current` to move the ones you use now |
+| A password manager | `key_command` in the [config](docs/reference.md#s3-keys) |
+| A file that only you can read, for servers without a keychain | `agentlog keys set --file` |
+| The environment, or your AWS profile | Nothing to set up |
+
+A keychain keeps the keys out of plain files, and so out of backups, dotfiles and agent transcripts. Programs that run as you can still
+ask it for them.
 
 </details>
 

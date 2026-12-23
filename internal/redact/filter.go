@@ -3,18 +3,18 @@ package redact
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/happytoolin/agentlog/internal/shell"
 	"github.com/tidwall/gjson"
 )
 
@@ -140,27 +140,9 @@ type process struct {
 	err    error // it failed: do not start it again for every line
 }
 
-// searchPath is PATH and the usual places of installed programs, which launchd, systemd and
-// cron leave out when they run the scheduled sync.
-func searchPath() string {
-	dirs := []string{os.Getenv("PATH")}
-	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, filepath.Join(home, ".local", "bin"))
-	}
-	if runtime.GOOS != "windows" {
-		dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin")
-	}
-	return strings.Join(dirs, string(os.PathListSeparator))
-}
-
 func (p *process) start() error {
-	shell, flag := "sh", "-c"
-	if runtime.GOOS == "windows" {
-		shell, flag = "cmd", "/C"
-	}
 	p.stderr = &tail{}
-	p.cmd = exec.Command(shell, flag, p.Command)
-	p.cmd.Env = append(os.Environ(), "PATH="+searchPath())
+	p.cmd = shell.Command(context.Background(), p.Command)
 	p.cmd.Stderr = p.stderr
 	p.cmd.WaitDelay = 2 * time.Second
 	in, err := p.cmd.StdinPipe()

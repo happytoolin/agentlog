@@ -27,7 +27,7 @@ region = "auto"
 bucket = "agent-traces"
 prefix = ""
 pull = true
-env_file = "~/.config/agentlog/s3.env"
+keychain = true                           # set by `agentlog keys set`; see "S3 keys"
 
 [local]
 copy_to = ["/Volumes/Backup/agentlog"]
@@ -53,6 +53,23 @@ sql = "SELECT machine, count(DISTINCT session_id) FROM t GROUP BY 1 ORDER BY 2 D
 ```
 
 `agentlog init` changes only the settings you give it flags for.
+
+### S3 keys
+
+agentlog takes the first of these that is set: `access_key_id` and `secret_access_key` in the config, the environment
+(`AGENTLOG_S3_ACCESS_KEY_ID` and `AGENTLOG_S3_SECRET_ACCESS_KEY`, or the same with `R2_` or `AWS_`), `keychain`, `key_command`,
+`env_file`, and last the AWS credential chain (profiles, SSO, roles).
+
+`key_command` runs in the shell and has a minute to print the keys, as `NAME=value` lines or as the JSON of AWS's
+[`credential_process`](https://docs.aws.amazon.com/sdkref/latest/guide/feature-process-credentials.html). With 1Password, for example:
+
+```toml
+[s3]
+key_command = "op inject -i ~/.config/agentlog/keys.tpl"   # AGENTLOG_S3_ACCESS_KEY_ID={{ op://Private/agentlog/id }} ...
+```
+
+The scheduled sync runs it too, so it must not need an answer from you. When a place you chose has no keys, the sync stops
+with an error; it never falls back to another one.
 
 ## Store layout and sync
 
