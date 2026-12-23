@@ -30,9 +30,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/spa5k/agentlog/internal/config"
-	"github.com/spa5k/agentlog/internal/deletions"
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/config"
+	"github.com/happytoolin/agentlog/internal/deletions"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 type Client struct {

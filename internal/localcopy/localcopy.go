@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 // Mirror copies new or changed Parquet files from src to dst. It removes a file from dst

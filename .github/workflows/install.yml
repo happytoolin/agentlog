@@ -1,0 +1,34 @@
+name: install
+# Runs the steps of INSTALL.md as a new user would.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [INSTALL.md, install.sh, .github/workflows/install.yml]
+jobs:
+  sh:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: |
+          curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/install.sh" | sh
+          ~/.local/bin/agentlog version
+  windows:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        shell: [pwsh, powershell]
+    steps:
+      - shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/INSTALL.md" |
+            awk '/^```powershell/ { p = 1; next } /^```/ { p = 0 } p' > steps.ps1
+          echo 'agentlog version' >> steps.ps1
+      - if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: ./steps.ps1
+      - if: matrix.shell == 'powershell'
+        shell: powershell
+        run: ./steps.ps1

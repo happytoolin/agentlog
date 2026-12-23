@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 // spot is where a doc stands in its session. A message comes before the calls it holds.

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -42,6 +43,14 @@ func Install(exe string, interval time.Duration, logDir string) (string, error) 
 		return installWindows(exe, interval)
 	}
 	return "", fmt.Errorf("scheduling is not supported on %s: run `agentlog sync` from your own scheduler", runtime.GOOS)
+}
+
+// Homebrew keeps each version in a folder of its own and deletes the old one on upgrade.
+var cellar = regexp.MustCompile(`^(.+)/Cellar/([^/]+)/[^/]+/(bin/.+)$`)
+
+// StablePath returns the path of a program that still works after Homebrew upgrades it.
+func StablePath(exe string) string {
+	return cellar.ReplaceAllString(exe, "$1/opt/$2/$3")
 }
 
 // Uninstall removes the job.

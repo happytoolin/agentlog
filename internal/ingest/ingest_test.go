@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/spa5k/agentlog/internal/sources"
-	"github.com/spa5k/agentlog/internal/state"
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/sources"
+	"github.com/happytoolin/agentlog/internal/state"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 func TestFileFlushesMidFileWithMatchingState(t *testing.T) {

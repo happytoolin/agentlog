@@ -9,7 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/spa5k/agentlog/internal/trace"
+	"github.com/happytoolin/agentlog/internal/trace"
 	"github.com/tidwall/gjson"
 )
 

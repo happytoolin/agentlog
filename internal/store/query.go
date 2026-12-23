@@ -12,7 +12,7 @@ import (
 	"time"
 
 	duckdb "github.com/duckdb/duckdb-go/v2"
-	"github.com/spa5k/agentlog/internal/deletions"
+	"github.com/happytoolin/agentlog/internal/deletions"
 )
 
 // Query runs read-only SQL over the store. The view `t` holds every event without the

@@ -7,9 +7,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/happytoolin/agentlog/internal/index"
+	"github.com/happytoolin/agentlog/internal/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/spa5k/agentlog/internal/index"
-	"github.com/spa5k/agentlog/internal/store"
 )
 
 const instructions = `agentlog holds every agent session (Claude Code, Codex, Cursor, pi and others) from

@@ -10,10 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/spa5k/agentlog/internal/config"
-	"github.com/spa5k/agentlog/internal/redact"
-	"github.com/spa5k/agentlog/internal/s3sync"
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/config"
+	"github.com/happytoolin/agentlog/internal/redact"
+	"github.com/happytoolin/agentlog/internal/s3sync"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 // rewriteVersion changes when Rewrite starts fixing something new, so stores written

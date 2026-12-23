@@ -14,11 +14,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spa5k/agentlog/internal/config"
-	"github.com/spa5k/agentlog/internal/deletions"
-	"github.com/spa5k/agentlog/internal/extract"
-	"github.com/spa5k/agentlog/internal/index"
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/config"
+	"github.com/happytoolin/agentlog/internal/deletions"
+	"github.com/happytoolin/agentlog/internal/extract"
+	"github.com/happytoolin/agentlog/internal/index"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 //go:embed static

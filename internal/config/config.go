@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"github.com/spa5k/agentlog/internal/redact"
+	"github.com/happytoolin/agentlog/internal/redact"
 )
 
 // Config is the whole configuration file.
@@ -226,7 +226,7 @@ func (c *Config) Save() error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(f, "# agentlog configuration. Docs: https://github.com/spa5k/agentlog")
+	fmt.Fprintln(f, "# agentlog configuration. Docs: https://github.com/happytoolin/agentlog")
 	if err := toml.NewEncoder(f).Encode(c); err != nil {
 		f.Close()
 		return err

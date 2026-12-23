@@ -21,8 +21,8 @@ import (
 	_ "github.com/duckdb/duckdb-go/v2"
 	_ "modernc.org/sqlite"
 
-	"github.com/spa5k/agentlog/internal/extract"
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/extract"
+	"github.com/happytoolin/agentlog/internal/store"
 	"github.com/tidwall/gjson"
 )
 

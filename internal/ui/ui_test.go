@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/spa5k/agentlog/internal/deletions"
-	"github.com/spa5k/agentlog/internal/index"
-	"github.com/spa5k/agentlog/internal/ingest"
-	"github.com/spa5k/agentlog/internal/sources"
-	"github.com/spa5k/agentlog/internal/state"
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/deletions"
+	"github.com/happytoolin/agentlog/internal/index"
+	"github.com/happytoolin/agentlog/internal/ingest"
+	"github.com/happytoolin/agentlog/internal/sources"
+	"github.com/happytoolin/agentlog/internal/state"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 type env struct {

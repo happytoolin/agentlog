@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spa5k/agentlog/internal/deletions"
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/deletions"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 // SessionInfo is one session in the UI's list.

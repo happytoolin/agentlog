@@ -14,10 +14,9 @@ Work through these steps with the user. Ask before each choice; do not guess.
 
 ## 1. Install
 
-Check `agentlog version`. If it is missing, install it:
-- Download a release archive for the OS from https://github.com/spa5k/agentlog/releases
-  and put `agentlog` on PATH (for example `~/.local/bin`).
-- Or with Go 1.26+ and a C compiler: `CGO_ENABLED=1 go install github.com/spa5k/agentlog/cmd/agentlog@latest`
+Check `agentlog version`. If it is missing, install it with
+`brew install happytoolin/happytap/agentlog`. Without Homebrew, and on Windows, follow step 1 of
+https://raw.githubusercontent.com/happytoolin/agentlog/main/INSTALL.md
 
 ## 2. Find what is on this machine
 
@@ -95,9 +94,9 @@ server, the skills, and hooks that sync after a turn and tell the agent where it
 earlier messages are after a compaction:
 
 ```sh
-claude plugin marketplace add spa5k/agentlog && claude plugin install agentlog@agentlog
-codex plugin marketplace add spa5k/agentlog && codex plugin add agentlog@agentlog
-droid plugin marketplace add https://github.com/spa5k/agentlog && droid plugin install agentlog@agentlog
+claude plugin marketplace add happytoolin/agentlog && claude plugin install agentlog@agentlog
+codex plugin marketplace add happytoolin/agentlog && codex plugin add agentlog@agentlog
+droid plugin marketplace add https://github.com/happytoolin/agentlog && droid plugin install agentlog@agentlog
 ```
 
 - Tell the user to open `/hooks` in Codex once and approve the hooks. Do not

@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/spa5k/agentlog/internal/deletions"
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/deletions"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 // Reader answers queries from the index. It is safe for concurrent use and reopens the

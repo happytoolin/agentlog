@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/spa5k/agentlog/internal/extract"
-	"github.com/spa5k/agentlog/internal/trace"
+	"github.com/happytoolin/agentlog/internal/extract"
+	"github.com/happytoolin/agentlog/internal/trace"
 	"github.com/tidwall/gjson"
 	_ "modernc.org/sqlite"
 )

@@ -10,8 +10,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/happytoolin/agentlog/internal/state"
 	"github.com/klauspost/compress/zstd"
-	"github.com/spa5k/agentlog/internal/state"
 )
 
 // Live is a file source that is read incrementally on every sync.

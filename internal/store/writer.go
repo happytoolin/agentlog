@@ -14,9 +14,9 @@ import (
 	"time"
 
 	duckdb "github.com/duckdb/duckdb-go/v2"
-	"github.com/spa5k/agentlog/internal/deletions"
-	"github.com/spa5k/agentlog/internal/redact"
-	"github.com/spa5k/agentlog/internal/trace"
+	"github.com/happytoolin/agentlog/internal/deletions"
+	"github.com/happytoolin/agentlog/internal/redact"
+	"github.com/happytoolin/agentlog/internal/trace"
 )
 
 // ParquetOptions are used for every file agentlog writes.

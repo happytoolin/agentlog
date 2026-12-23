@@ -15,19 +15,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spa5k/agentlog/internal/config"
-	"github.com/spa5k/agentlog/internal/doctor"
-	"github.com/spa5k/agentlog/internal/index"
-	"github.com/spa5k/agentlog/internal/ingest"
-	"github.com/spa5k/agentlog/internal/localcopy"
-	"github.com/spa5k/agentlog/internal/mcpserver"
-	"github.com/spa5k/agentlog/internal/redact"
-	"github.com/spa5k/agentlog/internal/s3sync"
-	"github.com/spa5k/agentlog/internal/schedule"
-	"github.com/spa5k/agentlog/internal/sources"
-	"github.com/spa5k/agentlog/internal/state"
-	"github.com/spa5k/agentlog/internal/store"
-	"github.com/spa5k/agentlog/plugin/skills"
+	"github.com/happytoolin/agentlog/internal/config"
+	"github.com/happytoolin/agentlog/internal/doctor"
+	"github.com/happytoolin/agentlog/internal/index"
+	"github.com/happytoolin/agentlog/internal/ingest"
+	"github.com/happytoolin/agentlog/internal/localcopy"
+	"github.com/happytoolin/agentlog/internal/mcpserver"
+	"github.com/happytoolin/agentlog/internal/redact"
+	"github.com/happytoolin/agentlog/internal/s3sync"
+	"github.com/happytoolin/agentlog/internal/schedule"
+	"github.com/happytoolin/agentlog/internal/sources"
+	"github.com/happytoolin/agentlog/internal/state"
+	"github.com/happytoolin/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/plugin/skills"
 )
 
 var version = "dev"
@@ -38,6 +38,7 @@ Setup:
   agentlog detect                     what agent data exists on this machine (JSON with --json)
   agentlog init [flags]               write the config (see agentlog init -h)
   agentlog schedule install|remove|status
+  agentlog guide                      print the setup guide, for an agent to follow
   agentlog install-skill              add the agentlog skills for Claude Code, Codex, pi and others
 
 Data:
@@ -134,6 +135,11 @@ func main() {
 		err = cmdUI(ctx, args)
 	case "schedule":
 		err = cmdSchedule(args)
+	case "guide":
+		var g string
+		if g, err = skills.Text("agentlog-setup"); err == nil {
+			fmt.Print(g)
+		}
 	case "install-skill":
 		err = cmdInstallSkill(args)
 	case "version", "--version", "-v":
@@ -808,7 +814,7 @@ func cmdSchedule(args []string) error {
 			if exe, err = filepath.EvalSymlinks(exe); err != nil {
 				return err
 			}
-			msg, err := schedule.Install(exe, d, filepath.Join(config.StateDir(), "logs"))
+			msg, err := schedule.Install(schedule.StablePath(exe), d, filepath.Join(config.StateDir(), "logs"))
 			if err == nil {
 				fmt.Println("installed:", msg)
 			}

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/happytoolin/agentlog/internal/state"
 	"github.com/klauspost/compress/zstd"
-	"github.com/spa5k/agentlog/internal/state"
 )
 
 func scanAll(t *testing.T, path string, st *state.File) []string {

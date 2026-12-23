@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/spa5k/agentlog/internal/config"
-	"github.com/spa5k/agentlog/internal/index"
+	"github.com/happytoolin/agentlog/internal/config"
+	"github.com/happytoolin/agentlog/internal/index"
 )
 
 // How long after the last sync that a hook started the next one may start. Every sync can

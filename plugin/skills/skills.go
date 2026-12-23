@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 //go:embed */SKILL.md
@@ -24,6 +25,16 @@ func Names() ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// Text is the content of skill name, without the header that is for the agent's skill list.
+func Text(name string) (string, error) {
+	b, err := files.ReadFile(name + "/SKILL.md")
+	s := strings.ReplaceAll(string(b), "\r\n", "\n")
+	if _, body, ok := strings.Cut(strings.TrimPrefix(s, "---\n"), "\n---\n"); ok {
+		s = strings.TrimLeft(body, "\n")
+	}
+	return s, err
 }
 
 // Write writes skill name to dir/SKILL.md. A symlink at dir is replaced.

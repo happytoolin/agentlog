@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spa5k/agentlog/internal/config"
-	"github.com/spa5k/agentlog/internal/deletions"
-	"github.com/spa5k/agentlog/internal/index"
-	"github.com/spa5k/agentlog/internal/ingest"
-	"github.com/spa5k/agentlog/internal/sources"
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/config"
+	"github.com/happytoolin/agentlog/internal/deletions"
+	"github.com/happytoolin/agentlog/internal/index"
+	"github.com/happytoolin/agentlog/internal/ingest"
+	"github.com/happytoolin/agentlog/internal/sources"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 // Report is the result of a check.

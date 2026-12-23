@@ -15,9 +15,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/spa5k/agentlog/internal/config"
-	"github.com/spa5k/agentlog/internal/deletions"
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/config"
+	"github.com/happytoolin/agentlog/internal/deletions"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 // fakeS3 is an in-memory bucket with the calls s3sync makes. Listings have two keys per

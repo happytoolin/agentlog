@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/spa5k/agentlog/internal/redact"
-	"github.com/spa5k/agentlog/internal/trace"
+	"github.com/happytoolin/agentlog/internal/redact"
+	"github.com/happytoolin/agentlog/internal/trace"
 )
 
 // writeStore writes n rows for machine m into a fresh store and returns its root.

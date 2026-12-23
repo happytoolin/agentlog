@@ -6,8 +6,8 @@
 
 **Every AI coding session, from every machine, in one place that you and your agents can search.**
 
-[![CI](https://github.com/spa5k/agentlog/actions/workflows/ci.yml/badge.svg)](https://github.com/spa5k/agentlog/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/spa5k/agentlog?include_prereleases&sort=semver&label=release)](https://github.com/spa5k/agentlog/releases)
+[![CI](https://github.com/happytoolin/agentlog/actions/workflows/ci.yml/badge.svg)](https://github.com/happytoolin/agentlog/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/happytoolin/agentlog?include_prereleases&sort=semver&label=release)](https://github.com/happytoolin/agentlog/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 [Quick start](#quick-start) · [Agents](#supported-agents) · [Use it from agents](#use-it-from-agents) · [Insights](#insights) · [Redaction](#redaction) · [Reference](docs/reference.md)
@@ -95,18 +95,40 @@ for traces that you copy back from Daytona, E2B or containers.
 
 ## Quick start
 
-**1. Install.** Download the archive for your system from [Releases](https://github.com/spa5k/agentlog/releases) (macOS and Linux on arm64 and
-amd64, Windows on amd64) and put `agentlog` on your `PATH`. Or build it with Go 1.26+ and a C compiler:
+Paste this into Claude Code, Codex, Cursor or any other coding agent:
 
-```sh
-CGO_ENABLED=1 go install github.com/spa5k/agentlog/cmd/agentlog@latest
+```text
+Read https://raw.githubusercontent.com/happytoolin/agentlog/main/INSTALL.md and set up agentlog on this machine with me.
 ```
 
-**2. Set it up with your agent.** Run `agentlog install-skill`, then ask your agent to *"set up agentlog"*. It finds your agent
-data, asks what to back up, how often and where, and schedules the job. S3 keys go into a file you edit yourself, never
-into the chat.
+Your agent installs agentlog, finds your agent data, asks what to back up, how often and where, and schedules the job. S3 keys
+go into a file you edit yourself, never into the chat.
 
-**Or by hand:**
+### Or by hand
+
+```sh
+brew install happytoolin/happytap/agentlog
+```
+
+<details>
+<summary><b>Without Homebrew</b></summary>
+
+macOS and Linux, into `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/happytoolin/agentlog/main/install.sh | sh
+```
+
+Windows: see [INSTALL.md](INSTALL.md), or take an archive from [Releases](https://github.com/happytoolin/agentlog/releases). With Go 1.26+ and
+a C compiler:
+
+```sh
+CGO_ENABLED=1 go install github.com/happytoolin/agentlog/cmd/agentlog@latest
+```
+
+</details>
+
+Then set it up:
 
 ```sh
 agentlog detect                       # what agent data is on this machine
@@ -144,9 +166,9 @@ and point them all at the same bucket.
 One plugin holds the MCP server, the skills and the hooks. Install the `agentlog` binary first, then:
 
 ```sh
-claude plugin marketplace add spa5k/agentlog && claude plugin install agentlog@agentlog
-codex plugin marketplace add spa5k/agentlog && codex plugin add agentlog@agentlog
-droid plugin marketplace add https://github.com/spa5k/agentlog && droid plugin install agentlog@agentlog
+claude plugin marketplace add happytoolin/agentlog && claude plugin install agentlog@agentlog
+codex plugin marketplace add happytoolin/agentlog && codex plugin add agentlog@agentlog
+droid plugin marketplace add https://github.com/happytoolin/agentlog && droid plugin install agentlog@agentlog
 ```
 
 In Codex, open `/hooks` once and approve the hooks; it skips them until you do. If you registered the MCP server or ran

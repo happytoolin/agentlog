@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the macOS archives on a Mac and add them to a GitHub release.
+# Build the macOS archives on a Mac, add them to a GitHub release, and update the Homebrew formula.
 # Usage: scripts/release-darwin.sh v0.1.0   (the release must exist, or run after the release workflow)
 set -eu
 v="${1:?usage: $0 <tag>}"
@@ -21,3 +21,4 @@ gh release download "$v" -p checksums.txt -D "$out" --clobber 2>/dev/null || tou
 (cd "$out" && grep -v darwin checksums.txt > c.tmp || true; shasum -a 256 agentlog-*.tar.gz >> c.tmp; mv c.tmp checksums.txt)
 gh release upload "$v" "$out"/agentlog-*.tar.gz "$out/checksums.txt" --clobber
 echo "uploaded macOS archives to $v"
+scripts/brew.sh "$v"

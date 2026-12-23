@@ -3,8 +3,8 @@ package main
 import (
 	"testing"
 
-	"github.com/spa5k/agentlog/internal/config"
-	"github.com/spa5k/agentlog/internal/state"
+	"github.com/happytoolin/agentlog/internal/config"
+	"github.com/happytoolin/agentlog/internal/state"
 )
 
 func TestSyncGoesAgainForALateRun(t *testing.T) {

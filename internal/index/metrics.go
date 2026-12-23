@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/spa5k/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 // Group is one line of a grouping: what was done with the given agent, on the given day...

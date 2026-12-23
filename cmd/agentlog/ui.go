@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spa5k/agentlog/internal/config"
-	"github.com/spa5k/agentlog/internal/deletions"
-	"github.com/spa5k/agentlog/internal/index"
-	"github.com/spa5k/agentlog/internal/s3sync"
-	"github.com/spa5k/agentlog/internal/store"
-	"github.com/spa5k/agentlog/internal/ui"
+	"github.com/happytoolin/agentlog/internal/config"
+	"github.com/happytoolin/agentlog/internal/deletions"
+	"github.com/happytoolin/agentlog/internal/index"
+	"github.com/happytoolin/agentlog/internal/s3sync"
+	"github.com/happytoolin/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/ui"
 )
 
 func cmdUI(ctx context.Context, args []string) error {

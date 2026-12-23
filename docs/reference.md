@@ -105,5 +105,6 @@ Orca's have `type = 'orca/worker'`, and the task in `raw->>'$.objective'`.
 ## Building
 
 DuckDB is linked in with cgo, so a C compiler is needed. The release workflow builds Linux (amd64, arm64) and Windows
-(amd64) on GitHub runners. The macOS archives (arm64, amd64) are built on a Mac with `scripts/release-darwin.sh <tag>`.
+(amd64) on GitHub runners. The macOS archives (arm64, amd64) are built on a Mac with `scripts/release-darwin.sh <tag>`,
+which also updates the Homebrew formula (`scripts/brew.sh <tag>`).
 The pictures in `docs/` come from `scripts/screenshots.mjs`, which invents its sessions.

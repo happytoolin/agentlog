@@ -1,4 +1,4 @@
-module github.com/spa5k/agentlog
+module github.com/happytoolin/agentlog
 
 go 1.26.2
 
