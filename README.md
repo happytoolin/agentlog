@@ -137,10 +137,13 @@ agentlog ui          # opens http://127.0.0.1:7717
 ```
 
 The page is part of the binary and is served on this machine only. It lists the sessions of every machine, searches them,
-shows a conversation with or without its tool calls, and deletes sessions (one, a range with shift-click, or all shown).
+shows a conversation with or without its tool calls, the model of each reply and how full the context was, and deletes sessions (one, a range with shift-click, or all shown).
 
 Sessions that another session started are listed under that session instead of on their own. *Show helper sessions* lists
 them all; a search always includes the ones that are not built-in subagents.
+
+Where the agent compacted its context, the page shows the summary and the tokens before and after. Cursor and goose do not
+record models or tokens. Only Codex records the size of its context, so only its sessions show a percentage.
 
 - A deleted session disappears at once from the page, search, SQL and the MCP tools on this machine, and from the others
   after they sync. For 7 days you can restore it under *Recently deleted*.
@@ -158,11 +161,12 @@ them all; a search always includes the ones that are not built-in subagents.
 and can be deleted or rebuilt at any time (`agentlog index --rebuild`). It stores:
 - what the user and agents said, with injected blocks such as system reminders and command output removed;
 - compaction summaries;
+- the model of each reply, and the tokens in the context after each model call;
 - the first 1,500 characters of each tool call and its output.
 
 Identical texts are stored once. Session titles come from the agents' own title lines.
 
-On a store of 6.7M events (both of the author's machines), a full build takes about 2.5 minutes. The index is about 3.8 GB.
+On a store of 6.7M events (both of the author's machines), a full build takes about 3 minutes. The index is about 3.8 GB.
 Most searches answer in 1–20 ms; a word in 70,000 messages takes about 300 ms. Turn the index off with
 `[search] index = false`; search then scans the store (seconds).
 

@@ -28,6 +28,7 @@ const sessions = [
     ["assistant", "Yes. Every entry goes through `saveEntry`, so one queue there covers the whole app.\n\n1. Write the entry to IndexedDB first, with an ID made on the phone.\n2. Send it when there is signal, and retry with a growing delay.\n3. Let the server ignore an ID it already has, so a retry never makes a copy.\n\nI'll ask Codex to write the queue tests and Cursor to do the \"waiting to send\" badge while I change the server."],
     ["tool", "Edit", { file_path: "src/log/save.ts" }, "The file has been updated."],
     ["assistant", "The queue is in place:\n\n```ts\nexport async function saveEntry(entry: Entry) {\n  await queue.put({ ...entry, id: entry.id ?? crypto.randomUUID() });\n  void flush(); // sends now if there is signal\n}\n```\n\nAll 48 tests pass, and so do the 6 new ones for lost connections."],
+    ["summary", "The user wants entries logged without signal to be saved on the phone and sent later. The queue in `src/log/save.ts` works and is tested. Next: decide what happens when two phones edit the same entry."],
     ["user", "What happens if the same entry is edited on two phones?"],
     ["assistant", "The later edit wins, **per field**. If one phone changes the height and the other the note, both changes stay. The server keeps the earlier version, so nothing is lost for good."],
   ] },
@@ -80,24 +81,35 @@ const events = (s) => s.turns.flatMap((x, i) => {
   return x[0] === "tool" ? [{ ts, kind: "call", name: x[1], input: x[2], call: `call_${i}` }, { ts, kind: "output", name: x[1], text: x[3], call: `call_${i}` }]
     : [{ ts, kind: x[0], text: x[1] }];
 });
+const MODELS = { claude: "claude-opus-5-5", codex: "gpt-6.3", pi: "glm-5.4", opencode: "glm-5.2", zcode: "GLM-5.4" };
+// used is the tokens in the context after a reply: it grows, and drops after a summary.
+const used = (s, e) => {
+  const all = events(s), i = all.findIndex((x) => x.ts === e.ts), cut = all.findLastIndex((x, n) => n < i && x.kind === "summary");
+  return cut < 0 ? 24_000 + i * (all.some((x) => x.kind === "summary") ? 24_600 : 5_300) : 31_000 + (i - cut) * 1_400;
+};
 const text = (t) => [{ type: "text", text: t }];
 
 const writers = {
   claude: (s) => write(s.machine, `.claude/projects/demo/${s.id}.jsonl`, [
     ...events(s).map((e) => ({
-      type: e.kind === "user" || e.kind === "output" ? "user" : "assistant", timestamp: e.ts, sessionId: s.id, cwd: s.cwd, gitBranch: s.branch,
+      type: ["user", "output", "summary"].includes(e.kind) ? "user" : "assistant", timestamp: e.ts, isCompactSummary: e.kind === "summary" || undefined, sessionId: s.id, cwd: s.cwd, gitBranch: s.branch,
       message: e.kind === "call" ? { role: "assistant", content: [{ type: "tool_use", id: e.call, name: e.name, input: e.input }] }
-        : e.kind === "output" ? { role: "user", content: [{ type: "tool_result", tool_use_id: e.call, content: e.text }] } : { role: e.kind, content: text(e.text) },
+        : e.kind === "output" ? { role: "user", content: [{ type: "tool_result", tool_use_id: e.call, content: e.text }] }
+        : e.kind === "assistant" ? { role: e.kind, model: MODELS.claude, content: text(e.text), usage: { input_tokens: used(s, e), output_tokens: 0 } }
+        : { role: "user", content: text(e.text) },
     })), { type: "ai-title", aiTitle: s.title, sessionId: s.id }]),
   codex: (s) => write(s.machine, `.codex/sessions/rollout-${s.id}.jsonl`, [
     { timestamp: new Date(s.t).toISOString(), type: "session_meta", payload: { id: s.id, cwd: s.cwd, git: { branch: s.branch } } },
+    { timestamp: new Date(s.t).toISOString(), type: "turn_context", payload: { model: MODELS.codex } },
     ...events(s).map((e) => ({ timestamp: e.ts, type: "response_item", payload: e.kind === "call" ? { type: "function_call", name: e.name, call_id: e.call, arguments: JSON.stringify(e.input) }
       : e.kind === "output" ? { type: "function_call_output", call_id: e.call, output: e.text } : { type: "message", role: e.kind, content: text(e.text) } })),
-    { timestamp: new Date(s.t).toISOString(), type: "event_msg", payload: { type: "thread_name_updated", thread_name: s.title } }]),
+    { timestamp: new Date(s.t).toISOString(), type: "event_msg", payload: { type: "thread_name_updated", thread_name: s.title } },
+    { timestamp: events(s).at(-1).ts, type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { total_tokens: used(s, events(s).at(-1)) }, model_context_window: 258_400 } } }]),
   cursor: (s) => write(s.machine, `.cursor/projects/demo/agent-transcripts/${s.id}.jsonl`, events(s).map((e) => ({ role: e.kind, message: { content: text(e.text) } }))),
   pi: (s) => write(s.machine, `.pi/agent/sessions/demo/${s.id}.jsonl`, [{ type: "session", id: s.id, timestamp: new Date(s.t).toISOString(), cwd: s.cwd },
     { type: "session_info", name: s.title, timestamp: new Date(s.t).toISOString() },
-    ...events(s).map((e) => ({ type: "message", timestamp: e.ts, message: { role: e.kind, content: text(e.text) } }))]),
+    ...events(s).map((e) => ({ type: "message", timestamp: e.ts, message: { role: e.kind, content: text(e.text),
+      ...(e.kind === "assistant" ? { model: MODELS.pi, usage: { input: used(s, e), output: 0, totalTokens: used(s, e) } } : {}) } }))]),
   droid: (s) => write(s.machine, `.factory/sessions/demo/${s.id}.jsonl`,
     events(s).map((e) => ({ type: "message", timestamp: e.ts, cwd: s.cwd, message: { role: e.kind, content: text(e.text) } }))),
   opencode: (s) => table(s, ".local/share/opencode/opencode.db"),
@@ -108,7 +120,7 @@ const table = (s, path) => database(s.machine, path, [
   ["CREATE TABLE message(id text, session_id text, time_created int, time_updated int, data text)"],
   ["CREATE TABLE part(id text, message_id text, session_id text, time_created int, time_updated int, data text)"],
   ["INSERT INTO session VALUES (?, NULL, ?, ?, '1', ?, ?)", s.id, s.cwd, s.title, s.t, s.t],
-  ...events(s).flatMap((e, i) => [["INSERT INTO message VALUES (?, ?, ?, 0, ?)", `m${i}`, s.id, Date.parse(e.ts), JSON.stringify({ role: e.kind })],
+  ...events(s).flatMap((e, i) => [["INSERT INTO message VALUES (?, ?, ?, 0, ?)", `m${i}`, s.id, Date.parse(e.ts), JSON.stringify({ role: e.kind, ...(e.kind === "assistant" ? { modelID: MODELS[s.agent], tokens: { input: used(s, e), output: 0, total: used(s, e) } } : {}) })],
     ["INSERT INTO part VALUES (?, ?, ?, ?, 0, ?)", `p${i}`, `m${i}`, s.id, Date.parse(e.ts), JSON.stringify({ type: "text", text: e.text })]])]);
 
 // T3 Code's database says which session started which.
@@ -171,7 +183,7 @@ try {
       await page.setViewportSize({ width: 1200, height: 480 });
       await page.fill("#q", "offline");
       await page.getByText("Best matches").waitFor();
-      await page.locator(".row").first().click();
+      await page.getByRole("option", { name: /Test the offline queue/ }).click();
       await page.locator(".hit").waitFor();
       await page.locator("#tools").check();
       await page.locator("#messages details").first().waitFor();

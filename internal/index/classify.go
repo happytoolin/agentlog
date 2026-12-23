@@ -89,7 +89,7 @@ func classify(r row) int {
 		return 0
 	}
 	switch {
-	case r.typ == "message/compaction": // OpenCode 2
+	case r.typ == "message/compaction", r.typ == "compaction": // OpenCode 2, pi
 		return KindSummary
 	case strings.HasSuffix(r.typ, "/tool"):
 		return KindTool

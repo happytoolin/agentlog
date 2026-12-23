@@ -27,7 +27,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "7" // 7: links between sessions, Codex text without metadata
+const version = "8" // 8: models and context use, pi compaction summaries
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -37,12 +37,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, content='texts', content
 	tokenize="unicode61 remove_diacritics 2");
 CREATE TABLE IF NOT EXISTS ses(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, machine TEXT NOT NULL, session TEXT NOT NULL,
 	sub INTEGER DEFAULT 0, cwd TEXT, branch TEXT, started INTEGER, ended INTEGER, events INTEGER, title TEXT, first_prompt TEXT,
+	model INTEGER,
 	UNIQUE(agent, machine, session));
 CREATE INDEX IF NOT EXISTS ses_session ON ses(session);
 CREATE INDEX IF NOT EXISTS ses_ended ON ses(ended);
 CREATE TABLE IF NOT EXISTS srcs(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, file INTEGER NOT NULL, text_id INTEGER NOT NULL,
-	kind INTEGER NOT NULL, sid INTEGER NOT NULL, ts INTEGER, role TEXT, tool TEXT, src INTEGER, line INTEGER, sub INTEGER NOT NULL DEFAULT 0);
+	kind INTEGER NOT NULL, sid INTEGER NOT NULL, ts INTEGER, role TEXT, tool TEXT, src INTEGER, line INTEGER, sub INTEGER NOT NULL DEFAULT 0,
+	model INTEGER);
 CREATE INDEX IF NOT EXISTS docs_text ON docs(text_id);
 CREATE INDEX IF NOT EXISTS docs_sid ON docs(sid, ts, src, line);
 CREATE INDEX IF NOT EXISTS docs_file ON docs(file);
@@ -53,6 +55,12 @@ CREATE TABLE IF NOT EXISTS links(file INTEGER NOT NULL, sid INTEGER NOT NULL, pa
 CREATE INDEX IF NOT EXISTS links_sid ON links(sid);
 CREATE INDEX IF NOT EXISTS links_parent ON links(parent, parent_agent);
 CREATE INDEX IF NOT EXISTS links_file ON links(file);
+CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+-- How many tokens the context held after each model call, and its size if the agent says so.
+CREATE TABLE IF NOT EXISTS usage(file INTEGER NOT NULL, sid INTEGER NOT NULL, ts INTEGER, src INTEGER, line INTEGER,
+	sub INTEGER NOT NULL, used INTEGER NOT NULL, size INTEGER);
+CREATE INDEX IF NOT EXISTS usage_sid ON usage(sid, ts, src, line);
+CREATE INDEX IF NOT EXISTS usage_file ON usage(file);
 `
 
 // Path is the index file inside the state folder.
@@ -205,7 +213,7 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 	}
 	st.Removed = len(drop)
 
-	w := &writer{db: db, texts: map[int64]int64{}, sids: map[sessionKey]int64{}, srcs: map[string]int64{},
+	w := &writer{db: db, texts: map[int64]int64{}, sids: map[sessionKey]int64{}, srcs: map[string]int64{}, models: map[string]int64{},
 		place: map[int64]place{}, touched: touched}
 	if len(add) > 0 {
 		duck, err := sql.Open("duckdb", "")
@@ -303,7 +311,7 @@ func dropFiles(db *sql.DB, ids []int64) error {
 	}
 	defer tx.Rollback()
 	for _, id := range ids {
-		for _, q := range []string{"DELETE FROM docs WHERE file=?", "DELETE FROM titles WHERE file=?", "DELETE FROM links WHERE file=?", "DELETE FROM files WHERE id=?"} {
+		for _, q := range []string{"DELETE FROM docs WHERE file=?", "DELETE FROM titles WHERE file=?", "DELETE FROM links WHERE file=?", "DELETE FROM usage WHERE file=?", "DELETE FROM files WHERE id=?"} {
 			if _, err := tx.Exec(q, id); err != nil {
 				return err
 			}
@@ -345,6 +353,7 @@ type writer struct {
 	texts         map[int64]int64 // text hash -> id
 	sids          map[sessionKey]int64
 	srcs          map[string]int64
+	models        map[string]int64
 	place         map[int64]place
 	touched       map[int64]bool
 	nDocs, nTexts int
@@ -379,13 +388,25 @@ func (w *writer) sid(tx *sql.Tx, k sessionKey) (int64, error) {
 }
 
 func (w *writer) src(tx *sql.Tx, path string) (int64, error) {
-	if id, ok := w.srcs[path]; ok {
+	return nameID(tx, w.srcs, "srcs", "path", path)
+}
+
+// model is the id of a model name, or nil when the agent did not record one.
+func (w *writer) model(tx *sql.Tx, name string) (any, error) {
+	if name == "" || name == "<synthetic>" { // Claude Code's own notices
+		return nil, nil
+	}
+	return nameID(tx, w.models, "models", "name", name)
+}
+
+func nameID(tx *sql.Tx, known map[string]int64, table, col, name string) (int64, error) {
+	if id, ok := known[name]; ok {
 		return id, nil
 	}
 	var id int64
-	err := tx.QueryRow("SELECT id FROM srcs WHERE path=?", path).Scan(&id)
+	err := tx.QueryRow("SELECT id FROM "+table+" WHERE "+col+"=?", name).Scan(&id)
 	if err == sql.ErrNoRows {
-		res, err := tx.Exec("INSERT INTO srcs(path) VALUES(?)", path)
+		res, err := tx.Exec("INSERT INTO "+table+"("+col+") VALUES(?)", name)
 		if err != nil {
 			return 0, err
 		}
@@ -393,7 +414,7 @@ func (w *writer) src(tx *sql.Tx, path string) (int64, error) {
 	} else if err != nil {
 		return 0, err
 	}
-	w.srcs[path] = id
+	known[name] = id
 	return id, nil
 }
 
@@ -420,13 +441,21 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 			raw->>'$.name', raw->>'$.payload.thread_name', raw->>'$.title') END,
 		CASE WHEN agent = 'claude' AND type IN ('user', 'assistant') THEN (raw->'$.message.content')::VARCHAR
 			WHEN agent = 'codex' AND type = 'response_item/message' THEN (raw->'$.payload.content')::VARCHAR
-			WHEN agent = 'codex' AND type = 'response_item/reasoning' THEN to_json([raw->'$.payload.summary', raw->'$.payload.content'])::VARCHAR END,
+			WHEN agent = 'codex' AND type = 'response_item/reasoning' THEN to_json([raw->'$.payload.summary', raw->'$.payload.content'])::VARCHAR
+			WHEN agent = 'pi' AND type = 'compaction' THEN (raw->'$.summary')::VARCHAR END,
 		CASE WHEN type = 't3/thread' THEN CASE raw->>'$.relationship' WHEN 'subagent' THEN raw->>'$.parent.agent' END ELSE agent END,
 		CASE type WHEN 't3/thread' THEN raw->>'$.parent.session'
 			WHEN 'db/session' THEN raw->>'$.parent_id'
-			WHEN 'session_meta' THEN CASE raw->>'$.payload.id' WHEN session_id THEN raw->>'$.payload.parent_thread_id' END END
+			WHEN 'session_meta' THEN CASE raw->>'$.payload.id' WHEN session_id THEN raw->>'$.payload.parent_thread_id' END END,
+		coalesce(model, ''),
+		coalesce(CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.last_token_usage.total_tokens' AS BIGINT)
+			WHEN input_tokens IS NULL OR agent = 'codex' THEN 0
+			ELSE coalesce(TRY_CAST(raw->>'$.message.usage.totalTokens' AS BIGINT), TRY_CAST(raw->>'$.data.tokens.total' AS BIGINT),
+				input_tokens + coalesce(output_tokens, 0) + coalesce(cache_read_tokens, 0)
+				+ coalesce(TRY_CAST(raw->>'$.message.usage.cache_creation_input_tokens' AS BIGINT), TRY_CAST(raw->>'$.data.tokens.cache.write' AS BIGINT), 0)) END, 0),
+		CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.model_context_window' AS BIGINT) END
 		FROM read_parquet(%[1]s, hive_partitioning = true, union_by_name = true)
-		WHERE text IS NOT NULL OR type IN (%[2]s, 'session_meta')`, store.Quote(abs), titleList)
+		WHERE text IS NOT NULL OR input_tokens IS NOT NULL OR type IN (%[2]s, 'session_meta', 'event_msg/token_count')`, store.Quote(abs), titleList)
 	rows, err := duck.QueryContext(ctx, q)
 	if err != nil {
 		return fmt.Errorf("read store file: %w", err)
@@ -445,7 +474,7 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 	if err != nil {
 		return err
 	}
-	insDoc, err := tx.Prepare(`INSERT INTO docs(file, text_id, kind, sid, ts, role, tool, src, line, sub) VALUES(?,?,?,?,?,?,?,?,?,?)`)
+	insDoc, err := tx.Prepare(`INSERT INTO docs(file, text_id, kind, sid, ts, role, tool, src, line, sub, model) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -457,14 +486,20 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 	if err != nil {
 		return err
 	}
+	insUsage, err := tx.Prepare("INSERT INTO usage(file, sid, ts, src, line, sub, used, size) VALUES(?,?,?,?,?,?,?,?)")
+	if err != nil {
+		return err
+	}
 	linked := map[string]bool{}
 	for rows.Next() {
-		var agent, machine, session, typ, role, tool, cwd, branch, text, source string
+		var agent, machine, session, typ, role, tool, cwd, branch, text, source, model string
 		var sub, toolResult, compact bool
-		var ts, line int64
+		var ts, line, used int64
+		var size sql.NullInt64
 		var title, content, parentAgent, parent sql.NullString
 		if err := rows.Scan(&agent, &machine, &session, &sub, &ts, &typ, &role, &tool, &cwd, &branch,
-			&text, &source, &line, &toolResult, &compact, &title, &content, &parentAgent, &parent); err != nil {
+			&text, &source, &line, &toolResult, &compact, &title, &content, &parentAgent, &parent,
+			&model, &used, &size); err != nil {
 			return err
 		}
 		if content.Valid {
@@ -498,6 +533,15 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 		if parent.String != "" && parent.String != session && parentAgent.String != "" && !linked[link] {
 			linked[link] = true
 			if _, err := insLink.Exec(fid, sid, parentAgent.String, parent.String); err != nil {
+				return err
+			}
+		}
+		srcID, err := w.src(tx, source)
+		if err != nil {
+			return err
+		}
+		if used > 0 {
+			if _, err := insUsage.Exec(fid, sid, ts, srcID, line, sub, used, size); err != nil {
 				return err
 			}
 		}
@@ -540,11 +584,11 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 			}
 			w.texts[h] = tid
 		}
-		srcID, err := w.src(tx, source)
+		modelID, err := w.model(tx, model)
 		if err != nil {
 			return err
 		}
-		if _, err := insDoc.Exec(fid, tid, kind, sid, ts, role, tool, srcID, line, sub); err != nil {
+		if _, err := insDoc.Exec(fid, tid, kind, sid, ts, role, tool, srcID, line, sub, modelID); err != nil {
 			return err
 		}
 		w.nDocs++
@@ -572,6 +616,7 @@ func (w *writer) refreshSessions() error {
 		events = (SELECT count(*) FROM docs WHERE sid = ?1 AND kind IN (1, 2)
 			AND sub <= (SELECT min(sub) FROM docs WHERE sid = ?1)),
 		sub = coalesce((SELECT min(sub) FROM docs WHERE sid = ?1), 0),
+		model = (SELECT model FROM docs WHERE sid = ?1 AND model IS NOT NULL ORDER BY sub, ts DESC, src DESC, line DESC LIMIT 1),
 		title = (SELECT title FROM titles WHERE sid = ?1 ORDER BY prio DESC, ts DESC, rowid DESC LIMIT 1),
 		first_prompt = (SELECT substr(x.body, 1, 400) FROM docs d JOIN texts x ON x.id = d.text_id
 			WHERE d.sid = ?1 AND d.kind = 1 AND d.role = 'user' ORDER BY d.sub, d.ts, d.src, d.line LIMIT 1)
@@ -595,7 +640,8 @@ func (w *writer) refreshSessions() error {
 	}
 	if _, err := tx.Exec(`DELETE FROM ses WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM titles WHERE titles.sid = ses.id)
-		AND NOT EXISTS (SELECT 1 FROM links WHERE links.sid = ses.id)`); err != nil {
+		AND NOT EXISTS (SELECT 1 FROM links WHERE links.sid = ses.id)
+		AND NOT EXISTS (SELECT 1 FROM usage WHERE usage.sid = ses.id)`); err != nil {
 		return err
 	}
 	return tx.Commit()

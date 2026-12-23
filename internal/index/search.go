@@ -28,6 +28,7 @@ type Reader struct {
 	del   deletions.Set
 	stamp string
 	links bool // the index has the links table (built by an older version: no)
+	usage bool // it has models and context use
 }
 
 // NewReader returns a reader for the index in stateDir over the store at root. The index
@@ -94,8 +95,9 @@ func (r *Reader) conn() (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.db, r.fi, r.links = db, fi, false
+	r.db, r.fi, r.links, r.usage = db, fi, false, false
 	db.QueryRow("SELECT count(*) FROM sqlite_master WHERE name = 'links'").Scan(&r.links)
+	db.QueryRow("SELECT count(*) FROM sqlite_master WHERE name = 'usage'").Scan(&r.usage)
 	return db, nil
 }
 

@@ -40,6 +40,8 @@ const dayName = (ms) => {
   const year = d.getFullYear() === now.getFullYear() ? undefined : "numeric";
   return d.toLocaleDateString([], { weekday: days < 7 ? "long" : undefined, day: "numeric", month: "long", year });
 };
+const shortModel = (m) => (m || "").replace(/^claude-/, "").replace(/-20\d{6}$/, "").split("/").pop();
+const tokens = (n) => (n < 1000 ? `${n}` : n < 999500 ? `${Math.round(n / 1000)}k` : `${(n / 1e6).toFixed(1)}M`);
 const shortDate = (ms) => (ms ? new Date(ms).toLocaleDateString([], { day: "numeric", month: "short" }) : "");
 const titleOf = (s) => s.title || s.prompt || "Untitled session";
 
@@ -111,7 +113,7 @@ function drawList() {
 
 function row(s, i, dated) {
   const left = state.deleted ? Math.max(1, Math.ceil((s.purge - Date.now()) / 864e5)) : 0;
-  const info = [s.cwd && base(s.cwd), s.machine, state.deleted ? `${plural(left, "day")} left` : plural(s.messages, "message"),
+  const info = [s.cwd && base(s.cwd), s.machine, shortModel(s.model),
     s.helpers ? plural(s.helpers, "helper") : ""];
   const box = h("input", { type: "checkbox", checked: state.picked.has(keyOf(s)), ariaLabel: "Select " + titleOf(s), tabIndex: -1 });
   box.onclick = (e) => { e.stopPropagation(); pick(i, box.checked, e.shiftKey); };
@@ -119,7 +121,8 @@ function row(s, i, dated) {
     h("span", { className: "name" }, s.helper ? h("span", { className: "helper", title: "Started by another session" }, "↳ ") : null, titleOf(s)),
     h("time", {}, dated ? shortDate(s.ended) : s.ended ? clock(s.ended) : ""),
     s.snippet ? h("span", { className: "snip" }, ...marked(s.snippet)) : null,
-    h("span", { className: "info" }, info.filter(Boolean).join(" · ")), box);
+    h("div", { className: "foot" }, h("span", { className: "info" }, info.filter(Boolean).join(" · ")),
+      h("span", { className: "count" }, state.deleted ? `${plural(left, "day")} left` : plural(s.messages, "message"))), box);
   el.setAttribute("role", "option");
   el.setAttribute("aria-selected", el.classList.contains("open"));
   el.dataset.key = keyOf(s);
@@ -256,6 +259,7 @@ function openSession(s) {
   const when = s.started ? `${dayName(s.started)} ${clock(s.started)}` : "";
   sub.push([s.cwd ? "" : null, s.branch, agentName(s.agent), s.machine, when].filter((x) => x != null).filter((x, i) => x || i === 0).join(" · "));
   $("sub").replaceChildren(...sub);
+  $("usage").replaceChildren();
   $("logo").replaceChildren(agentIcon(s.agent));
   $("delete").textContent = state.deleted ? "Delete forever" : "Delete";
   $("restore").hidden = !state.deleted;
@@ -311,6 +315,7 @@ async function readAt() {
     state.to = p.offset + p.messages.length;
     state.count = p.total;
     $("messages").replaceChildren(...p.messages.map(message));
+    drawUsage(p);
     if (!p.messages.length) $("messages").append(h("p", { className: "note" }, "No messages. Turn on tool calls to see what this session did."));
     const hit = state.hit && $("messages").querySelector(".hit");
     if (hit) hit.scrollIntoView({ block: "center" });
@@ -319,6 +324,18 @@ async function readAt() {
   } catch (err) {
     if (run === state.readRun) $("messages").replaceChildren(h("p", { className: "note" }, err.message));
   }
+}
+
+// drawUsage shows the models of the session and how full its context was at the end.
+function drawUsage(p) {
+  const share = p.size ? Math.round((100 * p.used) / p.size) : 0;
+  const names = [...new Set((p.models || []).map(shortModel))]; // pi writes a model with and without its provider
+  $("usage").replaceChildren(...[
+    names.length ? h("span", { title: p.models.join("\n") }, names.slice(0, 2).join(", ") + (names.length > 2 ? ` +${names.length - 2}` : "")) : null,
+    p.used ? h("span", { id: "context", className: share >= 90 ? "full" : "", title: `${p.used.toLocaleString()} tokens in the context after the last reply`
+      + (p.size ? `, of ${p.size.toLocaleString()}` : ". This agent does not record the size of its context.") },
+      p.size ? `${tokens(p.used)} of ${tokens(p.size)} context (${share}%)` : `${tokens(p.used)} context`) : null,
+  ].filter(Boolean).flatMap((x, i) => (i ? [" · ", x] : [x])));
 }
 
 // fill loads the next or previous page when the reader is near an end.
@@ -365,11 +382,13 @@ function message(m) {
   }
   if (m.kind === "summary") {
     const body = h("div", { className: "body" }, ...markdown(m.text));
-    return h("details", { open: hit }, h("summary", {}, h("b", {}, "Summary of earlier messages")), body, whole(m, body));
+    const size = m.before && m.after ? `${tokens(m.before)} → ${tokens(m.after)} tokens` : m.before ? `at ${tokens(m.before)} tokens` : "";
+    return h("details", { className: "compacted" + (hit ? " hit" : ""), open: hit }, h("summary", { title: "The agent replaced the earlier messages with this to free up its context. The numbers are the tokens in the context at the last reply before and the first reply after." },
+      h("b", {}, "Context compacted"), size), body, whole(m, body));
   }
   const body = h("div", { className: "body" }, ...markdown(m.text));
   return h("section", { className: `msg ${m.role === "user" ? "user" : ""} ${hit ? "hit" : ""}` },
-    h("div", { className: "who" }, ...(m.role === "user" ? [h("b", {}, "You")] : [agentIcon(state.open.agent), h("b", {}, agentName(state.open.agent))]), m.ts ? h("time", { title: new Date(m.ts).toLocaleString() }, `${shortDate(m.ts)}, ${clock(m.ts)}`) : null),
+    h("div", { className: "who" }, ...(m.role === "user" ? [h("b", {}, "You")] : [agentIcon(state.open.agent), h("b", {}, agentName(state.open.agent)), m.model ? h("span", { title: m.model }, shortModel(m.model)) : null]), m.ts ? h("time", { title: new Date(m.ts).toLocaleString() }, `${shortDate(m.ts)}, ${clock(m.ts)}`) : null),
     body, whole(m, body));
 }
 

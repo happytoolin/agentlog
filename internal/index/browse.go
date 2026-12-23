@@ -30,6 +30,7 @@ type SessionInfo struct {
 	Purge    int64  `json:"purge,omitempty"`   // deleted: when it is removed for good
 	Helpers  int    `json:"helpers,omitempty"` // sessions this one started
 	Helper   bool   `json:"helper,omitempty"`  // started by another session
+	Model    string `json:"model,omitempty"`   // the last one it used
 }
 
 const infoCols = `s.agent, s.machine, s.session, coalesce(s.title, ''), coalesce(s.first_prompt, ''), coalesce(s.cwd, ''),
@@ -43,6 +44,12 @@ func (r *Reader) hasLinks() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.links
+}
+
+func (r *Reader) hasUsage() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.usage
 }
 
 // parentSQL is the id of the session that started s, or an empty string.
@@ -151,7 +158,11 @@ func (r *Reader) infos(ctx context.Context, where, tail string, args ...any) ([]
 		family = `(SELECT count(DISTINCT c.id) FROM links l JOIN ses c ON c.id = l.sid
 			WHERE l.parent = s.session AND l.parent_agent = s.agent AND c.events > 0 AND c.id <> s.id), ` + isHelperSQL
 	}
-	rows, err := db.QueryContext(ctx, `SELECT `+infoCols+`, `+family+` FROM ses s WHERE `+where+` `+tail, args...)
+	model := "''"
+	if r.hasUsage() {
+		model = "coalesce((SELECT name FROM models WHERE id = s.model), '')"
+	}
+	rows, err := db.QueryContext(ctx, `SELECT `+infoCols+`, `+family+`, `+model+` FROM ses s WHERE `+where+` `+tail, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +170,7 @@ func (r *Reader) infos(ctx context.Context, where, tail string, args ...any) ([]
 	out := []SessionInfo{}
 	for rows.Next() {
 		var i SessionInfo
-		if err := rows.Scan(&i.Agent, &i.Machine, &i.Session, &i.Title, &i.Prompt, &i.Cwd, &i.Branch, &i.Started, &i.Ended, &i.Messages, &i.Helpers, &i.Helper); err != nil {
+		if err := rows.Scan(&i.Agent, &i.Machine, &i.Session, &i.Title, &i.Prompt, &i.Cwd, &i.Branch, &i.Started, &i.Ended, &i.Messages, &i.Helpers, &i.Helper, &i.Model); err != nil {
 			return nil, err
 		}
 		i.Prompt = oneLine(i.Prompt, 200)
@@ -302,6 +313,11 @@ type Message struct {
 	Ref  string `json:"ref"`
 	Text string `json:"text"`
 	Cut  bool   `json:"cut,omitempty"` // the index holds only the first part
+	// Of an agent's message: the model that wrote it.
+	Model string `json:"model,omitempty"`
+	// Of a summary: the tokens in the context before and after the compaction.
+	Before int64 `json:"before,omitempty"`
+	After  int64 `json:"after,omitempty"`
 }
 
 // Page is a part of a conversation.
@@ -310,6 +326,9 @@ type Page struct {
 	Offset   int         `json:"offset"`
 	Total    int         `json:"total"`
 	Messages []Message   `json:"messages"`
+	Models   []string    `json:"models,omitempty"` // every model of the session, last used first
+	Used     int64       `json:"used,omitempty"`   // tokens in the context after the last model call
+	Size     int64       `json:"size,omitempty"`   // the size of the context, if the agent recorded it
 }
 
 // Read returns a page of a session, deleted or not. With at (a ref), the page holds that event
@@ -364,7 +383,66 @@ func (r *Reader) Read(ctx context.Context, agent, machine, session, at string, o
 		p.Messages = append(p.Messages, Message{TS: e.ts, Kind: kindNames[e.kind], Role: e.role, Tool: e.tool,
 			Ref: ref(e.source, e.line), Text: e.body, Cut: len(e.body) >= full-4})
 	}
-	return p, nil
+	if r.hasUsage() {
+		err = addUsage(ctx, db, p, w, sid, sub, limit)
+	}
+	return p, err
+}
+
+// addUsage adds the models and the context use to a page. w selects the page's docs.
+func addUsage(ctx context.Context, db *sql.DB, p *Page, w string, sid, sub int64, limit int) error {
+	rows, err := db.QueryContext(ctx, `SELECT m.name FROM docs d JOIN models m ON m.id = d.model
+		WHERE d.sid = ? AND d.sub <= ? GROUP BY m.id ORDER BY max(d.ts) DESC`, sid, sub)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		p.Models = append(p.Models, name)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows, err = db.QueryContext(ctx, `SELECT coalesce(m.name, ''), d.ts, d.src, d.line FROM docs d LEFT JOIN models m ON m.id = d.model
+		WHERE `+w+` ORDER BY d.ts, d.src, d.line LIMIT ? OFFSET ?`, sid, sub, limit, p.Offset)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	const near = `SELECT used FROM usage WHERE sid = ? AND sub <= ? AND (ts, src, line) `
+	for i := 0; i < len(p.Messages) && rows.Next(); i++ {
+		m := &p.Messages[i]
+		var name string
+		var ts, src, line int64
+		if err := rows.Scan(&name, &ts, &src, &line); err != nil {
+			return err
+		}
+		if m.Role != "user" {
+			m.Model = name
+		}
+		if m.Kind != kindNames[KindSummary] {
+			continue
+		}
+		if err := db.QueryRowContext(ctx, near+`< (?, ?, ?) ORDER BY ts DESC, src DESC, line DESC LIMIT 1`, sid, sub, ts, src, line).Scan(&m.Before); err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err := db.QueryRowContext(ctx, near+`> (?, ?, ?) ORDER BY ts, src, line LIMIT 1`, sid, sub, ts, src, line).Scan(&m.After); err != nil && err != sql.ErrNoRows {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	err = db.QueryRowContext(ctx, `SELECT used, coalesce(size, 0) FROM usage WHERE sid = ? AND sub <= ? ORDER BY ts DESC, src DESC, line DESC LIMIT 1`,
+		sid, sub).Scan(&p.Used, &p.Size)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	return err
 }
 
 // Facet is a filter value and how many sessions have it.

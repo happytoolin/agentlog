@@ -298,3 +298,44 @@ func TestGuard(t *testing.T) {
 		t.Error("the forged delete had an effect")
 	}
 }
+
+func TestModelsAndContext(t *testing.T) {
+	e := newEnv(t)
+	line := func(sec int, kind, extra, model, text, usage string) string {
+		return fmt.Sprintf(`{"type":%q,"sessionId":%q,"timestamp":"2026-01-02T03:04:%02dZ"%s,"message":{"role":%q,"model":%q,"content":%q%s}}`+"\n",
+			kind, keep, sec, extra, kind, model, text, usage)
+	}
+	use := func(n int) string {
+		return fmt.Sprintf(`,"usage":{"input_tokens":2,"cache_creation_input_tokens":8,"cache_read_input_tokens":%d,"output_tokens":10}`, n)
+	}
+	e.write(".claude/projects/x/"+keep+".jsonl", line(1, "user", "", "", "question", "")+
+		line(2, "assistant", "", "model-a", "answer", use(980))+
+		line(4, "user", `,"isCompactSummary":true`, "", "the summary", "")+
+		line(5, "assistant", "", "model-b", "next answer", use(280)))
+	e.write(".claude/projects/x/"+keep+"/subagents/agent-1.jsonl", line(3, "assistant", `,"isSidechain":true`, "model-sub", "helper", use(5)))
+	event := func(sec int, typ, payload string) string {
+		return fmt.Sprintf(`{"timestamp":"2026-01-02T03:05:%02dZ","type":%q,"payload":%s}`+"\n", sec, typ, payload)
+	}
+	e.codex(cp, "")
+	e.write(".codex/sessions/2026/01/02/rollout-2026-01-02T03-04-05-"+cp+".jsonl",
+		event(1, "turn_context", `{"model":"gpt-x"}`)+
+			event(2, "response_item", `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}`)+
+			event(3, "event_msg", `{"type":"token_count","info":{"last_token_usage":{"total_tokens":4000},"model_context_window":16000}}`)+
+			event(4, "event_msg", `{"type":"token_count","info":null}`))
+	e.sync()
+	e.serve()
+	check := func(agent, session, want string) {
+		t.Helper()
+		var p index.Page
+		e.get("/api/session?agent="+agent+"&machine=m&session="+session, &p)
+		got := fmt.Sprint(p.Info.Model, " ", p.Models, " ", p.Used, "/", p.Size)
+		for _, m := range p.Messages {
+			got += fmt.Sprintf(" [%s %s %d %d]", m.Role, m.Model, m.Before, m.After)
+		}
+		if got != want {
+			t.Errorf("%s:\n got %s\nwant %s", agent, got, want)
+		}
+	}
+	check("claude", keep, "model-b [model-b model-a] 300/0 [user  0 0] [assistant model-a 0 0] [user  1000 300] [assistant model-b 0 0]")
+	check("codex", cp, "gpt-x [gpt-x] 4000/16000 [user  0 0] [assistant gpt-x 0 0]")
+}
