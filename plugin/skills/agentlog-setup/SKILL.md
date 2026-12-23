@@ -45,13 +45,23 @@ with its file count and size, and each one-time import that was found.
    Ask whether this machine should also download the other machines' data
    (`--s3-pull`, default on).
 
-7. **Redaction.** Known key formats are always replaced before anything is stored
-   (preset `secrets`). Offer two more: `gitleaks` (many more kinds of keys; the
-   first sync takes longer) and `pii` (emails, phone numbers, cards, IBANs, US
-   social security numbers; not names or addresses). Pass them as
-   `--redact secrets,gitleaks,pii`. Default: `secrets` only.
-   For names and street addresses, or a program of the user's own, add a filter
-   to the config after `init` (see "Redaction filters" below).
+7. **Secrets.** Known key formats are always replaced before anything is stored
+   (preset `secrets`). Offer `gitleaks` too: many more kinds of keys, and a slower
+   first sync.
+8. **Personal data.** Off by default. Always ask this as its own question, and
+   turn on only what the user picks:
+   - **Keep it** (default): the archive holds what was written.
+   - **Replace what has a fixed format**: emails, phone numbers, cards, IBANs and
+     US social security numbers (preset `pii`).
+   - **Replace names and street addresses too**: `pii` and a local model. Needs
+     `uv`, downloads 135 MB, and makes the first sync slow (two hours per GB).
+     Set it up after `init` and before the first sync: see "Redaction filters"
+     below.
+
+   Say that replaced text cannot be brought back from the store, and that it is
+   best chosen now: later, the sessions already stored have to be rewritten.
+
+Pass the presets as `--redact`, such as `--redact secrets,gitleaks,pii`.
 
 ## 4. Keys: never ask the user to paste them into the chat
 
@@ -70,7 +80,7 @@ until the user says it is saved. Do not print the file.
 
 ```sh
 agentlog init --machine <id> --sources detected --interval 1h \
-  [--store <dir>] [--copy-to <dir>] \
+  [--store <dir>] [--copy-to <dir>] [--redact <presets>] \
   [--s3 --s3-bucket <bucket> --s3-endpoint <url> --s3-region <region> \
    --s3-env-file ~/.config/agentlog/s3.env]
 ```
@@ -79,6 +89,9 @@ agentlog init --machine <id> --sources detected --interval 1h \
 endpoint, bucket or key permissions and run `init` again with the same flags.
 
 ## 6. First sync, schedule
+
+If the user chose to replace names and addresses, set up that filter first
+(see "Redaction filters" below).
 
 ```sh
 agentlog sync              # the first run reads everything; it can take minutes

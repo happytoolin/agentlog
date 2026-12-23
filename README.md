@@ -326,10 +326,10 @@ index. It is replaced with `[REDACTED:<kind>]`. This is the only change made to 
 | Preset | Finds | Speed per core |
 |---|---|---|
 | `secrets` (default) | Keys and tokens with a fixed format: Anthropic, OpenAI, GitHub, AWS, Google, Slack, Stripe, npm, Hugging Face, JWTs, bearer headers, private keys | about 50 MB/s |
-| `gitleaks` | The rules of [gitleaks](https://github.com/gitleaks/gitleaks), without its broad `generic-api-key` rule | about 12 MB/s |
-| `pii` | Email addresses, phone numbers, credit cards, IBANs and US social security numbers | about 55 MB/s |
+| `gitleaks` (off) | The rules of [gitleaks](https://github.com/gitleaks/gitleaks), without its broad `generic-api-key` rule | about 12 MB/s |
+| `pii` (off) | Email addresses, phone numbers, credit cards, IBANs and US social security numbers | about 55 MB/s |
 
-Combine presets, and add your own rules or an existing `.gitleaks.toml`:
+Only `secrets` is on unless you choose more; the setup asks you. Combine presets, and add your own rules or an existing `.gitleaks.toml`:
 
 ```toml
 [redact]
