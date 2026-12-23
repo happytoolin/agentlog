@@ -32,7 +32,7 @@ import (
 
 var version = "dev"
 
-const usage = `agentlog: back up and search AI agent sessions.
+const usage = `agentlog: a permanent archive of AI agent sessions, and lossless context for agents.
 
 Setup:
   agentlog detect                     what agent data exists on this machine (JSON with --json)

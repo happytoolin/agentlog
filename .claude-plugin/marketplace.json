@@ -7,8 +7,8 @@
     {
       "name": "agentlog",
       "source": "./plugin",
-      "description": "Search every past agent session of all your machines, and get back what compaction removed"
+      "description": "A permanent archive of every agent session, and lossless context: get back what compaction removed"
     }
   ],
-  "description": "agentlog: back up and search every AI coding agent session"
+  "description": "agentlog: a permanent archive and lossless context for AI coding agents"
 }

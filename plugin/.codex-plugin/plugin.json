@@ -1,6 +1,6 @@
 {
   "name": "agentlog",
-  "description": "Search every past agent session of all your machines, and get back what compaction removed",
+  "description": "A permanent archive of every agent session, and lossless context: get back what compaction removed",
   "author": {
     "name": "spa5k"
   },
@@ -19,7 +19,7 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "agentlog",
-    "shortDescription": "Search every past agent session of all your machines, and get back what compaction removed",
+    "shortDescription": "A permanent archive of every agent session, and lossless context: get back what compaction removed",
     "category": "Productivity"
   }
 }

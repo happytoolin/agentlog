@@ -242,9 +242,10 @@ try {
     div { position: absolute; left: 72px; top: 178px; width: 400px; }
     h1 { display: flex; align-items: center; gap: 18px; margin: 0 0 22px; font-size: 58px; letter-spacing: -1.5px; }
     p { margin: 0; font-size: 28px; line-height: 1.35; color: #4b4e57; }
+    .sub { margin-top: 14px; font-size: 21px; opacity: .8; }
     .shot { position: absolute; left: 540px; top: 72px; width: 1000px; border-radius: 14px; box-shadow: 0 0 0 1px #0001, 0 24px 70px #3b5bdb33; }
   </style><div><h1><img width="68" src="${img(join(root, "internal/ui/static/icon.svg"), "image/svg+xml")}">agentlog</h1>
-  <p>Every AI coding session, from every machine, in one place you can search.</p></div>
+  <p>Your agents forget.<br>agentlog doesn't.</p><p class="sub">A permanent archive of every coding agent session, and lossless context for your agents.</p></div>
   <img class="shot" src="${img(join(docs, "ui-light.png"), "image/png")}">`);
   await card.screenshot({ path: join(docs, "social.png") });
 } finally {

@@ -1,7 +1,7 @@
 # Install agentlog
 
-This page is for an AI agent. The user gave you its address and wants agentlog on this machine: a tool that backs up
-the sessions of their coding agents and lets agents search them. Do the steps in order.
+This page is for an AI agent. The user gave you its address and wants agentlog on this machine: a
+permanent archive of their coding agent sessions, which also gives agents back what a compaction removed. Do the steps in order.
 
 - Ask the user before each choice that the setup guide lists. Do not guess.
 - Never ask for keys in the chat, and never print a key file.

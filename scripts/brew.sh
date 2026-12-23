@@ -17,7 +17,7 @@ url="https://github.com/$repo/releases/download/$v/agentlog-$v"
 cat > "$tmp/agentlog.rb" <<EOT
 # Written by scripts/brew.sh in https://github.com/$repo
 class Agentlog < Formula
-  desc "Back up AI coding agent sessions and let your agents search them"
+  desc "Permanent archive and lossless context for AI coding agent sessions"
   homepage "https://github.com/$repo"
   license "MIT"
 

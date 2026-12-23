@@ -4,13 +4,15 @@
 
 # agentlog
 
-**Every AI coding session, from every machine, in one place that you and your agents can search.**
+### Your agents forget. agentlog doesn't.
+
+**A permanent archive of every coding agent session, and lossless context for the agents that wrote them.**
 
 [![CI](https://github.com/happytoolin/agentlog/actions/workflows/ci.yml/badge.svg)](https://github.com/happytoolin/agentlog/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/happytoolin/agentlog?include_prereleases&sort=semver&label=release)](https://github.com/happytoolin/agentlog/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[Quick start](#quick-start) · [Agents](#supported-agents) · [Use it from agents](#use-it-from-agents) · [Insights](#insights) · [Redaction](#redaction) · [Reference](docs/reference.md)
+[Quick start](#quick-start) · [Agents](#supported-agents) · [Lossless context](#lossless-context) · [Use it from agents](#use-it-from-agents) · [Insights](#insights) · [Redaction](#redaction) · [Reference](docs/reference.md)
 
 </div>
 
@@ -21,14 +23,25 @@
 
 <div align="center"><sub>All pictures show invented sessions.</sub></div>
 
-Coding agents write a transcript of each session, each in its own format and on one machine. agentlog copies them,
-line by line, into one local Parquet store. A bucket of your own (Cloudflare R2, AWS S3, MinIO) can share the store between machines.
+Your agent sessions hold the decisions, dead ends and fixes behind your code, and they do not last. Claude Code
+[deletes transcripts after 30 days](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically) by default. A compaction
+replaces a long conversation with a short summary. What is left sits on one machine, in a format of its own for each agent.
 
-- **Complete.** Each event keeps its original line next to parsed columns: time, role, model, tool, project, branch, tokens and text.
-- **Searchable by agents.** An MCP server, skills and hooks give an agent its past sessions, and what a compaction removed.
-- **Private.** One binary, no account and no telemetry. API keys and tokens in known formats are redacted before anything is stored.
-- **Measured.** Charts and `agentlog stats` count prompts, tool calls and tokens, with each model call counted once.
-- **Yours to change.** Choose the sources, redaction rules and charts in one TOML file, and read the store with any Parquet tool.
+### An archive that outlives the agent
+
+- **Every session, for good.** agentlog copies each transcript line by line, original included, and keeps it after the agent
+  deletes its file. Only you delete from the archive.
+- **Every agent and machine in one place.** Eight coding agents, one format, and a bucket of your own (Cloudflare R2, AWS S3, MinIO) to share it.
+- **Yours, in an open format.** Plain Parquet files that DuckDB, pandas or Spark can read. One binary, no account, no telemetry, and
+  API keys in known formats are redacted before anything is stored.
+
+### Lossless context for your agents
+
+- **Compaction stops being a loss.** Afterwards the agent is told that its earlier messages are still there word for word, and how to look them up.
+- **Memory across sessions.** Any agent can search what any other agent did, on any machine: *"how did we fix this in March?"*
+- **Pick up anywhere.** Copy a session as a prompt and continue it in another agent.
+
+[How it works](#lossless-context)
 
 > [!NOTE]
 > agentlog is in alpha. Commands and settings can still change.
@@ -158,6 +171,27 @@ agentlog init --machine laptop --s3 \
 and point them all at the same bucket.
 
 </details>
+
+## Lossless context
+
+When a conversation outgrows the context window, the agent compacts it: a summary stays, and exact commands, errors, file contents and
+decisions are gone. *Lossless context management* ([LCM](https://arxiv.org/abs/2605.04050)) means that the full history stays
+retrievable behind the summary. agentlog brings that to the agents you already use, with no proxy and no change to the agent:
+
+1. **Before a compaction**, a hook saves the conversation up to that point.
+2. **After it**, the agent gets a note like this one, next to its own summary:
+
+   > The earlier messages of this conversation were compacted, but agentlog still has them word for word: 711 messages, plus tool
+   > calls and output, under session_id 7f3c… When you need a detail that the summary leaves out, look it up instead of guessing or
+   > asking the user again.
+
+3. **When it needs a detail**, it calls `search` and `context` and reads the original messages. Most searches take 1–20 ms.
+
+The same tools reach every other session in the archive, so one agent can continue where another one stopped.
+
+Steps 1 and 2 need the plugin and work in Claude Code, Codex and Factory Droid. In other agents, the MCP tools and skills search the
+archive when the agent calls them. agentlog does not replace the agent's own compaction or build the summary tree of the
+LCM paper; it keeps the originals within reach.
 
 ## Use it from agents
 
