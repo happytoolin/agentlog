@@ -1,4 +1,5 @@
 import { agentIcon, agentName } from "./icons.js";
+import { api, base, h, icon, shortDate, titleOf, toolName } from "./util.js";
 
 // Each agent keeps its colour whatever the filters show. The order is that of the palette,
 // whose neighbours stay apart for colour-blind readers too.
@@ -13,7 +14,6 @@ const NS = "http://www.w3.org/2000/svg";
 const pad = (n) => String(n).padStart(2, "0");
 const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const short = (n) => (n < 1e4 ? Math.round(n).toLocaleString() : new Intl.NumberFormat([], { notation: "compact", maximumFractionDigits: 1 }).format(n));
-const base = (p) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
 
 function svg(tag, attrs, ...kids) {
   const e = document.createElementNS(NS, tag);
@@ -22,14 +22,17 @@ function svg(tag, attrs, ...kids) {
   return e;
 }
 
-export function insights({ h, api, root, setProject, setAgent }) {
-  let metric = "output_tokens", data = null, run = 0, params = {};
+export function insights({ root, setProject, setAgent, open }) {
+  let metric = "output_tokens", data = null, before = null, run = 0, params = {};
   const tip = h("div", { id: "tip", hidden: true });
   document.body.append(tip);
   const body = h("div", { className: "in-body" });
-  const pick = h("select", { ariaLabel: "What to count" }, ...Object.entries(METRICS).map(([k, v]) => new Option(v, k)));
-  pick.onchange = () => { metric = pick.value; draw(); };
-  const back = h("button", { className: "in-back", ariaLabel: "Back to the list", textContent: "←" });
+  const pick = h("div", { className: "tabs", role: "group", ariaLabel: "What to count" }, Object.entries(METRICS).map(([k, v]) => {
+    const b = h("button", { ariaPressed: k === metric }, v);
+    b.onclick = () => { metric = k; [...pick.children].forEach((x) => (x.ariaPressed = x === b)); draw(); };
+    return b;
+  }));
+  const back = h("button", { className: "in-back quiet", ariaLabel: "Back to the list" }, icon("back"));
   const span = h("p", {});
   root.append(h("header", {}, back, h("div", { className: "heading" }, h("h1", {}, "Insights"), span), pick), body);
 
@@ -146,7 +149,7 @@ export function insights({ h, api, root, setProject, setAgent }) {
     const line = (r) => {
       const fill = h("i", {});
       fill.style.width = (100 * r.value) / max + "%";
-      const el = h(open && r.key ? "button" : "div", { className: "bar", title: r.key || r.name }, h("span", {}, r.icon || null, r.name), h("em", {}, fill), h("b", {}, short(r.value)));
+      const el = h(open && r.key ? "button" : "div", { className: "bar", title: typeof r.key === "string" ? r.key : "" }, h("span", {}, r.icon || null, r.name), h("em", {}, fill), h("b", {}, short(r.value)));
       if (open && r.key) el.onclick = () => open(r.key);
       hover(el, r.name, () => r.tip || [[r.value.toLocaleString(), ""]]);
       return el;
@@ -197,28 +200,54 @@ export function insights({ h, api, root, setProject, setAgent }) {
     return c;
   }
 
+  // The sessions with the most of the chosen measure.
+  function longest(top) {
+    const field = top[metric] ? metric : "output_tokens", { sessions, groups } = top[field];
+    const rows = sessions.map((s, i) => ({ key: s, name: titleOf(s), icon: agentIcon(s.agent), value: groups[i][field],
+      tip: [[groups[i].output_tokens.toLocaleString(), "output tokens"], [groups[i].prompts.toLocaleString(), "prompts"], [groups[i].tool_calls.toLocaleString(), "tool calls"],
+        ["", [s.cwd && base(s.cwd), s.machine, shortDate(s.started)].filter(Boolean).join(" · ")]] }));
+    const c = card("Largest sessions", `${METRICS[field]}. Click one to read it.`, rows.length ? bars(rows, open) : h("p", { className: "note" }, "Nothing recorded here."));
+    c.classList.add("wide");
+    return c;
+  }
+
+  // change compares a number with the same number in the period before.
+  function change(now, was) {
+    if (!before || !was) return null;
+    const p = Math.round((100 * (now - was)) / was);
+    return h("small", { title: `${was.toLocaleString()} in the ${before.name} before` }, p ? `${p > 0 ? "↑" : "↓"} ${p > 999 ? "10× or more" : Math.abs(p) + "%"}` : "no change");
+  }
+
+  // tiles are the totals, with their change since the period before once that is known.
+  function tiles() {
+    const all = data.groups[0][0] || {}, was = before?.all || {};
+    const input = (all.input_tokens || 0) + (all.cached_input_tokens || 0);
+    const tile = (name, value, title, k) => h("div", { className: "tile", title: title || "" }, h("span", {}, name), h("b", {}, value), k ? change(all[k] || 0, was[k]) : null);
+    return h("div", { className: "tiles" },
+        tile("Sessions", short(all.sessions || 0), "Sessions you started. The ones that agents start count in the numbers below, but not here.", "sessions"),
+        tile("Prompts", short(all.prompts || 0), "Messages you sent", "prompts"),
+        tile("Tool calls", short(all.tool_calls || 0), "", "tool_calls"),
+        tile("Output tokens", short(all.output_tokens || 0), "Each model call counts once. Cursor and some other agents do not record tokens.", "output_tokens"),
+        tile("Input from cache", input ? `${Math.round((100 * all.cached_input_tokens) / input)}%` : "–", `${input.toLocaleString()} input tokens in total`),
+        parseInt(params.since) ? h("p", { className: "than" }, before ? `Arrows compare with the ${before.name} before.` : "") : null);
+  }
+
   function draw() {
     if (!data) return;
     hide();
-    const [[all = {}], time, agents, models, projects, tools, when, machines] = data.groups;
-    const input = (all.input_tokens || 0) + (all.cached_input_tokens || 0);
-    const tile = (name, value, title) => h("div", { className: "tile", title: title || "" }, h("span", {}, name), h("b", {}, value));
-    body.replaceChildren(
-      h("div", { className: "tiles" },
-        tile("Sessions", short(all.sessions || 0), "Sessions you started. The ones that agents start count in the numbers below, but not here."),
-        tile("Prompts", short(all.prompts || 0), "Messages you sent"),
-        tile("Tool calls", short(all.tool_calls || 0)),
-        tile("Output tokens", short(all.output_tokens || 0), "Each model call counts once. Cursor and some other agents do not record tokens."),
-        tile("Input from cache", input ? `${Math.round((100 * all.cached_input_tokens) / input)}%` : "–", `${input.toLocaleString()} input tokens in total`)),
+    const [, time, agents, models, projects, tools, when, machines] = data.groups;
+    body.replaceChildren(...[
+      tiles(),
       overTime(time),
       h("div", { className: "pair" },
         ranked("Agents", agents, metric, (g) => ({ key: g.keys[0], name: agentName(g.keys[0]), icon: agentIcon(g.keys[0]) }), setAgent),
         ranked("Models", models, "output_tokens", (g) => ({ name: g.keys[0].replace(/^claude-/, "") })),
         ranked("Projects", projects, metric, (g) => ({ key: g.keys[0], name: g.keys[0] ? base(g.keys[0]) : "No folder" }), setProject),
-        ranked("Tools", tools, "tool_calls", (g) => ({ name: g.keys[0].replace(/^mcp__/, "").replaceAll("__", " · ") })),
+        ranked("Tools", tools, "tool_calls", (g) => ({ name: toolName(g.keys[0]) })),
+        longest(data.top),
         hours(when),
         machines.length > 1 ? ranked("Machines", machines, metric, (g) => ({ name: g.keys[0] })) : null,
-        ...(data.charts || []).map(own)));
+        ...(data.charts || []).map(own))].filter(Boolean));
   }
 
   return {
@@ -228,15 +257,23 @@ export function insights({ h, api, root, setProject, setAgent }) {
       params = p;
       const me = ++run;
       const u = unit(), q = new URLSearchParams(p);
-      for (const by of ["", (u === "hour" ? "day,hour" : u) + ",agent", "agent", "model", "project", "tool", "weekday,hour", "machine"]) q.append("by", by);
+      for (const by of ["", (u === "hour" ? "day,hour" : u) + ",agent", "agent", "model", "project", "tool", "weekday,hour", "machine", "session"]) q.append("by", by);
       body.classList.add("waiting");
       span.textContent = [p.agent && agentName(p.agent), p.machine, p.project && base(p.project),
         { "": "All time", "1d": "Last 24 hours" }[p.since] || `Last ${parseInt(p.since)} days`].filter(Boolean).join(" · ");
       try {
+        const n = parseInt(p.since), days = n === 1 ? "24 hours" : `${n} days`;
         const d = await api("metrics", q);
         if (me !== run) return;
         data = { ...d, charts };
+        before = null;
         draw();
+        if (!n) return;
+        body.classList.remove("waiting");
+        const old = await api("metrics", { ...p, since: `${2 * n}d`, until: `${n}d`, by: "" }).catch(() => null);
+        if (me !== run || !old) return;
+        before = { name: days, all: old.groups[0][0] };
+        body.querySelector(".tiles").replaceWith(tiles());
       } catch (err) {
         if (me === run) body.replaceChildren(h("p", { className: "note" }, err.message));
       } finally {

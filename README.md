@@ -197,6 +197,21 @@ agentlog sql "SELECT tool, count(*) FROM t WHERE month = '2026-03' GROUP BY 1 OR
 `agentlog ui` opens a page on this machine only. It lists and searches the sessions of every machine and shows
 conversations with their tool calls, models, context size and compactions. It also deletes sessions.
 
+![A session with its tool calls open: an edit is shown as a diff](docs/tools.png)
+
+- Tool calls fold into one line per group. Open one to see commands, output, and edits as diffs.
+- The outline lists your prompts in a long session, and find looks through all of it, tool calls too.
+- Filter by agent, project, machine and time. The address keeps your filters and your place, so reload and back work.
+
+| Key | |
+|---|---|
+| <kbd>/</kbd> | Search all sessions |
+| <kbd>↑</kbd> <kbd>↓</kbd> or <kbd>j</kbd> <kbd>k</kbd> | Move through sessions |
+| <kbd>n</kbd> <kbd>p</kbd> | Next and previous prompt |
+| <kbd>f</kbd> | Find in this session |
+| <kbd>t</kbd> | Show or hide all tool calls |
+| <kbd>⌫</kbd> | Delete the session |
+
 ![Search results with one hit open](docs/search.png)
 
 <details>
@@ -225,7 +240,8 @@ percentage.
 </picture>
 
 The *Insights* page of `agentlog ui` shows how you use your agents: over time, by agent, model, project, tool and machine, and
-by hour of the week. It follows the filters of the list, and a click on an agent or project narrows it further.
+by hour of the week. It compares the totals with the period before and lists the largest sessions. It follows the filters of
+the list, and a click on an agent or project narrows it further.
 
 `agentlog stats` gives the same numbers in the terminal, or as CSV and JSON for a spreadsheet or a script:
 

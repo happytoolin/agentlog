@@ -26,7 +26,10 @@ const sessions = [
     ["user", "People lose entries when they log a tide without signal. Can we save them on the phone and send them later?"],
     ["tool", "Grep", { pattern: "saveEntry", path: "src" }, "src/log/save.ts:14: export async function saveEntry(entry: Entry)\nsrc/log/form.tsx:52: await saveEntry(draft)"],
     ["assistant", "Yes. Every entry goes through `saveEntry`, so one queue there covers the whole app.\n\n1. Write the entry to IndexedDB first, with an ID made on the phone.\n2. Send it when there is signal, and retry with a growing delay.\n3. Let the server ignore an ID it already has, so a retry never makes a copy.\n\nI'll ask Codex to write the queue tests and Cursor to do the \"waiting to send\" badge while I change the server."],
-    ["tool", "Edit", { file_path: "src/log/save.ts" }, "The file has been updated."],
+    ["tool", "Read", { file_path: APP + "/src/log/save.ts" }, "1\texport async function saveEntry(entry: Entry) {\n2\t  await api.post(\"/entries\", entry);\n3\t}"],
+    ["tool", "Edit", { file_path: APP + "/src/log/save.ts", old_string: "export async function saveEntry(entry: Entry) {\n  await api.post(\"/entries\", entry);\n}",
+      new_string: "export async function saveEntry(entry: Entry) {\n  await queue.put({ ...entry, id: entry.id ?? crypto.randomUUID() });\n  void flush(); // sends now if there is signal\n}" }, "The file has been updated."],
+    ["tool", "Bash", { command: "npm test -- log queue", description: "Run the log and queue tests" }, "Test Files  9 passed (9)\n     Tests  54 passed (54)"],
     ["assistant", "The queue is in place:\n\n```ts\nexport async function saveEntry(entry: Entry) {\n  await queue.put({ ...entry, id: entry.id ?? crypto.randomUUID() });\n  void flush(); // sends now if there is signal\n}\n```\n\nAll 48 tests pass, and so do the 6 new ones for lost connections."],
     ["summary", "The user wants entries logged without signal to be saved on the phone and sent later. The queue in `src/log/save.ts` works and is tested. Next: decide what happens when two phones edit the same entry."],
     ["user", "What happens if the same entry is edited on two phones?"],
@@ -60,13 +63,13 @@ const sessions = [
     ["user", "Alert us when the tide feed stops."], ["assistant", "There is an alert now when no data came in for 20 minutes."]] },
 ];
 
-// Older sessions, for the charts: a few each day in the four weeks before, more on workdays.
+// Older sessions, for the charts: a few each day in the eight weeks before, more on workdays.
 let seed = 7;
 const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
 const some = (...weighted) => { let x = rnd() * weighted.reduce((a, [, w]) => a + w, 0); return weighted.find(([, w]) => (x -= w) < 0)[0]; };
 const TOOLS = { claude: [["Bash", 5], ["Read", 4], ["Edit", 3], ["Grep", 2]], codex: [["shell", 6], ["apply_patch", 2]] };
 const TASKS = ["Tidy the station list", "Speed up the map", "Update the packages", "Fix the unit switch", "Check the feed parser", "Clean up old migrations", "Write the release notes"];
-for (let day = 27; day > 2; day--) {
+for (let day = 57; day > 2; day--) {
   const date = new Date(+NOW - day * 864e5), weekend = [0, 6].includes(date.getDay());
   for (let n = weekend ? some([0, 2], [1, 1]) : 2 + Math.floor(rnd() * 4); n > 0; n--) {
     const agent = some(["claude", 10], ["codex", 6], ["pi", 3], ["opencode", 2], ["zcode", 1]);
@@ -204,24 +207,27 @@ try {
     });
     await page.goto(url);
     await page.getByRole("option", { name: /Add offline sync/ }).click();
-    await page.locator("#related summary").click();
     await page.locator(".msg").nth(3).waitFor();
     await page.mouse.move(900, 740);
     await page.screenshot({ path: join(docs, `ui-${colorScheme}.png`) });
     if (colorScheme === "light") {
+      const group = page.locator(".tools", { hasText: "Edit" }).first();
+      await group.locator(":scope > summary").click();
+      await group.locator(".call", { hasText: "save.ts" }).last().locator("summary").click();
+      await page.locator(".tools").nth(1).evaluate((e) => e.scrollIntoView({ block: "start" }));
+      await page.mouse.move(900, 740);
+      await page.screenshot({ path: join(docs, "tools.png") });
       await page.setViewportSize({ width: 1200, height: 480 });
       await page.fill("#q", "offline");
       await page.getByText("Best matches").waitFor();
       await page.getByRole("option", { name: /Test the offline queue/ }).click();
       await page.locator(".hit").waitFor();
-      await page.locator("#tools").check();
-      await page.locator("#messages details").first().waitFor();
       await page.mouse.move(900, 460);
       await page.screenshot({ path: join(docs, "search.png") });
     }
     // The server counts "last 30 days" from today, so ask it for the days before NOW instead.
-    await page.route(/since=30d/, (r) => r.continue({ url: r.request().url().replace("since=30d", "since=2026-02-10") }));
-    await page.setViewportSize({ width: 1200, height: 1010 });
+    await page.route(/since=[36]0d/, (r) => r.continue({ url: r.request().url().replace("since=30d", "since=2026-02-10").replace("since=60d", "since=2026-01-11").replace("until=30d", "until=2026-02-10") }));
+    await page.setViewportSize({ width: 1200, height: 1060 });
     await page.goto(url);
     await page.getByRole("button", { name: "Insights" }).click();
     await page.locator(".plot path").first().waitFor();

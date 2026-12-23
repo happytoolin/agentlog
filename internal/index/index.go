@@ -27,7 +27,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "9" // 9: tokens of every model call, Orca links
+const version = "10" // 10: thinking and tool calls apart from the messages that hold them
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -448,6 +448,7 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 		CASE WHEN agent = 'claude' AND type IN ('user', 'assistant') THEN (raw->'$.message.content')::VARCHAR
 			WHEN agent = 'codex' AND type = 'response_item/message' THEN (raw->'$.payload.content')::VARCHAR
 			WHEN agent = 'codex' AND type = 'response_item/reasoning' THEN to_json([raw->'$.payload.summary', raw->'$.payload.content'])::VARCHAR
+			WHEN agent IN ('pi', 'cursor', 'droid') AND type = 'message' AND role = 'assistant' THEN (raw->'$.message.content')::VARCHAR
 			WHEN agent = 'pi' AND type = 'compaction' THEN (raw->'$.summary')::VARCHAR END,
 		CASE WHEN type IN ('t3/thread', 'orca/worker') THEN CASE raw->>'$.relationship' WHEN 'subagent' THEN raw->>'$.parent.agent' END ELSE agent END,
 		CASE type WHEN 't3/thread' THEN raw->>'$.parent.session' WHEN 'orca/worker' THEN raw->>'$.parent.session'
@@ -520,7 +521,19 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 			&model, &used, &size, &call, &input, &cached, &output); err != nil {
 			return err
 		}
-		if content.Valid {
+		type item struct {
+			kind             int
+			role, tool, text string
+		}
+		var items []item
+		if content.Valid && role == "assistant" {
+			// One line can hold thinking, an answer and tool calls: index each on its own.
+			thinking, message, names, calls := extract.Split(gjson.Parse(content.String))
+			items = append(items, item{KindMessage, RoleThinking, "", thinking}, item{KindMessage, role, "", message})
+			for i, c := range calls {
+				items = append(items, item{KindTool, role, names[i], c})
+			}
+		} else if content.Valid {
 			// Claude and Codex messages: index only the content. Stored text can also hold
 			// strings from message metadata (usage tiers, turn ids, phases).
 			var parts []string
@@ -588,37 +601,45 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 		if kind == 0 {
 			continue
 		}
-		b := body(kind, text)
-		if b == "" {
-			continue
+		if items == nil {
+			if strings.HasSuffix(typ, "/reasoning") {
+				role = RoleThinking
+			}
+			items = []item{{kind, role, tool, text}}
 		}
-		h := hashText(b)
-		tid, ok := w.texts[h]
-		if !ok {
-			err := findText.QueryRow(h).Scan(&tid)
-			if err == sql.ErrNoRows {
-				res, err := insText.Exec(h, b)
-				if err != nil {
+		for _, it := range items {
+			b := body(it.kind, it.text)
+			if b == "" {
+				continue
+			}
+			h := hashText(b)
+			tid, ok := w.texts[h]
+			if !ok {
+				err := findText.QueryRow(h).Scan(&tid)
+				if err == sql.ErrNoRows {
+					res, err := insText.Exec(h, b)
+					if err != nil {
+						return err
+					}
+					tid, _ = res.LastInsertId()
+					if _, err := insFTS.Exec(tid, b); err != nil {
+						return err
+					}
+					w.nTexts++
+				} else if err != nil {
 					return err
 				}
-				tid, _ = res.LastInsertId()
-				if _, err := insFTS.Exec(tid, b); err != nil {
-					return err
+				if len(w.texts) >= maxTextCache {
+					// The UNIQUE(hash) lookup finds older texts; the cache only saves lookups.
+					clear(w.texts)
 				}
-				w.nTexts++
-			} else if err != nil {
+				w.texts[h] = tid
+			}
+			if _, err := insDoc.Exec(fid, tid, it.kind, sid, ts, it.role, it.tool, srcID, line, sub, modelID); err != nil {
 				return err
 			}
-			if len(w.texts) >= maxTextCache {
-				// The UNIQUE(hash) lookup finds older texts; the cache only saves lookups.
-				clear(w.texts)
-			}
-			w.texts[h] = tid
+			w.nDocs++
 		}
-		if _, err := insDoc.Exec(fid, tid, kind, sid, ts, role, tool, srcID, line, sub, modelID); err != nil {
-			return err
-		}
-		w.nDocs++
 	}
 	if err := rows.Err(); err != nil {
 		return err

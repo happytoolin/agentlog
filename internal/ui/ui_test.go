@@ -72,7 +72,7 @@ func (e *env) sync() {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	for _, f := range sources.Find([]sources.Root{{Machine: "m", Dir: e.home}}, []string{"claude", "codex"}, nil) {
+	for _, f := range sources.Find([]sources.Root{{Machine: "m", Dir: e.home}}, []string{"claude", "codex", "pi", "cursor"}, nil) {
 		if _, err := ingest.File(w, e.st, f, nil); err != nil {
 			e.t.Fatal(err)
 		}
@@ -390,5 +390,87 @@ func TestMetrics(t *testing.T) {
 		if got := line(i); got != want {
 			t.Errorf("grouping %d:\n got %s\nwant %s", i, got, want)
 		}
+	}
+}
+
+func TestToolCalls(t *testing.T) {
+	e := newEnv(t)
+	pi := func(sec int, msg string) {
+		e.write(".pi/agent/sessions/x/"+keep+".jsonl", fmt.Sprintf(`{"type":"message","id":"e%d","timestamp":"2026-01-02T03:04:%02dZ","message":%s}`+"\n", sec, sec, msg))
+	}
+	e.write(".pi/agent/sessions/x/"+keep+".jsonl", `{"type":"session","id":"`+keep+`","timestamp":"2026-01-02T03:04:00Z","cwd":"/w/app"}`+"\n")
+	pi(1, `{"role":"user","content":[{"type":"text","text":"why is it red"}]}`)
+	pi(2, `{"role":"assistant","content":[{"type":"text","text":"I will look."},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"make papaya"}},{"type":"toolCall","id":"c2","name":"read","arguments":{"path":"a.go"}}]}`)
+	pi(3, `{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"exit 2"}],"isError":true}`)
+	pi(4, `{"role":"toolResult","toolCallId":"c2","toolName":"read","content":[{"type":"text","text":"package a"}]}`)
+	pi(5, `{"role":"assistant","content":[{"type":"toolCall","id":"c3","name":"bash","arguments":{"command":"ls"}}]}`)
+	pi(6, `{"role":"assistant","content":[{"type":"text","text":"Fixed."}]}`)
+	pi(7, `{"role":"user","content":[{"type":"text","text":"thanks"}]}`)
+	e.sync()
+	e.serve()
+	at := "agent=pi&machine=m&session=" + keep
+	var p index.Page
+	e.get("/api/session?"+at, &p)
+	got := ""
+	for _, m := range p.Messages {
+		got += "[" + m.Role + " " + m.Text
+		if m.Tools != nil {
+			got += fmt.Sprint(" ", m.Tools.Events, m.Tools.Calls)
+		}
+		got += "]"
+	}
+	if want := "[user why is it red][assistant I will look. 5 [{bash 2} {read 1}]][assistant Fixed.][user thanks]"; got != want || p.Info.Messages != 4 || p.Lead != nil {
+		t.Errorf("messages:\n got %s (%d)\nwant %s", got, p.Info.Messages, want)
+	}
+	var paged index.Page
+	e.get("/api/session?limit=1&offset=1&"+at, &paged)
+	if len(paged.Messages) != 1 || paged.Messages[0].Tools == nil || paged.Messages[0].Tools.Events != 5 {
+		t.Errorf("a page that starts later: %+v", paged)
+	}
+	type event struct {
+		Calls []struct {
+			ID, Name string
+			Input    map[string]string
+			Output   *string
+			Failed   bool
+		}
+	}
+	var tools struct {
+		Events []event
+		More   bool
+	}
+	e.get("/api/tools?"+at+"&after="+url.QueryEscape(p.Messages[1].Ref), &tools)
+	got = ""
+	for _, ev := range tools.Events {
+		for _, c := range ev.Calls {
+			got += "[" + c.ID + " " + c.Name + c.Input["command"] + c.Input["path"]
+			if c.Output != nil {
+				got += " -> " + *c.Output
+			}
+			got += fmt.Sprint(" ", c.Failed, "]")
+		}
+	}
+	if want := "[c1 bashmake papaya false][c2 reada.go false][c1  -> exit 2 true][c2  -> package a false][c3 bashls false]"; got != want || tools.More {
+		t.Errorf("tools:\n got %s\nwant %s", got, want)
+	}
+	var marks struct{ Marks []index.Mark }
+	e.get("/api/outline?"+at, &marks)
+	if len(marks.Marks) != 2 || marks.Marks[0].Text != "why is it red" || marks.Marks[1].Text != "thanks" {
+		t.Errorf("outline = %+v", marks.Marks)
+	}
+	e.get("/api/find?text=PAPAYA&"+at, &marks)
+	if len(marks.Marks) != 1 || marks.Marks[0].Kind != "tool" || marks.Marks[0].After != p.Messages[1].Ref {
+		t.Errorf("find = %+v", marks.Marks)
+	}
+	var m struct {
+		Groups [][]index.Group
+		Top    map[string]struct{ Sessions []index.SessionInfo }
+	}
+	e.get("/api/metrics?by=tool&by=session", &m)
+	if len(m.Groups[0]) != 2 || m.Groups[0][0].ToolCalls != 2 || m.Groups[0][1].ToolCalls != 1 {
+		t.Errorf("tool calls = %+v", m.Groups[0])
+	}
+	if top := m.Top["tool_calls"].Sessions; len(top) != 1 || top[0].Session != keep || len(m.Top["output_tokens"].Sessions) != 0 {
+		t.Errorf("top = %+v", m.Top)
 	}
 }

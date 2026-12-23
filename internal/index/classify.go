@@ -13,6 +13,9 @@ const (
 	KindTool    = 3 // tool calls and tool output, cut to toolChars
 )
 
+// RoleThinking is the role of the agent's thinking. Its kind is KindMessage.
+const RoleThinking = "thinking"
+
 var kindNames = map[int]string{KindMessage: "message", KindSummary: "summary", KindTool: "tool"}
 
 const (
@@ -90,6 +93,8 @@ func classify(r row) int {
 		return 0
 	}
 	switch {
+	case r.agent == "cursor-ide" && r.tool != "": // it keeps a call as a message without text
+		return KindTool
 	case r.typ == "message/compaction", r.typ == "compaction": // OpenCode 2, pi
 		return KindSummary
 	case strings.HasSuffix(r.typ, "/tool"):

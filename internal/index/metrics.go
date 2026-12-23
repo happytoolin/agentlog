@@ -32,7 +32,7 @@ type Group struct {
 }
 
 // Dimensions are what Metrics can group by.
-var Dimensions = []string{"agent", "machine", "model", "project", "branch", "tool", "day", "week", "month", "weekday", "hour"}
+var Dimensions = []string{"agent", "machine", "model", "project", "branch", "tool", "day", "week", "month", "weekday", "hour", "session"}
 
 type fact struct {
 	sid, ts     int64
@@ -41,8 +41,8 @@ type fact struct {
 }
 
 type sesDims struct {
-	agent, machine, cwd, branch string
-	own                         bool // the user started it
+	agent, machine, cwd, branch, id string
+	own                             bool // the user started it
 }
 
 var modelDate = regexp.MustCompile(`-20\d{6}$`)
@@ -55,7 +55,7 @@ func modelName(m string) string {
 
 // key is the value of a dimension, or "" if the fact has none.
 func (f *fact) key(dim string, s *sesDims) string {
-	if f.ts == 0 && slices.Contains(Dimensions[6:], dim) {
+	if f.ts == 0 && slices.Contains(Dimensions[6:11], dim) {
 		return "" // Cursor writes no times
 	}
 	at := func() time.Time { return time.UnixMilli(f.ts) }
@@ -68,6 +68,8 @@ func (f *fact) key(dim string, s *sesDims) string {
 		return s.cwd
 	case "branch":
 		return s.branch
+	case "session":
+		return s.id
 	case "model":
 		return f.model
 	case "tool":
@@ -116,7 +118,7 @@ func (r *Reader) Metrics(ctx context.Context, f store.Filter, by [][]string) ([]
 	w += " AND " + hidden
 
 	sessions := map[int64]*sesDims{}
-	rows, err := db.QueryContext(ctx, `SELECT s.id, s.agent, s.machine, coalesce(s.cwd, ''), coalesce(s.branch, ''), s.sub = 0 AND NOT `+isHelperSQL+` FROM ses s`)
+	rows, err := db.QueryContext(ctx, `SELECT s.id, s.agent, s.machine, coalesce(s.cwd, ''), coalesce(s.branch, ''), s.session, s.sub = 0 AND NOT `+isHelperSQL+` FROM ses s`)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +126,7 @@ func (r *Reader) Metrics(ctx context.Context, f store.Filter, by [][]string) ([]
 	for rows.Next() {
 		var id int64
 		s := &sesDims{}
-		if err := rows.Scan(&id, &s.agent, &s.machine, &s.cwd, &s.branch, &s.own); err != nil {
+		if err := rows.Scan(&id, &s.agent, &s.machine, &s.cwd, &s.branch, &s.id, &s.own); err != nil {
 			return nil, err
 		}
 		sessions[id] = s
@@ -178,10 +180,10 @@ func (r *Reader) Metrics(ctx context.Context, f store.Filter, by [][]string) ([]
 			WHERE d.input + d.cached + d.output > 0 AND NOT (d.running AND s.exact) AND ` + w + ` GROUP BY d.call`,
 		`SELECT min(d.ts), d.sid, '', '', s.sub = 0 AND NOT ` + isHelperSQL + `, 0, 0, 0, 0, 0
 			FROM docs d JOIN ses s ON s.id = d.sid WHERE d.kind = 1 AND d.role = 'user' AND d.sub = 0 AND ` + w + ` GROUP BY d.ts, d.text_id, CASE d.ts WHEN 0 THEN d.id END`,
-		// The transcripts of Cursor and Droid have calls inside messages, and no output lines.
+		// pi names the tool on its output too.
 		`SELECT min(d.ts), d.sid, coalesce(m.name, ''), d.tool, 0, 1, 0, 0, 0, 0
 			FROM docs d JOIN ses s ON s.id = d.sid LEFT JOIN models m ON m.id = d.model
-			WHERE d.tool <> '' AND (d.kind = 3 OR s.agent IN ('cursor', 'droid')) AND ` + w + ` GROUP BY d.ts, d.text_id, d.tool, CASE d.ts WHEN 0 THEN d.id END`,
+			WHERE d.tool <> '' AND d.kind = 3 AND d.role NOT IN ('toolResult', 'tool') AND ` + w + ` GROUP BY d.ts, d.text_id, d.tool, CASE d.ts WHEN 0 THEN d.id END`,
 	}
 	errs := make([]error, len(queries))
 	for i, q := range queries {

@@ -84,7 +84,7 @@ type contextIn struct {
 }
 
 type statsIn struct {
-	By []string `json:"by,omitempty" jsonschema:"group by any of: agent, machine, model, project, branch, tool, day, week, month, weekday (1 is Monday), hour"`
+	By []string `json:"by,omitempty" jsonschema:"group by any of: agent, machine, model, project, branch, tool, day, week, month, weekday (1 is Monday), hour, session"`
 	store.Filter
 }
 

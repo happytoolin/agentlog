@@ -154,15 +154,18 @@ func TestOpenCode2(t *testing.T) {
 	}
 	r := index.NewReader(config.StateDir(), c.StoreDir())
 	defer r.Close()
-	p, err := r.Read(context.Background(), "opencode", "m", "ses_1", "", 0, 50, true)
+	p, err := r.Read(context.Background(), "opencode", "m", "ses_1", "", 0, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := p.Info.Title + ":"
 	for _, m := range p.Messages {
 		got += " " + m.Kind
+		if m.Tools != nil {
+			got += fmt.Sprintf("+%d", m.Tools.Events)
+		}
 	}
-	same(t, "conversation", got, "Old: message message message tool tool message summary")
+	same(t, "conversation", got, "Old: message message message+2 message summary")
 }
 
 func TestT3Links(t *testing.T) {

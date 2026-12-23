@@ -307,9 +307,8 @@ func (r *Reader) Deleted(ctx context.Context) ([]SessionInfo, error) {
 // Message is one event of a conversation in the UI.
 type Message struct {
 	TS   int64  `json:"ts"`
-	Kind string `json:"kind"` // message, summary, tool
-	Role string `json:"role"`
-	Tool string `json:"tool,omitempty"`
+	Kind string `json:"kind"` // message or summary
+	Role string `json:"role"` // user, assistant or thinking
 	Ref  string `json:"ref"`
 	Text string `json:"text"`
 	Cut  bool   `json:"cut,omitempty"` // the index holds only the first part
@@ -318,6 +317,15 @@ type Message struct {
 	// Of a summary: the tokens in the context before and after the compaction.
 	Before int64 `json:"before,omitempty"`
 	After  int64 `json:"after,omitempty"`
+	// The tool calls between this message and the next one.
+	Tools *Tools `json:"tools,omitempty"`
+}
+
+// Tools counts the tool calls between two messages. Calls is empty when only outputs are
+// stored there.
+type Tools struct {
+	Events int     `json:"events"` // calls and outputs
+	Calls  []Facet `json:"calls"`  // most used first
 }
 
 // Page is a part of a conversation.
@@ -329,11 +337,13 @@ type Page struct {
 	Models   []string    `json:"models,omitempty"` // every model of the session, last used first
 	Used     int64       `json:"used,omitempty"`   // tokens in the context after the last model call
 	Size     int64       `json:"size,omitempty"`   // the size of the context, if the agent recorded it
+	Lead     *Tools      `json:"lead,omitempty"`   // tool calls before the first message
 }
 
 // Read returns a page of a session, deleted or not. With at (a ref), the page holds that event
-// and offset is ignored. Subagent events inside a main session are left out.
-func (r *Reader) Read(ctx context.Context, agent, machine, session, at string, offset, limit int, tools bool) (*Page, error) {
+// and offset is ignored. Tool calls are only counted: ToolCalls returns them. Subagent events
+// inside a main session are left out.
+func (r *Reader) Read(ctx context.Context, agent, machine, session, at string, offset, limit int) (*Page, error) {
 	db, err := r.conn()
 	if err != nil {
 		return nil, err
@@ -351,10 +361,7 @@ func (r *Reader) Read(ctx context.Context, agent, machine, session, at string, o
 		agent, machine, session).Scan(&sid, &sub); err != nil {
 		return nil, err
 	}
-	w := "d.sid = ? AND d.sub <= ?"
-	if !tools {
-		w += " AND d.kind IN (1, 2)"
-	}
+	const w = "d.sid = ? AND d.sub <= ? AND d.kind IN (1, 2)"
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM docs d WHERE `+w, sid, sub).Scan(&p.Total); err != nil {
 		return nil, err
 	}
@@ -371,17 +378,16 @@ func (r *Reader) Read(ctx context.Context, agent, machine, session, at string, o
 		}
 	}
 	p.Offset = offset
-	es, err := r.events(ctx, db, `SELECT `+eventCols+` WHERE `+w+` ORDER BY d.ts, d.src, d.line LIMIT ? OFFSET ?`, sid, sub, limit, offset)
+	es, err := r.events(ctx, db, `SELECT `+eventCols+` WHERE `+w+` ORDER BY d.ts, d.src, d.line, d.id LIMIT ? OFFSET ?`, sid, sub, limit, offset)
 	if err != nil {
 		return nil, err
 	}
 	for _, e := range es {
-		full := messageChars
-		if e.kind == KindTool {
-			full = toolChars
-		}
-		p.Messages = append(p.Messages, Message{TS: e.ts, Kind: kindNames[e.kind], Role: e.role, Tool: e.tool,
-			Ref: ref(e.source, e.line), Text: e.body, Cut: len(e.body) >= full-4})
+		p.Messages = append(p.Messages, Message{TS: e.ts, Kind: kindNames[e.kind], Role: e.role,
+			Ref: ref(e.source, e.line), Text: e.body, Cut: len(e.body) >= messageChars-4})
+	}
+	if err := addTools(ctx, db, p, sid, sub); err != nil {
+		return nil, err
 	}
 	if r.hasUsage() {
 		err = addUsage(ctx, db, p, w, sid, sub, limit)
@@ -408,7 +414,7 @@ func addUsage(ctx context.Context, db *sql.DB, p *Page, w string, sid, sub int64
 		return err
 	}
 	rows, err = db.QueryContext(ctx, `SELECT coalesce(m.name, ''), d.ts, d.src, d.line FROM docs d LEFT JOIN models m ON m.id = d.model
-		WHERE `+w+` ORDER BY d.ts, d.src, d.line LIMIT ? OFFSET ?`, sid, sub, limit, p.Offset)
+		WHERE `+w+` ORDER BY d.ts, d.src, d.line, d.id LIMIT ? OFFSET ?`, sid, sub, limit, p.Offset)
 	if err != nil {
 		return err
 	}
@@ -464,7 +470,7 @@ func (r *Reader) Facets(ctx context.Context) (map[string][]Facet, error) {
 	out := map[string][]Facet{}
 	for _, c := range []string{"agent", "machine", "cwd"} {
 		rows, err := db.QueryContext(ctx, `SELECT s.`+c+`, count(*) n FROM ses s WHERE s.events > 0 AND s.sub = 0 AND s.`+c+` <> '' AND `+
-			hidden+` GROUP BY 1 ORDER BY n DESC LIMIT 300`)
+			hidden+` GROUP BY 1 ORDER BY n DESC LIMIT 5000`)
 		if err != nil {
 			return nil, err
 		}

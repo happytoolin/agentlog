@@ -24,7 +24,7 @@ func (c Ctx) Str(k string) string {
 }
 
 // skipKeys hold ids, metadata or binary blobs, not searchable text.
-var skipKeys = set("type", "id", "uuid", "parentUuid", "parentId", "role", "model", "signature", "encrypted_content",
+var skipKeys = set("type", "id", "uuid", "parentUuid", "parentId", "role", "model", "signature", "thinkingSignature", "encrypted_content",
 	"call_id", "tool_use_id", "toolCallId", "stop_reason", "stopReason", "status", "media_type",
 	"mimeType", "data", "image_url", "base_instructions", "timestamp", "requestId", "sessionId",
 	"cwd", "gitBranch", "version", "userType", "entrypoint", "provider", "api", "responseId",

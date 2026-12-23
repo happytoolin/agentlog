@@ -16,6 +16,7 @@ import (
 
 	"github.com/spa5k/agentlog/internal/config"
 	"github.com/spa5k/agentlog/internal/deletions"
+	"github.com/spa5k/agentlog/internal/extract"
 	"github.com/spa5k/agentlog/internal/index"
 	"github.com/spa5k/agentlog/internal/store"
 )
@@ -84,6 +85,9 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/meta", s.api(s.meta))
 	mux.HandleFunc("GET /api/sessions", s.api(s.sessions))
 	mux.HandleFunc("GET /api/session", s.api(s.session))
+	mux.HandleFunc("GET /api/outline", s.api(s.outline))
+	mux.HandleFunc("GET /api/find", s.api(s.find))
+	mux.HandleFunc("GET /api/tools", s.api(s.tools))
 	mux.HandleFunc("GET /api/related", s.api(s.related))
 	mux.HandleFunc("GET /api/metrics", s.api(s.metrics))
 	mux.HandleFunc("GET /api/chart", s.api(s.chart))
@@ -176,7 +180,79 @@ func (s *server) sessions(r *http.Request) (any, error) {
 func (s *server) session(r *http.Request) (any, error) {
 	q := r.URL.Query()
 	return s.idx.Read(r.Context(), q.Get("agent"), q.Get("machine"), q.Get("session"), q.Get("at"),
-		intParam(r, "offset", 0, 1<<30), intParam(r, "limit", 100, 500), q.Get("tools") != "")
+		intParam(r, "offset", 0, 1<<30), intParam(r, "limit", 100, 500))
+}
+
+func (s *server) outline(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	m, err := s.idx.Outline(r.Context(), q.Get("agent"), q.Get("machine"), q.Get("session"))
+	return map[string]any{"marks": m}, err
+}
+
+func (s *server) find(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	m, err := s.idx.Find(r.Context(), q.Get("agent"), q.Get("machine"), q.Get("session"), q.Get("text"))
+	return map[string]any{"marks": m}, err
+}
+
+// toolEvent is one stored line with tool calls, for the page.
+type toolEvent struct {
+	Ref   string         `json:"ref"`
+	TS    int64          `json:"ts"`
+	Calls []extract.Call `json:"calls"`
+}
+
+// maxOutput is how much of a tool's output or input the page gets.
+const maxOutput = 200_000
+
+// tools returns the tool calls after a message. The index knows which lines they are on;
+// the calls themselves come from the original lines in the store.
+func (s *server) tools(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	agent, machine, session := q.Get("agent"), q.Get("machine"), q.Get("session")
+	es, more, err := s.idx.ToolEvents(r.Context(), agent, machine, session, q.Get("after"), intParam(r, "offset", 0, 1<<30), intParam(r, "limit", 100, 200))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]toolEvent, 0, len(es))
+	if len(es) == 0 {
+		return map[string]any{"events": out, "more": false}, nil
+	}
+	st, err := store.OpenAll(s.Root) // deleted sessions can be read until they are gone
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	res, err := st.Select(r.Context(), fmt.Sprintf("SELECT source, line_no, raw FROM t_raw WHERE agent = %s AND machine = %s AND session_id = %s AND %s",
+		store.Quote(agent), store.Quote(machine), store.Quote(session), index.Lines(es)), len(es)*2, 20_000_000)
+	if err != nil {
+		return nil, err
+	}
+	raw := map[string]string{}
+	for _, row := range res.Rows {
+		if text, ok := row[2].(string); ok {
+			raw[fmt.Sprint(row[0], "#", row[1])] = text
+		}
+	}
+	for _, e := range es {
+		ref := fmt.Sprint(e.Source, "#", e.Line)
+		calls := extract.Calls(agent, raw[ref])
+		if len(calls) == 0 { // unknown form: show the text of the index
+			text := e.Text
+			calls = []extract.Call{{Name: e.Tool, Output: &text}}
+		}
+		for i := range calls {
+			if o := calls[i].Output; o != nil && len(*o) > maxOutput {
+				text := strings.ToValidUTF8((*o)[:maxOutput], "") + fmt.Sprintf("\n… %d more characters", len(*o)-maxOutput)
+				calls[i].Output = &text
+			}
+			if len(calls[i].Input) > maxOutput {
+				calls[i].Input, _ = json.Marshal(strings.ToValidUTF8(string(calls[i].Input[:maxOutput]), "") + "…")
+			}
+		}
+		out = append(out, toolEvent{Ref: ref, TS: e.TS, Calls: calls})
+	}
+	return map[string]any{"events": out, "more": more}, nil
 }
 
 func (s *server) related(r *http.Request) (any, error) {
@@ -195,8 +271,31 @@ func (s *server) metrics(r *http.Request) (any, error) {
 		}
 		by = append(by, strings.Split(b, ","))
 	}
-	out, err := s.idx.Metrics(r.Context(), store.Filter{Agent: q.Get("agent"), Machine: q.Get("machine"), Project: q.Get("project"), Since: q.Get("since")}, by)
-	return map[string]any{"groups": out}, err
+	out, err := s.idx.Metrics(r.Context(), store.Filter{Agent: q.Get("agent"), Machine: q.Get("machine"), Project: q.Get("project"), Since: q.Get("since"), Until: q.Get("until")}, by)
+	if err != nil {
+		return nil, err
+	}
+	res := map[string]any{"groups": out}
+	for i, dims := range by {
+		if len(dims) != 1 || dims[0] != "session" {
+			continue
+		}
+		// Thousands of sessions: send only the top ones, by each measure.
+		top := map[string]any{}
+		for name, measure := range map[string]func(*index.Group) int64{
+			"output_tokens": func(g *index.Group) int64 { return g.Output },
+			"prompts":       func(g *index.Group) int64 { return g.Prompts },
+			"tool_calls":    func(g *index.Group) int64 { return g.ToolCalls },
+		} {
+			infos, groups, err := s.idx.Top(r.Context(), out[i], measure, 10)
+			if err != nil {
+				return nil, err
+			}
+			top[name] = map[string]any{"sessions": infos, "groups": groups}
+		}
+		res["top"], out[i] = top, []*index.Group{}
+	}
+	return res, nil
 }
 
 // chart runs one of the user's own charts from the config.

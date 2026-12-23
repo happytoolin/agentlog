@@ -51,10 +51,11 @@ words from the summary if you do not know the session id.
 
 ```sh
 agentlog stats --by day,model --since 30d [--agent codex] [--project tidepool] [--csv]
+agentlog stats --by session --since 7d        # totals for each session
 ```
 
 Group by any of: agent, machine, model, project, branch, tool, day, week, month,
-weekday, hour. Each model call counts once. For charts, point the user to the
+weekday, hour, session. Each model call counts once. For charts, point the user to the
 Insights page of `agentlog ui`. Cursor and goose record no tokens.
 
 When the user wants to improve how they work with agents, start here: compare

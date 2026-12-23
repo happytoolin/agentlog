@@ -86,6 +86,7 @@ For token counts use `agentlog stats`: agents repeat the tokens of one model cal
 `sync` keeps a local SQLite FTS5 index in the state folder (`index.db`). It is built from the Parquet store, never synced,
 and can be deleted or rebuilt at any time (`agentlog index --rebuild`). It stores:
 - what the user and agents said, with injected blocks such as system reminders and command output removed;
+- the agents' thinking, where they record it, apart from their answers;
 - compaction summaries;
 - the model of each reply, and the tokens in the context after each model call;
 - the first 1,500 characters of each tool call and its output.
