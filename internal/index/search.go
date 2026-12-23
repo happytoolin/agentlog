@@ -480,6 +480,20 @@ func (r *Reader) ResolveSession(ctx context.Context, id string) (string, error) 
 	return r.resolveSession(ctx, db, id)
 }
 
+// Messages counts the indexed messages of a session that is not deleted.
+func (r *Reader) Messages(ctx context.Context, session string) (n int64, err error) {
+	db, err := r.conn()
+	if err != nil {
+		return 0, err
+	}
+	hidden, err := r.hiddenSQL(ctx, db)
+	if err != nil {
+		return 0, err
+	}
+	err = db.QueryRowContext(ctx, `SELECT coalesce(max(s.events), 0) FROM ses s WHERE s.session = ? AND `+hidden, session).Scan(&n)
+	return n, err
+}
+
 // Sessions lists sessions newest first. With a query, only sessions with a matching event
 // are listed, best match first.
 func (r *Reader) Sessions(ctx context.Context, query string, f store.Filter, limit int, tools bool) (*store.Result, error) {

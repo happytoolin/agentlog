@@ -26,7 +26,7 @@ import (
 	"github.com/spa5k/agentlog/internal/sources"
 	"github.com/spa5k/agentlog/internal/state"
 	"github.com/spa5k/agentlog/internal/store"
-	"github.com/spa5k/agentlog/skills"
+	"github.com/spa5k/agentlog/plugin/skills"
 )
 
 var version = "dev"
@@ -59,6 +59,7 @@ Query:
   agentlog context <id> <ref>         the messages around a search hit (ref from search)
   agentlog sql "<select>"             run read-only DuckDB SQL over view t (t_raw adds the raw line)
   agentlog mcp                        MCP server on stdio for agents
+  agentlog hook                       for the hooks of the agentlog plugin (reads the event on stdin)
 
   agentlog sources                    list live sources and importers
   agentlog version
@@ -123,6 +124,8 @@ func main() {
 		err = cmdSQL(ctx, args)
 	case "mcp":
 		err = withConfig(func(c *config.Config) error { return mcpserver.Serve(ctx, c.StoreDir(), config.StateDir(), version) })
+	case "hook":
+		cmdHook(ctx)
 	case "ui":
 		err = cmdUI(ctx, args)
 	case "schedule":
@@ -162,6 +165,37 @@ func locked(fn func() error) error {
 	}
 	defer l.Release()
 	return fn()
+}
+
+// syncLocked runs a sync. When another run is active, it leaves a note and returns, and the
+// active sync goes again, so the lines written since it started are not left waiting.
+func syncLocked(fn func() error) error {
+	again := filepath.Join(config.StateDir(), "sync.again")
+	l, err := state.Acquire(config.StateDir())
+	if errors.Is(err, state.ErrLocked) {
+		if err := os.WriteFile(again, nil, 0o600); err != nil {
+			return err
+		}
+		// The active run may have looked for the note just before it was written.
+		l, err = state.Acquire(config.StateDir())
+		if errors.Is(err, state.ErrLocked) {
+			fmt.Fprintln(os.Stderr, "agentlog: another run is active; it will sync again")
+			return nil
+		}
+	}
+	for err == nil {
+		os.Remove(again)
+		err = fn()
+		l.Release()
+		if _, e := os.Stat(again); err != nil || e != nil {
+			return err
+		}
+		l, err = state.Acquire(config.StateDir())
+	}
+	if errors.Is(err, state.ErrLocked) {
+		return nil // a newer run took over
+	}
+	return err
 }
 
 func logf(quiet bool) func(string, ...any) {
@@ -260,7 +294,7 @@ func cmdSync(ctx context.Context, args []string) error {
 	quiet := fs.Bool("quiet", false, "print only when something changed (for the scheduled job)")
 	fs.Parse(args)
 	return withConfig(func(c *config.Config) error {
-		return locked(func() error {
+		return syncLocked(func() error {
 			var errs []error
 			// First learn which sessions were deleted, here or on another machine, so that
 			// ingest does not store them again.

@@ -1,0 +1,25 @@
+{
+  "name": "agentlog",
+  "description": "Search every past agent session of all your machines, and get back what compaction removed",
+  "author": {
+    "name": "spa5k"
+  },
+  "homepage": "https://github.com/spa5k/agentlog",
+  "repository": "https://github.com/spa5k/agentlog",
+  "license": "MIT",
+  "keywords": [
+    "memory",
+    "history",
+    "search",
+    "context",
+    "backup"
+  ],
+  "version": "0.1.0",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "agentlog",
+    "shortDescription": "Search every past agent session of all your machines, and get back what compaction removed",
+    "category": "Productivity"
+  }
+}

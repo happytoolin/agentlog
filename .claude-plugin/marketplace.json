@@ -1,0 +1,14 @@
+{
+  "name": "agentlog",
+  "owner": {
+    "name": "spa5k"
+  },
+  "plugins": [
+    {
+      "name": "agentlog",
+      "source": "./plugin",
+      "description": "Search every past agent session of all your machines, and get back what compaction removed"
+    }
+  ],
+  "description": "agentlog: back up and search every AI coding agent session"
+}

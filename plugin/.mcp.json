@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agentlog": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "PATH=\"$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/go/bin\" exec agentlog mcp"
+      ]
+    }
+  }
+}

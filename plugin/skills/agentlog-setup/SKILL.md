@@ -71,25 +71,37 @@ agentlog init --machine <id> --sources detected --interval 1h \
 `init` tests the bucket (list and write) when S3 is on. If it fails, fix the
 endpoint, bucket or key permissions and run `init` again with the same flags.
 
-## 6. First sync, schedule, skill
+## 6. First sync, schedule
 
 ```sh
 agentlog sync              # the first run reads everything; it can take minutes
 agentlog schedule install  # launchd (macOS), systemd timer or cron (Linux), Task Scheduler (Windows)
-agentlog install-skill     # the agentlog skill for Claude Code, Codex, pi, ...
 ```
 
 If `detect` found one-time imports, ask whether to run them:
 `agentlog import` (all) or `agentlog import cursor-ide opencode`. Imports skip
 anything already stored, so they are safe to run again.
 
-## 7. MCP (optional)
+## 7. Connect the agents
 
-For agents that use MCP tools, add the server:
-- Claude Code: `claude mcp add --scope user agentlog -- agentlog mcp`
-- Codex: add to `~/.codex/config.toml`:
-  `[mcp_servers.agentlog]` with `command = "agentlog"` and `args = ["mcp"]`
-- Others: a stdio server with command `agentlog mcp`.
+For Claude Code, Codex and Factory Droid, install the plugin. It holds the MCP
+server, the skills, and hooks that sync after a turn and tell the agent where its
+earlier messages are after a compaction:
+
+```sh
+claude plugin marketplace add spa5k/agentlog && claude plugin install agentlog@agentlog
+codex plugin marketplace add spa5k/agentlog && codex plugin add agentlog@agentlog
+droid plugin marketplace add https://github.com/spa5k/agentlog && droid plugin install agentlog@agentlog
+```
+
+- Tell the user to open `/hooks` in Codex once and approve the hooks. Do not
+  approve them for the user or bypass the approval.
+- If the MCP server or the skills were added separately before, offer to remove
+  those copies, or they appear twice.
+
+For other agents, add the skills to their own folder, such as
+`agentlog install-skill --dirs ~/.pi/agent/skills`, and a stdio MCP server with
+command `agentlog mcp`.
 
 ## 8. Confirm
 

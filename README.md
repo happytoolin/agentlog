@@ -97,11 +97,36 @@ for sandbox traces that you copy back from Daytona, E2B or containers.
 
 ## Use it from agents
 
-MCP server (stdio):
+### Plugin for Claude Code, Codex and Factory Droid
+
+One plugin holds the MCP server, the skills and the hooks. Install the `agentlog` binary first, then:
 
 ```sh
-claude mcp add --scope user agentlog -- agentlog mcp
-codex mcp add agentlog -- agentlog mcp
+claude plugin marketplace add spa5k/agentlog && claude plugin install agentlog@agentlog
+codex plugin marketplace add spa5k/agentlog && codex plugin add agentlog@agentlog
+droid plugin marketplace add https://github.com/spa5k/agentlog && droid plugin install agentlog@agentlog
+```
+
+In Codex, open `/hooks` once and approve the hooks; it skips them until you do. If you registered the MCP server or ran
+`agentlog install-skill` before, remove those copies, or the tools and skills appear twice.
+
+The hooks start a sync in the background and never hold up the agent:
+
+| When | What happens |
+|---|---|
+| A turn ends | Sync, if the last one from a hook was 15 minutes ago or more |
+| The session ends | Sync, if the last one from a hook was a minute ago or more |
+| Before a compaction | Sync |
+| After a compaction | The agent gets a short note: its earlier messages are still in agentlog, under this session id, and how to look them up |
+
+The hooks need `sh`; on Windows that is Git Bash. Keep the scheduled sync: it covers the other agents and anything a hook missed.
+
+### Other agents
+
+`agentlog install-skill` adds the skills, and the MCP server runs on stdio:
+
+```sh
+agentlog mcp    # for Claude Code without the plugin: claude mcp add --scope user agentlog -- agentlog mcp
 ```
 
 Tools:

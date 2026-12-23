@@ -40,6 +40,13 @@ agentlog session <session-id> [--offset 0] [--limit 100]       # the whole conve
 - `session` shows messages only, without repeats. Add `--tools` for tool events,
   or `--all` for every stored event with its full text.
 
+## After a compaction
+
+When this conversation was compacted and the summary misses a detail, look it up in
+the session itself before you guess or ask again: `agentlog search <words> --session
+<session-id> [--tools]`, then `context` with the ref. Search `--since 1d` with
+words from the summary if you do not know the session id.
+
 ## Anything else: SQL
 
 ```sh
