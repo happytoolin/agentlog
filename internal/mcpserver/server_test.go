@@ -14,7 +14,8 @@ import (
 
 func client(t *testing.T, root, dir string, o Options) *mcp.ClientSession {
 	t.Helper()
-	s := New(root, dir, "test", o)
+	s, cleanup := New(root, dir, "test", o)
+	t.Cleanup(cleanup)
 	c := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "test"}, nil)
 	a, b := mcp.NewInMemoryTransports()
 	ss, err := s.Connect(t.Context(), a, nil)
