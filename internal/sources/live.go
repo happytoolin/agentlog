@@ -19,20 +19,35 @@ type Live struct {
 	Name  string
 	Desc  string
 	Globs []string // relative to a home folder; ** matches any depth
+	DB    string   // or a database, relative to a home folder (see ingest.Databases)
 }
 
 // LiveSources are all incremental sources agentlog knows.
 var LiveSources = []Live{
-	{"claude", "Claude Code sessions and subagents", []string{".claude/projects/**/*.jsonl"}},
-	{"codex", "Codex CLI/app sessions (also archived .zst)", []string{".codex/sessions/**/*.jsonl", ".codex/sessions/**/*.zst", ".codex/archived_sessions/*.jsonl", ".codex/archived_sessions/*.zst"}},
-	{"cursor", "Cursor agent transcripts", []string{".cursor/projects/*/agent-transcripts/**/*.jsonl"}},
-	{"pi", "pi coding agent sessions", []string{".pi/agent/sessions/**/*.jsonl"}},
-	{"droid", "Factory droid sessions", []string{".factory/sessions/**/*.jsonl"}},
+	{"claude", "Claude Code sessions and subagents", []string{".claude/projects/**/*.jsonl"}, ""},
+	{"codex", "Codex CLI/app sessions (also archived .zst)", []string{".codex/sessions/**/*.jsonl", ".codex/sessions/**/*.zst", ".codex/archived_sessions/*.jsonl", ".codex/archived_sessions/*.zst"}, ""},
+	{"cursor", "Cursor agent transcripts", []string{".cursor/projects/*/agent-transcripts/**/*.jsonl"}, ""},
+	{"pi", "pi coding agent sessions", []string{".pi/agent/sessions/**/*.jsonl"}, ""},
+	{"droid", "Factory droid sessions", []string{".factory/sessions/**/*.jsonl"}, ""},
 	{"copilot", "VS Code Copilot chat sessions", []string{
 		"Library/Application Support/Code/User/workspaceStorage/*/chatSessions/*.jsonl",
 		"Library/Application Support/Code/User/globalStorage/emptyWindowChatSessions/*.jsonl",
 		".config/Code/User/workspaceStorage/*/chatSessions/*.jsonl",
-		"AppData/Roaming/Code/User/workspaceStorage/*/chatSessions/*.jsonl"}},
+		"AppData/Roaming/Code/User/workspaceStorage/*/chatSessions/*.jsonl"}, ""},
+	{"opencode", "OpenCode sessions (database, versions 1 and 2)", nil, opencodeRel},
+	{"zcode", "Z Code sessions (database)", nil, zcodeRel},
+	{"t3", "T3 Code: which session started which (their messages come from the sources above)", nil, t3Rel},
+}
+
+// Detect says what a database source holds under home, or "" if nothing.
+func (l Live) Detect(home string) string {
+	if l.Name == "t3" {
+		return detectT3(home)
+	}
+	if im, ok := ImporterByName(l.Name); ok {
+		return im.Detect(home)
+	}
+	return ""
 }
 
 func LiveByName(name string) (Live, bool) {

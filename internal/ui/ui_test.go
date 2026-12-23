@@ -62,7 +62,7 @@ func (e *env) codex(id, parent string) {
 	}
 	e.write(".codex/sessions/2026/01/02/rollout-2026-01-02T03-04-05-"+id+".jsonl",
 		`{"timestamp":"2026-01-02T03:04:05Z","type":"session_meta","payload":`+meta+"}\n"+
-			`{"timestamp":"2026-01-02T03:04:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"codex question"}]}}`+"\n")
+			`{"timestamp":"2026-01-02T03:04:06Z","type":"response_item","payload":{"type":"message","role":"user","phase":"commentary","content":[{"type":"input_text","text":"codex question"}],"internal_chat_message_metadata_passthrough":{"kind":"user.text"}}}`+"\n")
 }
 
 func (e *env) sync() {
@@ -87,8 +87,7 @@ func (e *env) sync() {
 }
 
 func (e *env) serve() {
-	s := newServer(Options{Root: e.root, StateDir: e.state, Machine: "m",
-		Children: func(ctx context.Context) (map[string][]string, error) { return CodexChildren(ctx, e.root) }})
+	s := newServer(Options{Root: e.root, StateDir: e.state, Machine: "m"})
 	e.srv = httptest.NewServer(s.handler())
 	e.t.Cleanup(func() { e.srv.Close(); s.idx.Close() })
 }
@@ -227,8 +226,27 @@ func TestDeleteTakesCodexSubagents(t *testing.T) {
 	e.codex(cg, cc)
 	e.sync()
 	e.serve()
-	if got := e.post("/api/delete", `{"sessions":[{"agent":"codex","session":"`+cp+`"}]}`); !strings.Contains(got, `"subagents":2`) {
+	if got := e.list(""); strings.Contains(got, cc) || !strings.Contains(got, cp) {
+		t.Fatalf("list = %s, want the parent without its helpers", got)
+	}
+	if got := e.list("helpers=1"); !strings.Contains(got, cc) || !strings.Contains(got, cg) {
+		t.Fatalf("list with helpers = %s", got)
+	}
+	var p index.Page
+	e.get("/api/session?agent=codex&machine=m&session="+cp, &p)
+	if len(p.Messages) != 1 || p.Messages[0].Text != "codex question" {
+		t.Fatalf("codex message = %+v", p.Messages)
+	}
+	var rel struct{ Parent, Helpers []index.SessionInfo }
+	e.get("/api/related?agent=codex&session="+cc, &rel)
+	if len(rel.Parent) != 1 || rel.Parent[0].Session != cp || len(rel.Helpers) != 1 || rel.Helpers[0].Session != cg {
+		t.Fatalf("related = %+v", rel)
+	}
+	if got := e.post("/api/delete", `{"sessions":[{"agent":"codex","session":"`+cp+`"}]}`); !strings.Contains(got, `"helpers":2`) {
 		t.Fatalf("delete = %s", got)
+	}
+	if got := e.list("deleted=1"); got != cp {
+		t.Fatalf("recently deleted = %s, want only the parent", got)
 	}
 	if n := e.count(false, "agent='codex'"); n != 0 {
 		t.Fatalf("%d codex rows still visible", n)

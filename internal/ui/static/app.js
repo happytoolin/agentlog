@@ -1,3 +1,5 @@
+import { agentIcon, agentName } from "./icons.js";
+
 const $ = (id) => document.getElementById(id);
 const PAGE = 100;
 
@@ -9,7 +11,7 @@ function h(tag, props = {}, ...kids) {
 }
 
 const state = {
-  rows: [], total: 0, deleted: false, project: "", open: null, picked: new Set(), anchor: -1,
+  rows: [], total: 0, helpers: false, deleted: false, project: "", open: null, picked: new Set(), anchor: -1,
   listRun: 0, readRun: 0, from: 0, to: 0, count: 0, hit: "", busy: false,
 };
 const keyOf = (s) => `${s.agent}|${s.machine}|${s.session}`;
@@ -57,7 +59,7 @@ async function loadList(more = false) {
   const q = $("q").value.trim();
   const params = state.deleted ? { deleted: 1 } : {
     q, agent: $("agent").value, machine: $("machine").value, since: $("since").value, project: state.project,
-    offset: more ? state.rows.length : 0, limit: PAGE,
+    offset: more ? state.rows.length : 0, limit: PAGE, ...(state.helpers ? { helpers: 1 } : {}),
   };
   let data;
   try {
@@ -72,12 +74,21 @@ async function loadList(more = false) {
   if (run !== state.listRun) return; // a newer search is running
   state.rows = more ? state.rows.concat(data.sessions) : data.sessions;
   state.total = data.total;
+  if (!more) drawHelperToggle(data.helpers || 0);
   if (!more) {
     state.picked.clear();
     $("list").scrollTop = 0;
   }
   drawList();
 }
+
+// Sessions that another session started are listed under it, not on their own.
+function drawHelperToggle(n) {
+  const b = $("helpers");
+  b.hidden = state.deleted || !!$("q").value.trim() || !(n || state.helpers);
+  b.textContent = state.helpers ? "Hide helper sessions" : `Show ${plural(n, "helper session")}`;
+}
+$("helpers").onclick = () => { state.helpers = !state.helpers; loadList(); };
 
 function drawList() {
   const list = $("list"), top = list.scrollTop, searching = !state.deleted && $("q").value.trim();
@@ -100,11 +111,12 @@ function drawList() {
 
 function row(s, i, dated) {
   const left = state.deleted ? Math.max(1, Math.ceil((s.purge - Date.now()) / 864e5)) : 0;
-  const info = [s.agent, s.machine, state.deleted ? `${plural(left, "day")} left` : plural(s.messages, "message"), s.cwd && base(s.cwd)];
+  const info = [s.cwd && base(s.cwd), s.machine, state.deleted ? `${plural(left, "day")} left` : plural(s.messages, "message"),
+    s.helpers ? plural(s.helpers, "helper") : ""];
   const box = h("input", { type: "checkbox", checked: state.picked.has(keyOf(s)), ariaLabel: "Select " + titleOf(s), tabIndex: -1 });
   box.onclick = (e) => { e.stopPropagation(); pick(i, box.checked, e.shiftKey); };
-  const el = h("div", { className: "row" + (state.open && keyOf(state.open) === keyOf(s) ? " open" : ""), title: titleOf(s) },
-    h("span", { className: "name" }, titleOf(s)),
+  const el = h("div", { className: "row" + (state.open && keyOf(state.open) === keyOf(s) ? " open" : ""), title: titleOf(s) }, agentIcon(s.agent),
+    h("span", { className: "name" }, s.helper ? h("span", { className: "helper", title: "Started by another session" }, "↳ ") : null, titleOf(s)),
     h("time", {}, dated ? shortDate(s.ended) : s.ended ? clock(s.ended) : ""),
     s.snippet ? h("span", { className: "snip" }, ...marked(s.snippet)) : null,
     h("span", { className: "info" }, info.filter(Boolean).join(" · ")), box);
@@ -158,7 +170,7 @@ async function remove(rows) {
   state.busy = true;
   try {
     const r = await api("delete", null, { sessions: keys(rows), now: forever });
-    const sub = r.subagents ? ` and ${plural(r.subagents, "subagent session")}` : "";
+    const sub = r.helpers ? ` and ${plural(r.helpers, "helper session")}` : "";
     toast(`${forever ? "Deleted for good:" : "Deleted"} ${plural(rows.length, "session")}${sub}`, forever ? null : () => restore(rows));
     dropRows(rows);
   } catch (err) {
@@ -189,6 +201,7 @@ function dropRows(rows) {
   state.total -= rows.length;
   state.picked.clear();
   state.anchor = -1;
+  if (rows.some((s) => s.helpers)) loadList(); // its helpers went too
   if (state.open && gone.has(keyOf(state.open))) {
     if (next && innerWidth > 800) openSession(next);
     else closeSession();
@@ -241,12 +254,37 @@ function openSession(s) {
     sub.push(h("button", { className: "link", title: `Show only ${s.cwd}`, onclick: () => setProject(s.cwd) }, base(s.cwd)));
   }
   const when = s.started ? `${dayName(s.started)} ${clock(s.started)}` : "";
-  sub.push([s.cwd ? "" : null, s.branch, s.agent, s.machine, when].filter((x) => x != null).filter((x, i) => x || i === 0).join(" · "));
+  sub.push([s.cwd ? "" : null, s.branch, agentName(s.agent), s.machine, when].filter((x) => x != null).filter((x, i) => x || i === 0).join(" · "));
   $("sub").replaceChildren(...sub);
+  $("logo").replaceChildren(agentIcon(s.agent));
   $("delete").textContent = state.deleted ? "Delete forever" : "Delete";
   $("restore").hidden = !state.deleted;
   $("resume").textContent = RESUME[s.agent] ? "Copy resume command" : "Copy ID";
   readAt();
+  loadRelated(s);
+}
+
+// loadRelated shows which session started this one, and the ones it started.
+async function loadRelated(s) {
+  const box = $("related");
+  box.replaceChildren();
+  box.hidden = true;
+  if (state.deleted || !(s.helper || s.helpers)) return;
+  let r;
+  try {
+    r = await api("related", { agent: s.agent, session: s.session });
+  } catch (err) {
+    return toast("Could not load the helper sessions: " + err.message);
+  }
+  if (state.open !== s) return;
+  const open = (x) => h("button", { className: "link", title: titleOf(x), onclick: () => openSession(x) }, titleOf(x));
+  if (r.parent.length) box.append(h("p", {}, "Started by ", agentIcon(r.parent[0].agent), open(r.parent[0])));
+  if (r.helpers.length) {
+    box.append(h("details", {}, h("summary", {}, h("b", {}, plural(r.helpers.length, "helper session"))),
+      h("ul", {}, ...r.helpers.map((x) => h("li", {}, agentIcon(x.agent), open(x),
+        h("span", {}, [agentName(x.agent), plural(x.messages, "message"), x.helpers ? plural(x.helpers, "helper") : "", x.started ? clock(x.started) : ""].filter(Boolean).join(" · ")))))));
+  }
+  box.hidden = !box.children.length;
 }
 
 function closeSession() {
@@ -316,12 +354,11 @@ async function fill() {
 }
 $("scroll").onscroll = fill;
 
-const ROLES = { user: "You", assistant: "Agent" };
 
 function message(m) {
   const hit = m.ref === state.hit;
   if (m.kind === "tool") {
-    const line = m.text.split("\n").find((l) => l.trim()) || "";
+    const line = m.text.split("\n").find((l) => l.trim() && l.trim() !== m.tool) || "";
     const name = m.tool || (m.role === "assistant" ? "Tool call" : "Output");
     const pre = h("pre", {}, ...highlight(m.text));
     return h("details", { className: hit ? "hit" : "", open: hit }, h("summary", {}, h("b", {}, name), line.slice(0, 200)), pre, whole(m, pre, true));
@@ -332,7 +369,7 @@ function message(m) {
   }
   const body = h("div", { className: "body" }, ...markdown(m.text));
   return h("section", { className: `msg ${m.role === "user" ? "user" : ""} ${hit ? "hit" : ""}` },
-    h("div", { className: "who" }, h("b", {}, ROLES[m.role] || "Agent"), m.ts ? h("time", { title: new Date(m.ts).toLocaleString() }, `${shortDate(m.ts)}, ${clock(m.ts)}`) : null),
+    h("div", { className: "who" }, ...(m.role === "user" ? [h("b", {}, "You")] : [agentIcon(state.open.agent), h("b", {}, agentName(state.open.agent))]), m.ts ? h("time", { title: new Date(m.ts).toLocaleString() }, `${shortDate(m.ts)}, ${clock(m.ts)}`) : null),
     body, whole(m, body));
 }
 
@@ -454,7 +491,7 @@ async function loadMeta() {
   const m = await api("meta");
   for (const [id, all] of [["agent", "All agents"], ["machine", "All machines"]]) {
     const el = $(id), was = el.value;
-    el.replaceChildren(new Option(all, ""), ...(m.facets[id] || []).map((f) => new Option(`${f.name} (${f.count})`, f.name)));
+    el.replaceChildren(new Option(all, ""), ...(m.facets[id] || []).map((f) => new Option(`${id === "agent" ? agentName(f.name) : f.name} (${f.count})`, f.name)));
     el.value = was;
     if (el.selectedIndex < 0) el.value = "";
   }

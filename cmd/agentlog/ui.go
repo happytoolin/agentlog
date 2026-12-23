@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -30,7 +29,7 @@ func cmdUI(ctx context.Context, args []string) error {
 			return fmt.Errorf("no search index yet: run `agentlog sync` or `agentlog index`")
 		}
 		return ui.Serve(ctx, ui.Options{Root: c.StoreDir(), StateDir: config.StateDir(), Machine: c.Machine,
-			Version: version, Port: *port, Children: childrenProcess, Ready: func(url string, running bool) {
+			Version: version, Port: *port, Ready: func(url string, running bool) {
 				if running {
 					fmt.Println("agentlog ui is already running:", url)
 				} else {
@@ -40,30 +39,6 @@ func cmdUI(ctx context.Context, args []string) error {
 					openBrowser(url)
 				}
 			}})
-	})
-}
-
-// childrenProcess runs ui.CodexChildren in a child process, so its memory is freed.
-func childrenProcess(ctx context.Context) (map[string][]string, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return nil, err
-	}
-	out, err := exec.CommandContext(ctx, exe, "codex-children").Output()
-	if err != nil {
-		return nil, err
-	}
-	var m map[string][]string
-	return m, json.Unmarshal(out, &m)
-}
-
-func cmdCodexChildren(ctx context.Context) error {
-	return withConfig(func(c *config.Config) error {
-		m, err := ui.CodexChildren(ctx, c.StoreDir())
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(os.Stdout).Encode(m)
 	})
 }
 

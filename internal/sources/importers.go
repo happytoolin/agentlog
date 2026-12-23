@@ -35,7 +35,8 @@ type Importer struct {
 var Importers = []Importer{
 	{"files", "Transcript files outside the live folders: other Codex homes (~/.codex-*), Factory, VS Code Copilot, and files restored into ~/.local/state/agentlog/restored", detectFiles, importFiles},
 	{"cursor-ide", "Cursor editor chats (state.vscdb)", detectCursorIDE, importCursorIDE},
-	{"opencode", "OpenCode sessions (opencode.db)", detectOpenCode, importOpenCode},
+	{"opencode", "OpenCode sessions (opencode.db)", detectOpenCode(opencodeRel), importOpenCode("opencode", opencodeRel)},
+	{"zcode", "Z Code sessions", detectOpenCode(zcodeRel), importOpenCode("zcode", zcodeRel)},
 	{"goose", "goose sessions (sessions.db)", detectGoose, importGoose},
 	{"codex-db", "Codex threads that exist only in thread_history (their rollout files are gone)", detectCodexDB, importCodexDB},
 	{"tracedecay", "TraceDecay's copy of sessions whose transcript files are gone", detectTraceDecay, importTraceDecay},
@@ -320,89 +321,6 @@ func importCursorIDE(home string, _ map[string]bool, yield func(Event) error) er
 		row := trace.Row{Agent: "cursor-ide", SessionID: parts[1], Source: filepath.ToSlash(rel) + "#" + key, LineNo: n,
 			Raw: `{"key":` + mustJSON(key) + `,"value":` + raw + `}`, TS: ts, Type: "bubble/" + mode, Role: role,
 			Model: v.Get("modelInfo.modelName").String(), Tool: tf.Get("name").String(), Text: strings.Join(texts, "\n")}
-		n++
-		return yield(Event{Row: row})
-	})
-}
-
-// ---------------------------------------------------------------- OpenCode
-
-const opencodeRel = ".local/share/opencode/opencode.db"
-
-func detectOpenCode(home string) string {
-	db, err := openDB(filepath.Join(home, opencodeRel))
-	if err != nil {
-		return ""
-	}
-	defer db.Close()
-	if !tables(db)["message"] {
-		return ""
-	}
-	var n int
-	db.QueryRow("select count(*) from session").Scan(&n)
-	if n == 0 {
-		return ""
-	}
-	return fmt.Sprintf("%d sessions", n)
-}
-
-func importOpenCode(home string, _ map[string]bool, yield func(Event) error) error {
-	db, err := openDB(filepath.Join(home, opencodeRel))
-	if err != nil {
-		return nil
-	}
-	defer db.Close()
-	t := tables(db)
-	if !t["session"] || !t["message"] || !t["part"] {
-		return nil
-	}
-	dirs := map[string]string{}
-	rowMaps(db, "select id, directory from session", nil, func(m map[string]any) error {
-		dirs[s(m["id"])] = s(m["directory"])
-		return nil
-	})
-	msgs := map[string]gjson.Result{}
-	var n int64
-	err = rowMaps(db, "select * from message order by session_id, time_created, id", nil, func(m map[string]any) error {
-		d := gjson.Parse(s(m["data"]))
-		msgs[s(m["id"])] = d
-		rec := map[string]any{"table": "message"}
-		for k, v := range m {
-			rec[k] = v
-		}
-		rec["data"] = parsedJSON(m["data"])
-		model := d.Get("model.modelID").String()
-		if model == "" {
-			model = d.Get("modelID").String()
-		}
-		row := trace.Row{Agent: "opencode", SessionID: s(m["session_id"]), Source: opencodeRel + "#message", LineNo: n,
-			Raw: mustJSON(rec), TS: extract.TS(gjson.Parse(s(m["time_created"]))), Type: "message", Role: d.Get("role").String(),
-			Model: model, Cwd: dirs[s(m["session_id"])], InputTokens: extract.Int(d.Get("tokens.input")),
-			OutputTokens: extract.Int(d.Get("tokens.output")), CacheReadTokens: extract.Int(d.Get("tokens.cache.read"))}
-		n++
-		return yield(Event{Row: row})
-	})
-	if err != nil {
-		return err
-	}
-	return rowMaps(db, "select * from part order by session_id, time_created, id", nil, func(m map[string]any) error {
-		d := gjson.Parse(s(m["data"]))
-		msg := msgs[s(m["message_id"])]
-		rec := map[string]any{"table": "part"}
-		for k, v := range m {
-			rec[k] = v
-		}
-		rec["data"] = parsedJSON(m["data"])
-		var texts []string
-		for _, part := range []gjson.Result{d.Get("text"), d.Get("state.input"), d.Get("state.output")} {
-			if part.Exists() && part.Type != gjson.Null {
-				extract.CollectText(part, &texts, 0)
-			}
-		}
-		row := trace.Row{Agent: "opencode", SessionID: s(m["session_id"]), Source: opencodeRel + "#part", LineNo: n,
-			Raw: mustJSON(rec), TS: extract.TS(gjson.Parse(s(m["time_created"]))), Type: "part/" + d.Get("type").String(),
-			Role: msg.Get("role").String(), Model: msg.Get("model.modelID").String(), Tool: d.Get("tool").String(),
-			Cwd: dirs[s(m["session_id"])], Text: strings.Join(texts, "\n")}
 		n++
 		return yield(Event{Row: row})
 	})

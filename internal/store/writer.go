@@ -54,6 +54,8 @@ func NewWriter(root, runID string) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Two runs in the same second must not write the same file name.
+	runID += fmt.Sprintf("-%06d", time.Now().Nanosecond()/1000)
 	w := &Writer{root: root, runID: runID, db: db, sizes: map[Partition]int{}, purged: del.Due(time.Now())}
 	ctx := context.Background()
 	if w.conn, err = db.Conn(ctx); err != nil {

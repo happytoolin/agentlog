@@ -27,6 +27,7 @@ type Reader struct {
 	fi    os.FileInfo
 	del   deletions.Set
 	stamp string
+	links bool // the index has the links table (built by an older version: no)
 }
 
 // NewReader returns a reader for the index in stateDir over the store at root. The index
@@ -93,7 +94,8 @@ func (r *Reader) conn() (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.db, r.fi = db, fi
+	r.db, r.fi, r.links = db, fi, false
+	db.QueryRow("SELECT count(*) FROM sqlite_master WHERE name = 'links'").Scan(&r.links)
 	return db, nil
 }
 
@@ -496,24 +498,24 @@ func (r *Reader) Sessions(ctx context.Context, query string, f store.Filter, lim
 	}
 	w += " AND " + hidden
 	rows, err := db.QueryContext(ctx, fmt.Sprintf(`SELECT agent, machine, session, coalesce(started, 0), coalesce(ended, 0), coalesce(events, 0),
-		coalesce(cwd,''), coalesce(branch,''), coalesce(title,''), coalesce(first_prompt,'') FROM ses s WHERE events > 0 AND %s
-		ORDER BY ended DESC LIMIT ?`, w), append(args, limit+1)...)
+		coalesce(cwd,''), coalesce(branch,''), coalesce(title,''), coalesce(first_prompt,''), %s FROM ses s WHERE events > 0 AND %s
+		ORDER BY ended DESC LIMIT ?`, r.parentSQL(), w), append(args, limit+1)...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	res := &store.Result{Columns: []string{"agent", "machine", "session_id", "started", "ended", "messages", "cwd", "branch", "title", "first_prompt"}, Rows: [][]any{}}
+	res := &store.Result{Columns: []string{"agent", "machine", "session_id", "started", "ended", "messages", "cwd", "branch", "title", "first_prompt", "started_by"}, Rows: [][]any{}}
 	for rows.Next() {
-		var agent, machine, sess, cwd, branch, title, first string
+		var agent, machine, sess, cwd, branch, title, first, parent string
 		var started, ended, events int64
-		if err := rows.Scan(&agent, &machine, &sess, &started, &ended, &events, &cwd, &branch, &title, &first); err != nil {
+		if err := rows.Scan(&agent, &machine, &sess, &started, &ended, &events, &cwd, &branch, &title, &first, &parent); err != nil {
 			return nil, err
 		}
 		if len(res.Rows) == limit {
 			res.Truncated = true
 			break
 		}
-		res.Rows = append(res.Rows, []any{agent, machine, sess, fmtTS(started), fmtTS(ended), events, cwd, branch, title, oneLine(first, 160)})
+		res.Rows = append(res.Rows, []any{agent, machine, sess, fmtTS(started), fmtTS(ended), events, cwd, branch, title, oneLine(first, 160), parent})
 	}
 	return res, rows.Err()
 }
@@ -675,6 +677,7 @@ func (r *Reader) Session(ctx context.Context, session string, offset, limit, max
 	if title != "" {
 		res.Note += ": " + title
 	}
+	res.Note += r.familyNote(ctx, db, session)
 	if more {
 		res.Note += fmt.Sprintf("; next page: offset %d", offset+limit)
 	}

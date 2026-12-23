@@ -42,6 +42,10 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 	haveRaw := map[uint64]struct{}{}
 	have := map[string]bool{}
 	g := store.Glob(root, c.Machine)
+	// These databases are the only source of their agent: compare with its rows only.
+	if len(names) == 1 && (names[0] == "opencode" || names[0] == "zcode" || names[0] == "goose") {
+		g = strings.Replace(g, "agent=*", "agent="+names[0], 1)
+	}
 	if store.HasFiles(g) {
 		db, err := sql.Open("duckdb", "")
 		if err != nil {
@@ -58,6 +62,22 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 			var v uint64
 			fmt.Sscanf(h, "%016x", &v)
 			haveRaw[v] = struct{}{}
+		}
+		rows.Close()
+		rows, err = db.Query(fmt.Sprintf(`SELECT DISTINCT raw->>'$.table', raw->>'$.id', raw->>'$.time_updated'
+			FROM read_parquet(%s) WHERE agent IN ('opencode', 'zcode') AND (type = 'message' OR starts_with(type, 'part/'))`, store.Quote(g)))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var table, id, updated sql.NullString
+			rows.Scan(&table, &id, &updated)
+			if id.String != "" {
+				have[sources.RowKey(table.String, id.String, updated.String)] = true
+				if table.String == "message" {
+					have[sources.MessageKey(id.String)] = true
+				}
+			}
 		}
 		rows.Close()
 		rows, err = db.Query(fmt.Sprintf("SELECT DISTINCT session_id, source FROM read_parquet(%s)", store.Quote(g)))

@@ -26,7 +26,9 @@ var titleTypes = map[string]int{
 	"ai-title":                      2,
 	"session_info":                  2, // pi
 	"event_msg/thread_name_updated": 2, // Codex
+	"db/session":                    2, // OpenCode, Z Code
 	"agent-name":                    1,
+	"t3/thread":                     1, // T3 Code
 }
 
 // row is the part of a stored event the index needs.
@@ -87,6 +89,8 @@ func classify(r row) int {
 		return 0
 	}
 	switch {
+	case r.typ == "message/compaction": // OpenCode 2
+		return KindSummary
 	case strings.HasSuffix(r.typ, "/tool"):
 		return KindTool
 	case r.role == "user" || r.role == "assistant":

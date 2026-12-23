@@ -2,6 +2,8 @@ package index
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -25,18 +27,131 @@ type SessionInfo struct {
 	Snippet  string `json:"snippet,omitempty"` // best match of a search, «» around the words
 	Ref      string `json:"ref,omitempty"`     // where that match is
 	Hits     int    `json:"hits,omitempty"`
-	Purge    int64  `json:"purge,omitempty"` // deleted: when it is removed for good
+	Purge    int64  `json:"purge,omitempty"`   // deleted: when it is removed for good
+	Helpers  int    `json:"helpers,omitempty"` // sessions this one started
+	Helper   bool   `json:"helper,omitempty"`  // started by another session
 }
 
 const infoCols = `s.agent, s.machine, s.session, coalesce(s.title, ''), coalesce(s.first_prompt, ''), coalesce(s.cwd, ''),
 	coalesce(s.branch, ''), coalesce(s.started, 0), coalesce(s.ended, 0), coalesce(s.events, 0)`
+
+// isHelperSQL holds for a session (alias s) that another stored session started.
+const isHelperSQL = `EXISTS (SELECT 1 FROM links l JOIN ses p ON p.session = l.parent AND p.agent = l.parent_agent
+	WHERE l.sid = s.id AND p.id <> s.id AND p.events > 0)`
+
+func (r *Reader) hasLinks() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.links
+}
+
+// parentSQL is the id of the session that started s, or an empty string.
+func (r *Reader) parentSQL() string {
+	if !r.hasLinks() {
+		return "''"
+	}
+	return "coalesce((SELECT l.parent FROM links l WHERE l.sid = s.id LIMIT 1), '')"
+}
+
+// Related returns the session that started the given one (at most one) and the sessions
+// it started itself.
+func (r *Reader) Related(ctx context.Context, agent, session string) (parent, helpers []SessionInfo, err error) {
+	db, err := r.conn()
+	if err != nil || !r.hasLinks() {
+		return []SessionInfo{}, []SessionInfo{}, err
+	}
+	hidden, err := r.hiddenSQL(ctx, db)
+	if err != nil {
+		return nil, nil, err
+	}
+	hidden = "s.events > 0 AND " + hidden
+	parent, err = r.infos(ctx, hidden+` AND EXISTS (SELECT 1 FROM links l JOIN ses c ON c.id = l.sid
+		WHERE l.parent = s.session AND l.parent_agent = s.agent AND c.agent = ? AND c.session = ? AND c.id <> s.id)`, "LIMIT 1", agent, session)
+	if err != nil {
+		return nil, nil, err
+	}
+	helpers, err = r.infos(ctx, hidden+` AND s.id IN (SELECT sid FROM links WHERE parent_agent = ? AND parent = ?) AND NOT (s.agent = ? AND s.session = ?)`,
+		"ORDER BY s.started, s.id LIMIT 500", agent, session, agent, session)
+	return parent, helpers, err
+}
+
+// Descendants returns the sessions that the given ones started, and those these started,
+// and so on. Deleted sessions are included.
+func (r *Reader) Descendants(ctx context.Context, keys []deletions.Key) ([]deletions.Key, error) {
+	db, err := r.conn()
+	if err != nil {
+		return nil, err
+	}
+	if !r.hasLinks() {
+		return nil, fmt.Errorf("the search index is from an older version: run `agentlog sync` first")
+	}
+	b, err := json.Marshal(keys)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `WITH RECURSIVE d(agent, session) AS (
+		SELECT value->>'agent', value->>'session' FROM json_each(?)
+		UNION SELECT s.agent, s.session FROM d JOIN links l ON l.parent = d.session AND l.parent_agent = d.agent JOIN ses s ON s.id = l.sid
+	) SELECT agent, session FROM d`, string(b))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	given := map[deletions.Key]bool{}
+	for _, k := range keys {
+		given[k] = true
+	}
+	var out []deletions.Key
+	for rows.Next() {
+		var k deletions.Key
+		if err := rows.Scan(&k.Agent, &k.Session); err != nil {
+			return nil, err
+		}
+		if !given[k] {
+			out = append(out, k)
+		}
+	}
+	return out, rows.Err()
+}
+
+// familyNote tells an agent which sessions belong to this one.
+func (r *Reader) familyNote(ctx context.Context, db *sql.DB, session string) string {
+	var agent string
+	if db.QueryRowContext(ctx, "SELECT agent FROM ses WHERE session = ? LIMIT 1", session).Scan(&agent) != nil {
+		return ""
+	}
+	parent, helpers, err := r.Related(ctx, agent, session)
+	if err != nil {
+		return ""
+	}
+	note := ""
+	if len(parent) > 0 {
+		note += "; started by session " + parent[0].Session + " (" + parent[0].Agent + ")"
+	}
+	if len(helpers) > 0 {
+		var ids []string
+		for _, h := range helpers[:min(len(helpers), 10)] {
+			ids = append(ids, h.Session+" ("+h.Agent+")")
+		}
+		note += fmt.Sprintf("; it started %d sessions: %s", len(helpers), strings.Join(ids, ", "))
+		if len(helpers) > len(ids) {
+			note += ", …"
+		}
+	}
+	return note
+}
 
 func (r *Reader) infos(ctx context.Context, where, tail string, args ...any) ([]SessionInfo, error) {
 	db, err := r.conn()
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT `+infoCols+` FROM ses s WHERE `+where+` `+tail, args...)
+	family := "0, false"
+	if r.hasLinks() {
+		family = `(SELECT count(DISTINCT c.id) FROM links l JOIN ses c ON c.id = l.sid
+			WHERE l.parent = s.session AND l.parent_agent = s.agent AND c.events > 0 AND c.id <> s.id), ` + isHelperSQL
+	}
+	rows, err := db.QueryContext(ctx, `SELECT `+infoCols+`, `+family+` FROM ses s WHERE `+where+` `+tail, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +159,7 @@ func (r *Reader) infos(ctx context.Context, where, tail string, args ...any) ([]
 	out := []SessionInfo{}
 	for rows.Next() {
 		var i SessionInfo
-		if err := rows.Scan(&i.Agent, &i.Machine, &i.Session, &i.Title, &i.Prompt, &i.Cwd, &i.Branch, &i.Started, &i.Ended, &i.Messages); err != nil {
+		if err := rows.Scan(&i.Agent, &i.Machine, &i.Session, &i.Title, &i.Prompt, &i.Cwd, &i.Branch, &i.Started, &i.Ended, &i.Messages, &i.Helpers, &i.Helper); err != nil {
 			return nil, err
 		}
 		i.Prompt = oneLine(i.Prompt, 200)
@@ -55,31 +170,49 @@ func (r *Reader) infos(ctx context.Context, where, tail string, args ...any) ([]
 
 // Browse lists sessions, newest first, and how many there are. With a query it lists the
 // sessions whose title or id matches, then those with a matching message, best first.
-func (r *Reader) Browse(ctx context.Context, query string, f store.Filter, offset, limit int) ([]SessionInfo, int, error) {
+// Without a query, sessions that another session started are left out unless
+// f.Subagents is set; the last result is how many.
+func (r *Reader) Browse(ctx context.Context, query string, f store.Filter, offset, limit int) ([]SessionInfo, int, int, error) {
 	db, err := r.conn()
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	w, args, err := filterSQL(f, true)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	hidden, err := r.hiddenSQL(ctx, db)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	w += " AND s.events > 0 AND " + hidden
 	query = strings.TrimSpace(query)
 	if query == "" {
-		var total int
+		var total, helpers int
 		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM ses s WHERE `+w, args...).Scan(&total); err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
+		}
+		if !f.Subagents && r.hasLinks() {
+			all := f
+			all.Subagents = true
+			aw, aargs, err := filterSQL(all, true)
+			if err != nil {
+				return nil, 0, 0, err
+			}
+			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM ses s WHERE s.events > 0 AND `+hidden+` AND `+aw, aargs...).Scan(&helpers); err != nil {
+				return nil, 0, 0, err
+			}
+			w += " AND NOT " + isHelperSQL
+			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM ses s WHERE `+w, args...).Scan(&total); err != nil {
+				return nil, 0, 0, err
+			}
+			helpers -= total
 		}
 		out, err := r.infos(ctx, w, `ORDER BY s.ended DESC, s.id LIMIT ? OFFSET ?`, append(args, limit, offset)...)
-		return out, total, err
+		return out, total, helpers, err
 	}
 	if offset > 0 { // a search is one page: the best matches
-		return []SessionInfo{}, 0, nil
+		return []SessionInfo{}, 0, 0, nil
 	}
 	tw, targs := w, append([]any{}, args...)
 	var words []string
@@ -94,7 +227,7 @@ func (r *Reader) Browse(ctx context.Context, query string, f store.Filter, offse
 	out, err := r.infos(ctx, tw+` AND ((`+match+`) OR s.session = ? OR (length(?) >= 6 AND s.session LIKE ? ESCAPE '\'))`,
 		`ORDER BY s.ended DESC LIMIT ?`, append(targs, query, query, likeEscape(query)+"%", limit)...)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	seen := map[string]int{}
 	for i, s := range out {
@@ -102,7 +235,7 @@ func (r *Reader) Browse(ctx context.Context, query string, f store.Filter, offse
 	}
 	res, err := r.Search(ctx, query, f, Options{Limit: limit, Snippet: 20, PerSession: 1})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	for _, row := range res.Rows {
 		agent, machine, session := row[1].(string), row[2].(string), row[3].(string)
@@ -110,7 +243,7 @@ func (r *Reader) Browse(ctx context.Context, query string, f store.Filter, offse
 		if !ok {
 			one, err := r.infos(ctx, "s.agent = ? AND s.machine = ? AND s.session = ?", "", agent, machine, session)
 			if err != nil {
-				return nil, 0, err
+				return nil, 0, 0, err
 			}
 			if len(one) == 0 || len(out) >= limit {
 				continue
@@ -120,7 +253,7 @@ func (r *Reader) Browse(ctx context.Context, query string, f store.Filter, offse
 		}
 		out[i].Hits, out[i].Ref, out[i].Snippet = row[5].(int), row[7].(string), row[8].(string)
 	}
-	return out, len(out), nil
+	return out, len(out), 0, nil
 }
 
 func likeEscape(s string) string {
@@ -148,7 +281,12 @@ func (r *Reader) Deleted(ctx context.Context) ([]SessionInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, err := r.infos(ctx, "s.events > 0 AND s.id IN ("+ids+")", "ORDER BY s.ended DESC")
+	where := "s.events > 0 AND s.id IN (" + ids + ")"
+	if r.hasLinks() { // helpers go with the session that started them
+		where += ` AND NOT EXISTS (SELECT 1 FROM links l JOIN ses p ON p.session = l.parent AND p.agent = l.parent_agent
+			WHERE l.sid = s.id AND p.id <> s.id AND p.events > 0 AND p.id IN (` + ids + `))`
+	}
+	out, err := r.infos(ctx, where, "ORDER BY s.ended DESC")
 	for i, s := range out {
 		out[i].Purge = keep[deletions.Key{Agent: s.Agent, Session: s.Session}].Purge.UnixMilli()
 	}

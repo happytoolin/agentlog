@@ -123,8 +123,6 @@ func main() {
 		err = cmdSQL(ctx, args)
 	case "mcp":
 		err = withConfig(func(c *config.Config) error { return mcpserver.Serve(ctx, c.StoreDir(), config.StateDir(), version) })
-	case "codex-children": // used by ui
-		err = cmdCodexChildren(ctx)
 	case "ui":
 		err = cmdUI(ctx, args)
 	case "schedule":
@@ -181,6 +179,14 @@ func doIngest(c *config.Config, quiet bool) error {
 	}
 	if !quiet || r.Rows > 0 {
 		fmt.Printf("%s ingest: %d new rows from %d files in %s\n", stamp(), r.Rows, r.Files, r.Took.Round(time.Millisecond))
+	}
+	// A database that cannot be read must not stop the backup of the transcript files.
+	n, err := ingest.Databases(c)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s ingest: %v\n", stamp(), err)
+	}
+	if n > 0 {
+		fmt.Printf("%s ingest: %d new rows from databases\n", stamp(), n)
 	}
 	return nil
 }
@@ -328,9 +334,15 @@ func detect() []detected {
 		if len(files) > 0 {
 			d.Found = fmt.Sprintf("%d files, %d MB", len(files), size>>20)
 		}
+		if s.DB != "" {
+			d.Found = s.Detect(home)
+		}
 		out = append(out, d)
 	}
 	for _, im := range sources.Importers {
+		if _, live := sources.LiveByName(im.Name); live {
+			continue
+		}
 		out = append(out, detected{Name: im.Name, Kind: "import", Desc: im.Desc, Found: im.Detect(home)})
 	}
 	return out
@@ -369,7 +381,7 @@ func orNone(s string) string {
 func cmdSources() {
 	fmt.Println("Live sources:")
 	for _, s := range sources.LiveSources {
-		fmt.Printf("  %-11s %s\n              %s\n", s.Name, s.Desc, strings.Join(s.Globs, "\n              "))
+		fmt.Printf("  %-11s %s\n              %s\n", s.Name, s.Desc, strings.Join(append(s.Globs, s.DB), "\n              "))
 	}
 	fmt.Println("\nImporters:")
 	for _, im := range sources.Importers {
@@ -415,7 +427,7 @@ func cmdInit(ctx context.Context, args []string) error {
 	if *src == "detected" {
 		c.Sources = nil
 		for _, d := range detect() {
-			if d.Kind == "live" && d.Files > 0 {
+			if d.Kind == "live" && d.Found != "" {
 				c.Sources = append(c.Sources, d.Name)
 			}
 		}

@@ -29,7 +29,8 @@ var skipKeys = set("type", "id", "uuid", "parentUuid", "parentId", "role", "mode
 	"mimeType", "data", "image_url", "base_instructions", "timestamp", "requestId", "sessionId",
 	"cwd", "gitBranch", "version", "userType", "entrypoint", "provider", "api", "responseId",
 	// Claude Code message metadata: usage tiers, request diagnostics, prompt transformations.
-	"usage", "input_transformations", "diagnostics", "context_management", "stop_details", "container", "stop_sequence")
+	"usage", "input_transformations", "diagnostics", "context_management", "stop_details", "container", "stop_sequence",
+	"internal_chat_message_metadata_passthrough") // Codex
 
 // contentKey is the part of an event that holds the conversation, per agent.
 var contentKey = map[string]string{"claude": "message", "codex": "payload", "pi": "message", "cursor": "message"}

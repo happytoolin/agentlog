@@ -27,7 +27,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "6" // 6: rebuilt once so text from before redaction is gone
+const version = "7" // 7: links between sessions, Codex text without metadata
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -49,6 +49,10 @@ CREATE INDEX IF NOT EXISTS docs_file ON docs(file);
 CREATE TABLE IF NOT EXISTS titles(file INTEGER NOT NULL, sid INTEGER NOT NULL, title TEXT, prio INTEGER, ts INTEGER);
 CREATE INDEX IF NOT EXISTS titles_sid ON titles(sid);
 CREATE INDEX IF NOT EXISTS titles_file ON titles(file);
+CREATE TABLE IF NOT EXISTS links(file INTEGER NOT NULL, sid INTEGER NOT NULL, parent_agent TEXT NOT NULL, parent TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS links_sid ON links(sid);
+CREATE INDEX IF NOT EXISTS links_parent ON links(parent, parent_agent);
+CREATE INDEX IF NOT EXISTS links_file ON links(file);
 `
 
 // Path is the index file inside the state folder.
@@ -274,7 +278,8 @@ func containsFile(add []file, rel string) bool {
 
 func touchedBy(db *sql.DB, files []int64, out map[int64]bool) error {
 	for _, id := range files {
-		rows, err := db.Query(`SELECT DISTINCT sid FROM docs WHERE file = ? UNION SELECT DISTINCT sid FROM titles WHERE file = ?`, id, id)
+		rows, err := db.Query(`SELECT DISTINCT sid FROM docs WHERE file = ? UNION SELECT DISTINCT sid FROM titles WHERE file = ?
+			UNION SELECT DISTINCT sid FROM links WHERE file = ?`, id, id, id)
 		if err != nil {
 			return err
 		}
@@ -298,7 +303,7 @@ func dropFiles(db *sql.DB, ids []int64) error {
 	}
 	defer tx.Rollback()
 	for _, id := range ids {
-		for _, q := range []string{"DELETE FROM docs WHERE file=?", "DELETE FROM titles WHERE file=?", "DELETE FROM files WHERE id=?"} {
+		for _, q := range []string{"DELETE FROM docs WHERE file=?", "DELETE FROM titles WHERE file=?", "DELETE FROM links WHERE file=?", "DELETE FROM files WHERE id=?"} {
 			if _, err := tx.Exec(q, id); err != nil {
 				return err
 			}
@@ -404,16 +409,24 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 	}
 	fid, _ := res.LastInsertId()
 	abs := filepath.ToSlash(filepath.Join(root, filepath.FromSlash(f.rel)))
+	// Some stored lines are not valid JSON (cut off or damaged transcripts): a condition that
+	// reads raw must sit inside a CASE on type, because DuckDB evaluates both sides of an AND.
 	q := fmt.Sprintf(`SELECT agent, machine, coalesce(session_id, ''), coalesce(is_subagent, false),
 		coalesce(epoch_ms(ts), 0), coalesce(type, ''), coalesce(role, ''), coalesce(tool, ''), coalesce(cwd, ''),
 		coalesce(git_branch, ''), coalesce(text, ''), coalesce(source, ''), coalesce(line_no, 0),
 		CASE WHEN agent = 'claude' AND type = 'user' THEN contains(raw, '"type":"tool_result"') ELSE false END,
 		CASE WHEN agent = 'claude' AND type = 'user' THEN contains(raw, '"isCompactSummary":true') ELSE false END,
 		CASE WHEN type IN (%[2]s) THEN coalesce(raw->>'$.customTitle', raw->>'$.aiTitle', raw->>'$.agentName',
-			raw->>'$.name', raw->>'$.payload.thread_name') END,
-		CASE WHEN agent = 'claude' AND type IN ('user', 'assistant') THEN (raw->'$.message.content')::VARCHAR END
+			raw->>'$.name', raw->>'$.payload.thread_name', raw->>'$.title') END,
+		CASE WHEN agent = 'claude' AND type IN ('user', 'assistant') THEN (raw->'$.message.content')::VARCHAR
+			WHEN agent = 'codex' AND type = 'response_item/message' THEN (raw->'$.payload.content')::VARCHAR
+			WHEN agent = 'codex' AND type = 'response_item/reasoning' THEN to_json([raw->'$.payload.summary', raw->'$.payload.content'])::VARCHAR END,
+		CASE WHEN type = 't3/thread' THEN CASE raw->>'$.relationship' WHEN 'subagent' THEN raw->>'$.parent.agent' END ELSE agent END,
+		CASE type WHEN 't3/thread' THEN raw->>'$.parent.session'
+			WHEN 'db/session' THEN raw->>'$.parent_id'
+			WHEN 'session_meta' THEN CASE raw->>'$.payload.id' WHEN session_id THEN raw->>'$.payload.parent_thread_id' END END
 		FROM read_parquet(%[1]s, hive_partitioning = true, union_by_name = true)
-		WHERE text IS NOT NULL OR type IN (%[2]s)`, store.Quote(abs), titleList)
+		WHERE text IS NOT NULL OR type IN (%[2]s, 'session_meta')`, store.Quote(abs), titleList)
 	rows, err := duck.QueryContext(ctx, q)
 	if err != nil {
 		return fmt.Errorf("read store file: %w", err)
@@ -440,18 +453,23 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 	if err != nil {
 		return err
 	}
+	insLink, err := tx.Prepare("INSERT INTO links(file, sid, parent_agent, parent) VALUES(?,?,?,?)")
+	if err != nil {
+		return err
+	}
+	linked := map[string]bool{}
 	for rows.Next() {
 		var agent, machine, session, typ, role, tool, cwd, branch, text, source string
 		var sub, toolResult, compact bool
 		var ts, line int64
-		var title, content sql.NullString
+		var title, content, parentAgent, parent sql.NullString
 		if err := rows.Scan(&agent, &machine, &session, &sub, &ts, &typ, &role, &tool, &cwd, &branch,
-			&text, &source, &line, &toolResult, &compact, &title, &content); err != nil {
+			&text, &source, &line, &toolResult, &compact, &title, &content, &parentAgent, &parent); err != nil {
 			return err
 		}
 		if content.Valid {
-			// Claude messages: index only the message content. Older stored text also holds
-			// strings from message metadata (usage tiers, request diagnostics).
+			// Claude and Codex messages: index only the content. Stored text can also hold
+			// strings from message metadata (usage tiers, turn ids, phases).
 			var parts []string
 			extract.CollectText(gjson.Parse(content.String), &parts, 0)
 			text = strings.Join(parts, "\n")
@@ -470,6 +488,18 @@ func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file)
 			}
 			pl.ts = max(pl.ts, ts)
 			w.place[sid] = pl
+		}
+		if agent == "cursor" { // …/<parent>/subagents/<session>.jsonl
+			if dir, _, ok := strings.Cut(source, "/subagents/"); ok {
+				parent.String = dir[strings.LastIndexByte(dir, '/')+1:]
+			}
+		}
+		link := fmt.Sprint(sid, "|", parentAgent.String, "|", parent.String)
+		if parent.String != "" && parent.String != session && parentAgent.String != "" && !linked[link] {
+			linked[link] = true
+			if _, err := insLink.Exec(fid, sid, parentAgent.String, parent.String); err != nil {
+				return err
+			}
 		}
 		if prio, ok := titleTypes[typ]; ok {
 			if t := strings.TrimSpace(title.String); t != "" {
@@ -539,9 +569,10 @@ func (w *writer) refreshSessions() error {
 	upd, err := tx.Prepare(`UPDATE ses SET
 		started = (SELECT min(ts) FROM docs WHERE sid = ?1 AND ts > 0),
 		ended = (SELECT max(ts) FROM docs WHERE sid = ?1),
-		events = (SELECT count(*) FROM docs WHERE sid = ?1 AND kind IN (1, 2) AND sub = 0),
+		events = (SELECT count(*) FROM docs WHERE sid = ?1 AND kind IN (1, 2)
+			AND sub <= (SELECT min(sub) FROM docs WHERE sid = ?1)),
 		sub = coalesce((SELECT min(sub) FROM docs WHERE sid = ?1), 0),
-		title = (SELECT title FROM titles WHERE sid = ?1 ORDER BY prio DESC, ts DESC LIMIT 1),
+		title = (SELECT title FROM titles WHERE sid = ?1 ORDER BY prio DESC, ts DESC, rowid DESC LIMIT 1),
 		first_prompt = (SELECT substr(x.body, 1, 400) FROM docs d JOIN texts x ON x.id = d.text_id
 			WHERE d.sid = ?1 AND d.kind = 1 AND d.role = 'user' ORDER BY d.sub, d.ts, d.src, d.line LIMIT 1)
 		WHERE id = ?1`)
@@ -563,7 +594,8 @@ func (w *writer) refreshSessions() error {
 		}
 	}
 	if _, err := tx.Exec(`DELETE FROM ses WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.sid = ses.id)
-		AND NOT EXISTS (SELECT 1 FROM titles WHERE titles.sid = ses.id)`); err != nil {
+		AND NOT EXISTS (SELECT 1 FROM titles WHERE titles.sid = ses.id)
+		AND NOT EXISTS (SELECT 1 FROM links WHERE links.sid = ses.id)`); err != nil {
 		return err
 	}
 	return tx.Commit()

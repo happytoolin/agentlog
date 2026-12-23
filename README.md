@@ -1,11 +1,20 @@
+<img src="internal/ui/static/icon.svg" width="56" alt="">
+
 # agentlog
 
 Back up every AI coding agent session on every machine you use, and let your agents search them.
 
-agentlog reads the transcript files that Claude Code, Codex, Cursor, pi, Factory droid and VS Code Copilot
+agentlog reads the transcripts that Claude Code, Codex, Cursor, pi, Factory droid, VS Code Copilot, OpenCode and Z Code
 write, and appends each new line to a local Parquet store. A scheduled `agentlog sync` keeps that store up to date. It can also push to an
 S3-compatible bucket (Cloudflare R2, AWS S3, MinIO) so that each machine has the sessions of all the others.
 Agents query the store through an MCP server or a skill.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/ui-dark.png">
+  <img src="docs/ui-light.png" alt="agentlog ui: sessions of several agents and machines, with one conversation open">
+</picture>
+
+<sub>`agentlog ui`, with invented sessions.</sub>
 
 - **Lossless.** Each event keeps the original line in `raw`, plus parsed columns (time, role, model,
   tool, project, branch, tokens, text).
@@ -67,11 +76,17 @@ and point them all at the same bucket.
 | `pi` | `~/.pi/agent/sessions` |
 | `droid` | `~/.factory/sessions` |
 | `copilot` | VS Code `chatSessions` (macOS, Linux, Windows) |
+| `opencode` | `~/.local/share/opencode/opencode.db`, the layouts of OpenCode 1 and 2 |
+| `zcode` | `~/.zcode/cli/db/db.sqlite` |
+| `t3` | `~/.t3/userdata/statev2.sqlite`: only which session started which. The messages come from the agents T3 Code runs |
+
+The last three are databases. Their sessions are read once they have been unchanged for 10 minutes, because agents
+rewrite rows while they stream.
 
 One-time importers (`agentlog import [name]`):
 - `files`: other Codex homes and restored transcript files.
 - `cursor-ide`: Cursor editor chats.
-- `opencode`, `goose`.
+- `goose`.
 - `codex-db`: Codex threads whose rollout files are gone.
 - `tracedecay`.
 
@@ -124,11 +139,14 @@ agentlog ui          # opens http://127.0.0.1:7717
 The page is part of the binary and is served on this machine only. It lists the sessions of every machine, searches them,
 shows a conversation with or without its tool calls, and deletes sessions (one, a range with shift-click, or all shown).
 
+Sessions that another session started are listed under that session instead of on their own. *Show helper sessions* lists
+them all; a search always includes the ones that are not built-in subagents.
+
 - A deleted session disappears at once from the page, search, SQL and the MCP tools on this machine, and from the others
   after they sync. For 7 days you can restore it under *Recently deleted*.
 - After that, or with *Delete forever*, each machine removes the session's rows from its own store files on its next sync
   and never stores that session again, even if you resume it in the agent.
-- Subagents of a deleted session go with it.
+- The sessions it started (subagents, T3 Code helpers) go with it, and come back with it. Forks stay.
 - The agent's own transcript file (such as in `~/.claude/projects`) is not touched. The bucket's `.trash/` keeps the
   replaced store files until you run `agentlog trash empty`.
 - Deletes are shared as `.deleted/<machine>.jsonl` in the store and the bucket. Every machine needs a version of agentlog
@@ -147,6 +165,10 @@ Identical texts are stored once. Session titles come from the agents' own title 
 On a store of 6.7M events (both of the author's machines), a full build takes about 2.5 minutes. The index is about 3.8 GB.
 Most searches answer in 1–20 ms; a word in 70,000 messages takes about 300 ms. Turn the index off with
 `[search] index = false`; search then scans the store (seconds).
+
+The index also links sessions to the session that started them: T3 Code threads, and the subagents of Codex, Cursor,
+OpenCode and Z Code. (Claude Code stores its subagents under the parent's session id.) In SQL, the T3 links are the rows
+with `type = 't3/thread'` in `t_raw`: `raw->>'$.parent.session'`, `raw->>'$.relationship'` and `raw->>'$.title'`.
 
 View `t` has these columns: `agent, machine, month, session_id, is_subagent, ts, type, role, model, tool, cwd, git_branch,
 input_tokens, output_tokens, cache_read_tokens, text, source, line_no`. View `t_raw` adds `raw`, the source line as JSON.
@@ -225,4 +247,6 @@ GitHub runners. The macOS archives (arm64, amd64) are built on a Mac with `scrip
 
 ## License
 
-MIT
+MIT. The agents' names and icons are trademarks of their owners. The icons come from
+[Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT), [pi](https://github.com/earendil-works/pi) (MIT) and
+[Factory](https://github.com/Factory-AI/factory).

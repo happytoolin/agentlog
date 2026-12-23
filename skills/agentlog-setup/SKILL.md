@@ -1,6 +1,6 @@
 ---
 name: agentlog-setup
-description: Set up agentlog with the user, so every AI agent session on this machine (Claude Code, Codex, Cursor, pi, Factory, VS Code Copilot, and older OpenCode/goose/Cursor editor history) is backed up as Parquet, optionally synced through an S3-compatible bucket such as Cloudflare R2, AWS S3 or MinIO, and searchable by agents. Use when the user asks to install, set up, configure or change agentlog, its sources, schedule, local backup folders or S3 bucket, or to add another machine.
+description: Set up agentlog with the user, so every AI agent session on this machine (Claude Code, Codex, Cursor, pi, Factory, VS Code Copilot, OpenCode, Z Code, T3 Code links, and older goose/Cursor editor history) is backed up as Parquet, optionally synced through an S3-compatible bucket such as Cloudflare R2, AWS S3 or MinIO, and searchable by agents. Use when the user asks to install, set up, configure or change agentlog, its sources, schedule, local backup folders or S3 bucket, or to add another machine.
 ---
 
 # Set up agentlog
