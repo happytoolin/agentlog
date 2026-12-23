@@ -161,6 +161,7 @@ func withConfig(fn func(*config.Config) error) error {
 	if err != nil {
 		return err
 	}
+	defer redact.CloseFilters()
 	return fn(c)
 }
 
@@ -322,7 +323,7 @@ func cmdSync(ctx context.Context, args []string) error {
 			// Once per change of the redaction rules: rewrite own files that hold secrets.
 			// Rewritten files replace their old copies everywhere through push and the
 			// local copies; the index is rebuilt so it keeps no old text either.
-			rewrote, err := doRedact(c, false, *quiet)
+			rewrote, err := doRedact(c, false, false, *quiet)
 			if err != nil {
 				errs = append(errs, err)
 			}

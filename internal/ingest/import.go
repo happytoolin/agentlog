@@ -110,7 +110,10 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 		err := im.Run(home, have, func(ev sources.Event) error {
 			r := ev.Row
 			// The store holds redacted lines, so compare the redacted form.
-			r.Raw = redact.String(r.Raw)
+			var err error
+			if r.Raw, err = redact.Full(r.Raw); err != nil {
+				return err
+			}
 			k := rawKey(r.Raw)
 			if _, dup := haveRaw[k]; dup {
 				st.Skipped++

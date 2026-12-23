@@ -40,6 +40,10 @@ skip = []                                 # names of rules to leave out
 allow = []                                # RE2 patterns; a match that contains one is kept
 off = false                               # true stores text exactly as the agents wrote it
 
+[[redact.filters]]                        # a program that sees new text after the rules; repeat for more
+name = "customer"
+command = "jq --unbuffered -c 'gsub(\"Acme Corp\"; \"[CUSTOMER]\")'"   # one JSON string per line in and out
+
 [search]
 index = true                              # false: no index, search scans the store (seconds)
 

@@ -352,9 +352,39 @@ agentlog redact --try --with pii < notes.txt          # print a text as it would
 
 - Each machine rewrites only its own files, so change the config on every machine.
 - The bucket keeps the replaced files in `.trash/` until you run `agentlog trash empty`.
-- `pii` finds things with a recognisable format. It does not find names or postal addresses.
+- `pii` finds things with a recognisable format. For names and addresses, add the model filter below.
 - The agents' own transcript files (such as `~/.claude/projects`) keep the original text.
 - `off = true` stores text exactly as the agents wrote it.
+
+### Add your own program
+
+New text can also go through any program, after the rules. The program reads one JSON string per line and answers each with one line,
+the JSON string to store. It keeps running, so it can load a model once. Several filters run in order, like a pipeline:
+
+```toml
+[[redact.filters]]
+name = "customer"
+command = "jq --unbuffered -c 'gsub(\"Acme Corp\"; \"[CUSTOMER]\")'"
+
+[[redact.filters]]
+name = "names"
+command = "uv run --quiet ~/.config/agentlog/pii-filter.py"
+```
+
+The second one is [`examples/pii-filter.py`](examples/pii-filter.py). It finds names and street addresses in 11 languages with
+[PrivAiTe PII MiniLM](https://huggingface.co/crp4222/privaite-pii-minilm), a 135 MB model that runs on your CPU. It needs
+[uv](https://docs.astral.sh/uv/):
+
+```sh
+curl -fsSL -o ~/.config/agentlog/pii-filter.py https://raw.githubusercontent.com/happytoolin/agentlog/main/examples/pii-filter.py
+echo "ask Jane Miller to review it" | agentlog redact --try   # ask [REDACTED:person] to review it
+```
+
+- A filter gets the values in a JSON line one at a time, without field names, so it cannot break the line.
+- It has to write out each answer at once (`jq --unbuffered`, `sed -l` on macOS, `sed -u` on Linux) and give the same answer for the same text.
+- If it fails, the sync stops and stores nothing unfiltered. The next sync continues from there.
+- Filters run on new lines. `agentlog redact --filters` runs them on everything this machine already stored, which cannot be undone. The
+  model does about 130 KB/s on an 18-core MacBook, or two hours per GB.
 
 ## More
 

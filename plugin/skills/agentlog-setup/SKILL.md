@@ -50,6 +50,8 @@ with its file count and size, and each one-time import that was found.
    first sync takes longer) and `pii` (emails, phone numbers, cards, IBANs, US
    social security numbers; not names or addresses). Pass them as
    `--redact secrets,gitleaks,pii`. Default: `secrets` only.
+   For names and street addresses, or a program of the user's own, add a filter
+   to the config after `init` (see "Redaction filters" below).
 
 ## 4. Keys: never ask the user to paste them into the chat
 
@@ -142,3 +144,26 @@ Changed redaction rules make the next sync rewrite the sessions this machine has
 already stored, for good. So before you change them on a store with data, run
 `agentlog redact --check --with <presets>`, show the user the counts, and get a
 clear yes. `agentlog redact --try --with pii < file` shows the effect on a text.
+
+### Redaction filters
+
+A filter is a program that new text goes through after the rules. It reads one
+JSON string per line and answers each with one JSON string, written out at once.
+
+```toml
+[[redact.filters]]
+name = "names"
+command = "uv run --quiet ~/.config/agentlog/pii-filter.py"
+```
+
+That one replaces names and street addresses with a local model (needs `uv`,
+downloads 135 MB once). Get it with
+`curl -fsSL -o ~/.config/agentlog/pii-filter.py https://raw.githubusercontent.com/happytoolin/agentlog/main/examples/pii-filter.py`,
+then test with `echo "ask Jane Miller" | agentlog redact --try`.
+
+A failing filter stops the sync, so test it before you leave it on. The scheduled
+sync finds programs in the system folders, `~/.local/bin` and Homebrew; use the
+full path for anything else.
+Filters run on new lines only. `agentlog redact --filters` also runs them on
+everything already stored, for good and slowly (two hours per GB with the
+model), so get a clear yes first.

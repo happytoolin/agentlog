@@ -167,6 +167,11 @@ func (c *compiled) matches(s string, at []int) [][]int {
 // eachString calls fn with every string of a valid JSON text, decoded, and puts the
 // result back where it differs. escaped says whether the string was written with escapes.
 func eachString(s string, fn func(v string, escaped bool) string) string {
+	return eachValue(s, func(v string, escaped, _ bool) string { return fn(v, escaped) })
+}
+
+// eachValue is eachString that also says whether the string is the name of a field.
+func eachValue(s string, fn func(v string, escaped, isKey bool) string) string {
 	var b strings.Builder
 	last := 0
 	for i := 0; i < len(s); i++ {
@@ -184,7 +189,11 @@ func eachString(s string, fn func(v string, escaped bool) string) string {
 		if escaped && json.Unmarshal([]byte(s[start:i+1]), &v) != nil {
 			continue
 		}
-		out := fn(v, escaped)
+		next := i + 1
+		for next < len(s) && (s[next] == ' ' || s[next] == '\t' || s[next] == '\n' || s[next] == '\r') {
+			next++
+		}
+		out := fn(v, escaped, next < len(s) && s[next] == ':')
 		if out == v {
 			continue
 		}

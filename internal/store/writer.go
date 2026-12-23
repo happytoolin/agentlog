@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -90,7 +91,13 @@ func (w *Writer) Add(p Partition, r *trace.Row) error {
 	if _, ok := w.purged[deletions.Key{Agent: r.Agent, Session: r.SessionID}]; ok {
 		return nil
 	}
-	r.Text, r.Raw = redact.String(r.Text), redact.String(r.Raw)
+	var err error
+	if r.Text, err = redact.Full(r.Text); err != nil {
+		return err
+	}
+	if r.Raw, err = redact.Full(r.Raw); err != nil {
+		return err
+	}
 	vals := append([]driver.Value{p.Month}, toDriver(r.Values())...)
 	if err := w.app.AppendRow(vals...); err != nil {
 		return err
@@ -231,7 +238,7 @@ func Compact(dirs []string, logf func(string, ...any)) error {
 		if len(parts) < 2 {
 			continue
 		}
-		dups, err := mergeDir(db, d, parts, false, nil)
+		dups, err := mergeDir(db, d, parts, keepText, nil)
 		if err != nil {
 			return err
 		}
@@ -244,7 +251,7 @@ func Compact(dirs []string, logf func(string, ...any)) error {
 // redaction rules, or a file with row groups larger than agentlog writes now. The rows
 // are redacted and merged into one file like Compact; other folders are left alone.
 // It reports how many folders were rewritten.
-func Rewrite(dirs []string, logf func(string, ...any)) (int, error) {
+func Rewrite(dirs []string, filters bool, logf func(string, ...any)) (int, error) {
 	db, err := compactDB()
 	if err != nil {
 		return 0, err
@@ -262,7 +269,9 @@ func Rewrite(dirs []string, logf func(string, ...any)) (int, error) {
 			return n, fmt.Errorf("rewrite %s: %w", d, err)
 		}
 		reason := "large row groups"
-		if maxGroup.Int64 <= maxRowGroup {
+		if filters {
+			reason = "redaction filters"
+		} else if maxGroup.Int64 <= maxRowGroup {
 			var secrets int64
 			if err := eachSecret(db, list, func([]string) { secrets++ }); err != nil {
 				return n, fmt.Errorf("rewrite %s: find secrets: %w", d, err)
@@ -272,7 +281,11 @@ func Rewrite(dirs []string, logf func(string, ...any)) (int, error) {
 			}
 			reason = fmt.Sprintf("%d rows with secrets", secrets)
 		}
-		dups, err := mergeDir(db, d, parts, true, nil)
+		how := byRules
+		if filters {
+			how = byFilters
+		}
+		dups, err := mergeDir(db, d, parts, how, nil)
 		if err != nil {
 			return n, err
 		}
@@ -309,7 +322,7 @@ func Purge(dirs []string, due deletions.Set, logf func(string, ...any)) (int, er
 		if rows == 0 {
 			continue
 		}
-		if _, err := mergeDir(db, d, parts, false, ids[agent]); err != nil {
+		if _, err := mergeDir(db, d, parts, keepText, ids[agent]); err != nil {
 			return n, err
 		}
 		n++
@@ -355,7 +368,7 @@ func eachSecret(db *sql.DB, list string, fn func(kinds []string)) error {
 
 // redactFn makes redact.String a function of DuckDB, so stored rows are rewritten exactly
 // like new rows are written.
-type redactFn struct{}
+type redactFn struct{ fn func(string) (string, error) }
 
 func (redactFn) Config() duckdb.ScalarFuncConfig {
 	t, err := duckdb.NewTypeInfo(duckdb.TYPE_VARCHAR)
@@ -365,8 +378,8 @@ func (redactFn) Config() duckdb.ScalarFuncConfig {
 	return duckdb.ScalarFuncConfig{InputTypeInfos: []duckdb.TypeInfo{t}, ResultTypeInfo: t}
 }
 
-func (redactFn) Executor() duckdb.ScalarFuncExecutor {
-	return duckdb.ScalarFuncExecutor{RowExecutor: func(v []driver.Value) (any, error) { return redact.String(v[0].(string)), nil }}
+func (f redactFn) Executor() duckdb.ScalarFuncExecutor {
+	return duckdb.ScalarFuncExecutor{RowExecutor: func(v []driver.Value) (any, error) { return f.fn(v[0].(string)) }}
 }
 
 // maxRowGroup is the largest row group Rewrite leaves alone. DuckDB treats ROW_GROUP_SIZE
@@ -388,7 +401,9 @@ func compactDB() (*sql.DB, error) {
 	}
 	conn, err := db.Conn(context.Background())
 	if err == nil {
-		err = duckdb.RegisterScalarUDF(conn, "redact", redactFn{})
+		err = errors.Join(
+			duckdb.RegisterScalarUDF(conn, string(byRules), redactFn{func(s string) (string, error) { return redact.String(s), nil }}),
+			duckdb.RegisterScalarUDF(conn, string(byFilters), redactFn{redact.Full}))
 		conn.Close()
 	}
 	if err != nil {
@@ -406,16 +421,26 @@ func quotedList(parts []string) string {
 	return strings.Join(quoted, ", ")
 }
 
+// rewriteHow is what mergeDir does with the text of a row: keep it, or one of the functions
+// that compactDB adds to DuckDB.
+type rewriteHow string
+
+const (
+	keepText  rewriteHow = ""
+	byRules   rewriteHow = "redact"
+	byFilters rewriteHow = "redact_full"
+)
+
 // mergeDir writes the rows of parts (all in folder d) to one new compact file without
-// repeats, records the old files as superseded and removes them. With redactRows set the
+// repeats, records the old files as superseded and removes them. Unless how is keepText, the
 // text and raw columns are redacted on the way, and repeats are found on the redacted raw.
 // Rows of the sessions in purge are left out.
-func mergeDir(db *sql.DB, d string, parts []string, redactRows bool, purge []string) (int64, error) {
+func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, purge []string) (int64, error) {
 	sort.Strings(parts)
 	src := fmt.Sprintf("read_parquet([%s], hive_partitioning=false, union_by_name=true, filename=true, file_row_number=true)",
 		quotedList(parts))
 	rawKey := "raw"
-	if redactRows {
+	if how != keepText {
 		rawKey = "redact(raw)"
 	}
 	if _, err := db.Exec(`CREATE OR REPLACE TEMP TABLE dup AS
@@ -433,8 +458,8 @@ func mergeDir(db *sql.DB, d string, parts []string, redactRows bool, purge []str
 	var cols []string
 	for _, c := range strings.Split(columnNames(), ", ") {
 		e := "r." + c
-		if redactRows && (c == "text" || c == "raw") {
-			e = "redact(" + e + ") AS " + c
+		if how != keepText && (c == "text" || c == "raw") {
+			e = string(how) + "(" + e + ") AS " + c
 		}
 		cols = append(cols, e)
 	}

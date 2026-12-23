@@ -61,6 +61,14 @@ type Redact struct {
 	Skip []string `toml:"skip,omitempty"`
 	// Allow are RE2 patterns: a match that contains one is kept.
 	Allow []string `toml:"allow,omitempty"`
+	// Filters are programs that redact new text after the rules. See redact.Filter.
+	Filters []Filter `toml:"filters,omitempty"`
+}
+
+// Filter is a program that redacts text.
+type Filter struct {
+	Name    string `toml:"name"`
+	Command string `toml:"command"`
 }
 
 // Options are the settings in the form that redact.Configure takes.
@@ -179,7 +187,14 @@ func Load() (*Config, error) {
 	if err := c.Validate(); err != nil {
 		return c, err
 	}
-	return c, redact.Configure(c.Redact.Options())
+	if err := redact.Configure(c.Redact.Options()); err != nil {
+		return c, err
+	}
+	var fs []redact.Filter
+	for _, f := range c.Redact.Filters {
+		fs = append(fs, redact.Filter{Name: f.Name, Command: f.Command})
+	}
+	return c, redact.SetFilters(fs)
 }
 
 // Validate checks the values that would corrupt the store if wrong.

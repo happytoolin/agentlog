@@ -162,7 +162,7 @@ func TestRewriteRedacts(t *testing.T) {
 	dirs := OwnDirs(root, "m")
 	before, _ := filepath.Glob(filepath.Join(Partition{"claude", "m", "2026-02"}.Dir(root), "*.parquet"))
 	cleanBefore, _ := filepath.Glob(filepath.Join(Partition{"claude", "m", "2026-01"}.Dir(root), "*.parquet"))
-	n, err := Rewrite(dirs, func(string, ...any) {})
+	n, err := Rewrite(dirs, false, func(string, ...any) {})
 	if err != nil || n != 1 {
 		t.Fatalf("rewrite: %d folders, %v", n, err)
 	}
@@ -187,7 +187,7 @@ func TestRewriteRedacts(t *testing.T) {
 	if err != nil || r.Rows[0][0].(int64) != 0 {
 		t.Fatalf("secret still stored: %v %v", r, err)
 	}
-	if n, err := Rewrite(OwnDirs(root, "m"), func(string, ...any) {}); err != nil || n != 0 {
+	if n, err := Rewrite(OwnDirs(root, "m"), false, func(string, ...any) {}); err != nil || n != 0 {
 		t.Errorf("second rewrite: %d folders, %v (want 0)", n, err)
 	}
 }
@@ -199,7 +199,7 @@ func TestRewriteLargeRowGroups(t *testing.T) {
 	writeStore(t, root, "m", 40000, "big")
 	dirs := OwnDirs(root, "m")
 	quiet := func(string, ...any) {}
-	if n, err := Rewrite(dirs, quiet); err != nil || n != 0 {
+	if n, err := Rewrite(dirs, false, quiet); err != nil || n != 0 {
 		t.Errorf("rewrite of a new file: %d folders, %v (want 0)", n, err)
 	}
 	files, _ := filepath.Glob(filepath.Join(dirs[0], "*.parquet"))
@@ -219,7 +219,7 @@ func TestRewriteLargeRowGroups(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, want := range []int{1, 0} {
-		if n, err := Rewrite(dirs, quiet); err != nil || n != want {
+		if n, err := Rewrite(dirs, false, quiet); err != nil || n != want {
 			t.Errorf("rewrite %d of an old file: %d folders, %v (want %d)", i+1, n, err, want)
 		}
 	}

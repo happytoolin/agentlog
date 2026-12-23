@@ -2,6 +2,7 @@
 package ingest
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"github.com/happytoolin/agentlog/internal/config"
 	"github.com/happytoolin/agentlog/internal/deletions"
 	"github.com/happytoolin/agentlog/internal/extract"
+	"github.com/happytoolin/agentlog/internal/redact"
 	"github.com/happytoolin/agentlog/internal/sources"
 	"github.com/happytoolin/agentlog/internal/state"
 	"github.com/happytoolin/agentlog/internal/store"
@@ -76,6 +78,9 @@ func Run(c *config.Config, extraHomes map[string][]string) (Result, error) {
 		n, err := File(w, st, f, flush)
 		if flushErr != nil {
 			return res, flushErr // never save state for rows that were not written
+		}
+		if errors.Is(err, redact.ErrFilter) {
+			return res, err // nothing since the last flush is stored; the next run reads it again
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "skip %s: %v\n", f.Path, err)

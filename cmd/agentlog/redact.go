@@ -25,7 +25,7 @@ func redactMarker() string { return filepath.Join(config.StateDir(), "redact.don
 // doRedact rewrites this machine's partitions that hold secrets by the current rules (or
 // old large row groups). Sync calls it with force unset: it then runs only when the rules
 // changed since the last rewrite. It reports how many partitions were rewritten.
-func doRedact(c *config.Config, force, quiet bool) (int, error) {
+func doRedact(c *config.Config, force, filters, quiet bool) (int, error) {
 	want := rewriteVersion + ":" + redact.Fingerprint()
 	if !force {
 		if b, err := os.ReadFile(redactMarker()); err == nil && strings.TrimSpace(string(b)) == want {
@@ -35,7 +35,7 @@ func doRedact(c *config.Config, force, quiet bool) (int, error) {
 	if !quiet {
 		fmt.Printf("%s redact: checking this machine's store files against the current rules\n", stamp())
 	}
-	n, err := store.Rewrite(store.OwnDirs(c.StoreDir(), c.Machine), func(f string, a ...any) {
+	n, err := store.Rewrite(store.OwnDirs(c.StoreDir(), c.Machine), filters, func(f string, a ...any) {
 		fmt.Printf(stamp()+" "+f+"\n", a...)
 	})
 	if err != nil {
@@ -55,9 +55,11 @@ func cmdRedact(ctx context.Context, args []string) error {
 	check := fs.Bool("check", false, "only count stored rows that hold secrets, per machine and kind")
 	with := fs.String("with", "", "with --check or --try: use these presets instead of the config's, such as secrets,gitleaks,pii")
 	try := fs.Bool("try", false, "redact standard input and print it; changes nothing")
+	filters := fs.Bool("filters", false, "also run the filter programs of the config on everything stored; can take hours with a model")
 	asJSON := fs.Bool("json", false, "print JSON (with --check)")
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, `usage: agentlog redact
+       agentlog redact --filters
        agentlog redact --check [--with presets]
        agentlog redact --try [--with presets] < file
 
@@ -66,6 +68,9 @@ rules, then rebuild the search index. Run agentlog sync afterwards (or wait for 
 schedule) to replace the files in S3 and the local copies. Sync does this on its own
 once after the rules change. Old files that push replaces go to .trash/ in the bucket:
 see agentlog trash.
+
+Filter programs ([[redact.filters]] in the config) run on new lines. Only --filters runs
+them on lines that are already stored.
 
 `)
 		fs.PrintDefaults()
@@ -85,7 +90,10 @@ see agentlog trash.
 		if *try {
 			b, err := io.ReadAll(os.Stdin)
 			if err == nil {
-				_, err = fmt.Print(redact.String(string(b)))
+				var s string
+				if s, err = redact.Full(string(b)); err == nil {
+					_, err = fmt.Print(s)
+				}
 			}
 			return err
 		}
@@ -95,8 +103,11 @@ see agentlog trash.
 		if redact.Disabled() {
 			return errors.New("redaction is off in the config ([redact] off = true)")
 		}
+		if *filters && !redact.HasFilters() {
+			return errors.New("the config has no [[redact.filters]]")
+		}
 		return locked(func() error {
-			if _, err := doRedact(c, true, false); err != nil {
+			if _, err := doRedact(c, true, *filters, false); err != nil {
 				return err
 			}
 			return doIndex(ctx, c, true, false)
