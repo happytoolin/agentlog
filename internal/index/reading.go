@@ -129,7 +129,7 @@ func nextMessage(ctx context.Context, db *sql.DB, sid, sub int64, after spot) (s
 func (r *Reader) sessionID(ctx context.Context, db *sql.DB, agent, machine, session string) (sid, sub int64, err error) {
 	err = db.QueryRowContext(ctx, `SELECT id, sub FROM ses WHERE agent = ? AND machine = ? AND session = ?`, agent, machine, session).Scan(&sid, &sub)
 	if err == sql.ErrNoRows {
-		err = fmt.Errorf("session %s not found", session)
+		err = fmt.Errorf("session %s %w", session, ErrNotFound)
 	}
 	return sid, sub, err
 }

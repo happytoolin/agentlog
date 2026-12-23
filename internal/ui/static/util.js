@@ -9,14 +9,42 @@ export function h(tag, props = {}, ...kids) {
   return e;
 }
 
+// api calls the local server. Its errors are written for the user; one with offline set
+// means that nothing answered, and also sends an "offline" event to the window.
 export async function api(path, params, body, signal) {
   const url = "/api/" + path + (params ? "?" + new URLSearchParams(params) : "");
-  const res = await fetch(url, body ? {
-    method: "POST", headers: { "Content-Type": "application/json", "X-Agentlog": "1" }, body: JSON.stringify(body),
-  } : { signal });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  let res, text;
+  try {
+    res = await fetch(url, body ? {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Agentlog": "1" }, body: JSON.stringify(body),
+    } : { signal });
+    text = await res.text();
+  } catch (err) {
+    if (err.name === "AbortError") throw err;
+    dispatchEvent(new Event("agentlog-offline"));
+    throw Object.assign(new Error("agentlog is not running."), { offline: true });
+  }
+  let data;
+  try { data = JSON.parse(text); } catch { /* not from the API */ }
+  if (!res.ok) throw Object.assign(new Error(sentence(data?.error || `The server answered ${res.status}.`)), { status: res.status });
+  if (!data) throw new Error("The server sent an answer that this page can't read. Reload the page.");
   return data;
+}
+const sentence = (s) => { s = s.trim(); return s && s[0].toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? "" : "."); };
+
+// problem says what failed, with a button to try it again.
+export function problem(what, err, retry) {
+  return h("div", { className: "problem", role: "alert" }, h("b", {}, what), h("p", {}, err.message), retry ? h("button", { onclick: retry }, "Try again") : null);
+}
+
+// copy puts text on the clipboard and says if that worked. Some browsers refuse the
+// clipboard API, so it falls back to a hidden field.
+export async function copy(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* below */ }
+  const t = h("textarea", { value: text, className: "offscreen" });
+  document.body.append(t);
+  t.select();
+  try { return document.execCommand("copy"); } catch { return false; } finally { t.remove(); }
 }
 
 // ---- text
@@ -50,6 +78,7 @@ const ICONS = {
   outline: "M2.5 4h1M6 4h7.5M2.5 8h1M6 8h7.5M2.5 12h1M6 12h7.5",
   find: "M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10zM10.7 10.7 14 14",
   tools: "M2.5 4.5 5.5 8l-3 3.5M8 12h5.5",
+  ai: "M6.5 3.5 7.8 7.2 11.5 8.5 7.8 9.8 6.5 13.5 5.2 9.8 1.5 8.5 5.2 7.2zM12 1.8l.7 1.9 1.8.6-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.6z",
   copy: "M5.5 5.5v-3h8v8h-3M2.5 5.5h8v8h-8z",
   trash: "M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.7 7v3.8M9.3 7v3.8",
   back: "M9.5 3 4.5 8l5 5",

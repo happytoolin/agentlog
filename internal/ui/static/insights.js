@@ -1,5 +1,5 @@
 import { agentIcon, agentName } from "./icons.js";
-import { api, base, h, icon, shortDate, titleOf, toolName } from "./util.js";
+import { api, base, h, icon, problem, shortDate, titleOf, toolName } from "./util.js";
 
 // Each agent keeps its colour whatever the filters show. The order is that of the palette,
 // whose neighbours stay apart for colour-blind readers too.
@@ -149,9 +149,9 @@ export function insights({ root, setProject, setAgent, open }) {
     const line = (r) => {
       const fill = h("i", {});
       fill.style.width = (100 * r.value) / max + "%";
-      const el = h(open && r.key ? "button" : "div", { className: "bar", title: typeof r.key === "string" ? r.key : "" }, h("span", {}, r.icon || null, r.name), h("em", {}, fill), h("b", {}, short(r.value)));
+      const el = h(open && r.key ? "button" : "div", { className: "bar" }, h("span", {}, r.icon || null, r.name), h("em", {}, fill), h("b", {}, short(r.value)));
       if (open && r.key) el.onclick = () => open(r.key);
-      hover(el, r.name, () => r.tip || [[r.value.toLocaleString(), ""]]);
+      hover(el, typeof r.key === "string" && r.key.includes("/") ? r.key : r.name, () => r.tip || [[r.value.toLocaleString(), ""]]);
       return el;
     };
     list.append(...rows.slice(0, most).map(line));
@@ -196,7 +196,7 @@ export function insights({ root, setProject, setAgent, open }) {
     api("chart", { i }).then((r) => {
       const rows = r.rows.map(([name, value]) => ({ name: String(name ?? ""), value: Number(value) || 0 }));
       c.lastChild.replaceWith(rows.length ? bars(rows) : h("p", { className: "note" }, "The query returned nothing."));
-    }, (err) => (c.lastChild.textContent = err.message));
+    }, (err) => c.lastChild.replaceWith(problem("This chart did not work", err)));
     return c;
   }
 
@@ -275,7 +275,7 @@ export function insights({ root, setProject, setAgent, open }) {
         before = { name: days, all: old.groups[0][0] };
         body.querySelector(".tiles").replaceWith(tiles());
       } catch (err) {
-        if (me === run) body.replaceChildren(h("p", { className: "note" }, err.message));
+        if (me === run) { data = null; body.replaceChildren(problem("Could not load Insights", err, () => this.load(p, charts))); }
       } finally {
         if (me === run) body.classList.remove("waiting");
       }

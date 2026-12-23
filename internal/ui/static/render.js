@@ -1,4 +1,4 @@
-import { h, icon } from "./util.js";
+import { copy, h, icon } from "./util.js";
 
 // ---- code
 
@@ -47,8 +47,9 @@ export const langOf = (path) => (/(^|[\\/])(Dockerfile|Makefile)$/i.exec(path ||
 export function block(kids, text, cls = "") {
   const b = h("button", { className: "copy", title: "Copy", ariaLabel: "Copy" }, icon("copy"));
   b.onclick = async () => {
-    await navigator.clipboard.writeText(text);
-    b.replaceChildren(icon("check"));
+    const ok = await copy(text);
+    b.replaceChildren(icon(ok ? "check" : "close"));
+    if (!ok) b.title = "Your browser did not allow copying";
     setTimeout(() => b.replaceChildren(icon("copy")), 1200);
   };
   return h("div", { className: "code " + cls }, h("pre", {}, h("code", {}, kids)), b);

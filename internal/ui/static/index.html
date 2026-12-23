@@ -15,27 +15,27 @@
     <div class="top">
     <svg id="brand" viewBox="94 94 812 812" role="img" aria-label="agentlog"><path id="brand-path" fill="currentColor" fill-rule="evenodd" d="M476 125Q496 125 509 128Q523 131 532 135Q542 139 556 146Q569 154 580 161Q591 169 596 174Q600 178 603 180Q605 181 620 196Q635 211 658 240Q681 270 697 296Q714 322 734 360Q754 399 767 429Q780 459 795 501Q810 543 818 571Q826 600 833 638Q840 676 841 689Q842 703 842 721Q842 738 841 749Q840 760 837 774Q834 788 826 805Q819 822 813 831Q806 840 801 844Q797 849 791 854Q785 858 775 863Q765 869 748 873Q732 878 718 878Q704 878 687 874Q670 870 659 866Q648 861 637 855Q625 849 605 836Q586 823 576 814Q565 805 563 803Q560 802 558 799Q556 797 553 796Q551 794 548 791Q546 788 543 786Q540 785 536 781Q533 776 530 775Q527 773 482 729Q438 684 432 676Q426 668 429 627Q431 586 436 540Q440 495 442 483Q444 471 444 469L445 467L448 467L450 467L473 490Q496 513 497 516Q499 518 507 526Q516 534 517 536Q518 539 527 548Q536 556 538 559Q539 561 549 571Q560 581 561 583Q563 586 596 620Q630 654 633 655Q635 656 643 664Q651 671 653 674Q655 678 656 686Q658 695 658 714Q659 733 661 735Q662 737 668 739Q674 741 676 742Q678 742 681 740L683 738L684 725Q685 712 684 699Q682 686 680 672Q678 658 672 634Q666 610 655 576Q644 543 631 513Q619 483 601 447Q583 411 566 384Q549 357 533 336Q517 315 509 307Q501 299 495 296Q490 292 488 289Q486 286 482 285Q478 283 476 283Q474 284 469 290Q465 296 457 313Q449 330 444 345Q440 359 433 389Q426 419 421 448Q417 477 413 511Q409 546 401 654Q393 763 390 785Q386 806 383 814Q381 822 373 836Q365 849 358 855Q352 861 340 867Q329 873 315 875Q301 878 286 875Q272 872 261 865Q250 859 244 854Q238 849 234 844Q230 839 223 824Q216 810 210 794Q204 778 197 754Q191 730 184 697Q177 664 171 624Q164 583 161 555Q159 526 159 506Q159 486 161 470Q163 454 166 440Q170 425 176 414Q181 402 190 391Q199 379 205 374Q211 370 221 364Q231 359 238 357Q245 355 248 356L250 357L250 359Q251 362 245 396Q238 430 234 465Q229 501 225 546Q221 590 217 654Q214 719 212 734Q210 750 210 754Q210 757 211 759Q212 760 220 762Q228 764 230 764Q232 763 233 762Q234 760 235 751Q237 742 243 646Q250 551 257 494Q263 438 272 390Q281 343 290 312Q299 281 306 263Q313 246 323 227Q333 208 344 194Q354 180 363 171Q372 161 382 154Q392 147 403 141Q415 135 424 132Q433 128 445 126Q456 124 476 125Z"/></svg>
       <b>agentlog</b>
-      <button id="show-insights" class="quiet" aria-pressed="false">Insights</button>
+      <button id="show-insights" class="quiet" title="Charts of how you use your agents" aria-pressed="false">Insights</button>
     </div>
     <div class="search">
       <input id="q" type="search" placeholder="Search all sessions" aria-label="Search all sessions" autocomplete="off" spellcheck="false">
       <kbd>/</kbd>
     </div>
     <div id="filters"></div>
-    <button id="helpers" class="link" hidden></button>
+    <button id="helpers" class="link" title="Sessions that another session started, such as subagents" hidden></button>
   </header>
   <div id="bulk" hidden>
     <span id="bulk-count"></span>
     <button id="bulk-all" class="link">Select all shown</button>
     <span class="grow"></span>
-    <button id="bulk-restore" hidden>Restore</button>
+    <button id="bulk-restore" title="Put them back in the list" hidden>Restore</button>
     <button id="bulk-delete" class="danger">Delete</button>
-    <button id="bulk-cancel">Cancel</button>
+    <button id="bulk-cancel" title="Clear the selection (Esc)">Cancel</button>
   </div>
   <div id="list" role="listbox" aria-label="Sessions" tabindex="0"></div>
   <footer>
     <span id="status"></span>
-    <button id="trash" class="link">Recently deleted</button>
+    <button id="trash" class="link" title="Deleted sessions stay for 7 days">Recently deleted</button>
     <button id="theme" class="quiet"></button>
   </footer>
 </aside>
@@ -47,21 +47,22 @@
       <div><dt><kbd>n</kbd> <kbd>p</kbd></dt><dd>Next and previous prompt</dd></div>
       <div><dt><kbd>f</kbd></dt><dd>Find in this session</dd></div>
       <div><dt><kbd>t</kbd></dt><dd>Show or hide tool calls</dd></div>
+      <div><dt><kbd>c</kbd></dt><dd>Copy a prompt to continue it in any agent</dd></div>
       <div><dt><kbd>⌫</kbd></dt><dd>Delete</dd></div>
     </dl>
   </div>
   <section id="insights" hidden></section>
   <article id="reader" hidden>
     <header>
-      <button id="back" class="quiet" aria-label="Back to the list"></button>
+      <button id="back" class="quiet" title="Back to the list" aria-label="Back to the list"></button>
       <span id="logo"></span>
       <div class="heading"><h1 id="title"></h1><p id="sub"></p><p id="usage"></p></div>
       <div class="actions">
         <button id="open-find" class="quiet" title="Find in this session (f)" aria-label="Find in this session"></button>
         <button id="tools" class="quiet" title="Show all tool calls (t)" aria-label="Show all tool calls"></button>
-        <button id="toggle-outline" class="quiet" title="Outline" aria-label="Outline"></button>
-        <button id="resume" class="quiet"></button>
-        <button id="restore" hidden>Restore</button>
+        <button id="toggle-outline" class="quiet" title="Show or hide your prompts" aria-label="Outline of your prompts"></button>
+        <button id="handoff" class="quiet" title="Continue in any agent (c)&#10;Copies the session ID and how to read it. Paste it into any agent." aria-label="Copy a prompt that continues this session in any agent"></button>
+        <button id="restore" title="Put it back in the list" hidden>Restore</button>
         <button id="delete" class="quiet danger" aria-label="Delete"></button>
       </div>
     </header>
@@ -76,12 +77,13 @@
     <div id="pages">
       <div id="scroll" tabindex="-1"><div id="messages"></div></div>
       <nav id="outline" aria-label="Outline" hidden>
-        <header><b>Prompts</b><span id="outline-count"></span><button id="outline-close" class="quiet" aria-label="Close the outline"></button></header>
+        <header><b>Prompts</b><span id="outline-count"></span><button id="outline-close" class="quiet" title="Close" aria-label="Close the outline"></button></header>
         <div id="marks"></div>
       </nav>
     </div>
   </article>
 </main>
+<div id="offline" role="alert" hidden><b>agentlog is not running.</b> Start it with <code>agentlog ui</code>. This page connects again by itself.</div>
 <div id="toast" role="status" hidden><span></span><button class="link">Undo</button></div>
 <dialog id="confirm">
   <h2></h2><p></p>

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -37,6 +38,9 @@ type SessionInfo struct {
 
 const infoCols = `s.agent, s.machine, s.session, coalesce(s.title, ''), coalesce(s.first_prompt, ''), coalesce(s.cwd, ''),
 	coalesce(s.branch, ''), coalesce(s.started, 0), coalesce(s.ended, 0), coalesce(s.events, 0)`
+
+// ErrNotFound is the error for a session that the index does not have.
+var ErrNotFound = errors.New("not found")
 
 // isHelperSQL holds for a session (alias s) that another stored session started.
 const isHelperSQL = `EXISTS (SELECT 1 FROM links l JOIN ses p ON p.session = l.parent AND p.agent = l.parent_agent
@@ -391,7 +395,7 @@ func (r *Reader) Read(ctx context.Context, agent, machine, session, at string, o
 		return nil, err
 	}
 	if len(info) == 0 {
-		return nil, fmt.Errorf("session %s not found", session)
+		return nil, fmt.Errorf("session %s %w", session, ErrNotFound)
 	}
 	p := &Page{Info: info[0], Messages: []Message{}}
 	var sid, sub int64

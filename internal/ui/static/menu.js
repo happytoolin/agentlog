@@ -42,7 +42,7 @@ export function menu({ label, search, anyOf, onpick }) {
     const x = items.find((i) => i.value === v);
     text.textContent = v ? x?.short || x?.name || v : label;
     button.classList.toggle("on", !!v);
-    button.title = v ? x?.sub || x?.name || v : "";
+    button.title = v ? x?.sub || x?.name || v : `Filter by ${label.toLowerCase()}`;
   }
 
   button.onclick = () => {

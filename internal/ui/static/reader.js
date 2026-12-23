@@ -1,7 +1,7 @@
 import { agentIcon, agentName } from "./icons.js";
 import { group } from "./tools.js";
 import { anyOf, exactly, mark, markdown } from "./render.js";
-import { $, api, base, clock, dayName, h, icon, keyOf, plural, shortDate, shortModel, store, titleOf, tokens } from "./util.js";
+import { $, api, base, clock, copy, dayName, h, icon, keyOf, plural, problem, shortDate, shortModel, store, titleOf, tokens } from "./util.js";
 
 const PAGE = 100;
 // Notes that Claude Code writes as messages of the user: how they start, and what they are.
@@ -12,7 +12,7 @@ const RESUME = { claude: (id) => `claude --resume ${id}`, codex: (id) => `codex 
 // reader shows one conversation. on has: open(session), project(cwd), place(ref), toast(text), query().
 export function reader(on) {
   const sc = $("scroll"), box = $("messages");
-  let s = null, run = 0, from = 0, to = 0, count = 0, hit = "", filling = 0, marks = [], finds = [], found = -1, findRun = 0;
+  let s = null, run = 0, from = 0, to = 0, count = 0, hit = "", filling = 0, marks = [], finds = [], found = -1, findRun = 0, missing = false;
   const id = () => ({ agent: s.agent, machine: s.machine, session: s.session });
 
   function open(session, { at = "", isHit = false, deleted = false } = {}) {
@@ -26,6 +26,10 @@ export function reader(on) {
       closeFind();
       loadOutline();
       loadRelated();
+    } else if (missing || $("marks").querySelector(".problem")) {
+      missing = false;
+      loadOutline();
+      loadRelated();
     }
     return read(at);
   }
@@ -35,13 +39,11 @@ export function reader(on) {
     document.title = titleOf(s) + " · agentlog";
     const when = s.started ? `${dayName(s.started)}, ${clock(s.started)}` : "";
     const parts = [s.cwd ? h("button", { className: "link", title: `Show only ${s.cwd}`, onclick: () => on.project(s.cwd) }, base(s.cwd)) : null,
-      s.branch, agentName(s.agent), s.machine, when].filter(Boolean);
+      s.branch !== "HEAD" && s.branch, agentName(s.agent), s.machine, when].filter(Boolean);
     $("sub").replaceChildren(...parts.flatMap((x, i) => (i ? [" · ", x] : [x])));
     $("logo").replaceChildren(agentIcon(s.agent));
     $("delete").title = s.deleted ? "Delete forever" : "Delete this session (⌫)";
     $("restore").hidden = !s.deleted;
-    const resume = RESUME[s.agent] ? "Copy the command that resumes this session" : "Copy the session ID";
-    $("resume").title = $("resume").ariaLabel = resume;
   }
 
   function close() {
@@ -58,6 +60,7 @@ export function reader(on) {
     const me = ++run;
     box.replaceChildren();
     $("usage").replaceChildren();
+    const slow = setTimeout(() => { if (me === run) box.replaceChildren(h("p", { className: "note" }, "Loading…")); }, 300);
     try {
       const p = await api("session", { ...id(), limit: PAGE, ...(at ? { at } : {}) });
       if (me !== run) return;
@@ -74,7 +77,12 @@ export function reader(on) {
       await fill();
       follow();
     } catch (err) {
-      if (me === run) box.replaceChildren(h("p", { className: "note" }, err.message));
+      if (me !== run) return;
+      box.replaceChildren(err.status === 404
+        ? problem("This session is not here", new Error(`${agentName(s.agent)} session ${s.session} is not in the index. It may be deleted, or not synced from ${s.machine || "its machine"} yet.`), () => read(at))
+        : problem("Could not open this session", err, () => read(at)));
+    } finally {
+      clearTimeout(slow);
     }
   }
 
@@ -159,7 +167,7 @@ export function reader(on) {
     if (!s || filling === me) return;
     const down = to < count && sc.scrollTop + sc.clientHeight > sc.scrollHeight - 1500;
     const up = !down && from > 0 && sc.scrollTop < 1000;
-    if (!down && !up) return;
+    if ((!down && !up) || box.querySelector(":scope > .problem")) return;
     filling = me;
     try {
       const offset = down ? to : Math.max(0, from - PAGE), limit = down ? PAGE : from - offset;
@@ -176,7 +184,9 @@ export function reader(on) {
       }
       paint();
     } catch (err) {
-      on.toast("Could not load more: " + err.message);
+      if (me !== run) return;
+      const p = problem("Could not load more messages", err, () => { p.remove(); fill(); });
+      down ? box.append(p) : box.prepend(p);
       return;
     } finally {
       if (filling === me) filling = 0;
@@ -251,13 +261,18 @@ export function reader(on) {
   async function loadOutline() {
     marks = [];
     $("marks").replaceChildren();
+    $("outline").classList.add("none"); // until it is known that there are prompts
     const me = s;
     try {
       const r = await api("outline", id());
       if (s !== me) return;
       for (const m of r.marks) m.text = m.text.replace(/<\/?pasted_content[^>]*>/g, " ").trim() || "Pasted text";
       marks = r.marks.filter((m, i) => m.kind === "summary" || m.text !== r.marks[i - 1]?.text);
-    } catch { return; }
+    } catch (err) {
+      if (s === me) missing = !!err.offline;
+      if (s === me && !err.offline && err.status !== 404) { $("marks").replaceChildren(problem("Could not load the prompts", err, loadOutline)); $("outline").classList.remove("none"); }
+      return;
+    }
     let day = "";
     $("marks").replaceChildren(...marks.flatMap((m, i) => {
       const d = m.ts ? dayName(m.ts) : "", out = d && d !== day ? [h("h3", {}, (day = d))] : [];
@@ -328,6 +343,7 @@ export function reader(on) {
       if (me !== findRun) return;
       finds = r.marks;
     } catch (err) {
+      if (me === findRun) $("find-count").textContent = "Could not search";
       return on.toast("Could not search: " + err.message);
     }
     // Start at the first match after the place on the screen.
@@ -369,6 +385,7 @@ export function reader(on) {
     try {
       r = await api("related", { agent: s.agent, session: s.session });
     } catch (err) {
+      if (s !== me || err.offline) return;
       return on.toast("Could not load the helper sessions: " + err.message);
     }
     if (s !== me) return;
@@ -382,14 +399,33 @@ export function reader(on) {
     el.hidden = !el.children.length;
   }
 
-  $("resume").onclick = async () => {
-    const f = RESUME[s.agent];
-    await navigator.clipboard.writeText(f ? f(s.session) : s.session);
-    on.toast(f ? "Copied the resume command" : "Copied the session ID");
+  // handoff is the text that lets any agent continue this session: what it is, and how to read it.
+  function handoff() {
+    const last = 40, cut = (t) => { t = t.replace(/\s+/g, " ").trim(); return t.length > 200 ? t.slice(0, 200) + "…" : t; };
+    const skip = Math.max(0, count - last), resume = RESUME[s.agent]?.(s.session);
+    return [
+      "Continue the agent session below. Read it before you do anything, then tell me in a few lines where it stopped and carry on from there.",
+      "",
+      `Title: ${cut(titleOf(s))}`,
+      `Session ID: ${s.session}`,
+      `Agent: ${agentName(s.agent)}${s.model ? ` (${s.model})` : ""}, on machine ${s.machine}`,
+      s.cwd && `Folder: ${s.cwd}${s.branch && s.branch !== "HEAD" ? ` (branch ${s.branch})` : ""}`,
+      s.ended && `Last active: ${new Date(s.ended).toLocaleString("sv").slice(0, 16)}${count ? `, ${plural(count, "message")}` : ""}`,
+      "",
+      "How to read it, with agentlog:",
+      `- MCP: call the tool session with session_id "${s.session}"${skip ? ` and offset ${skip} for the last ${last} messages, then go back as far as you need` : ""}. Use search with the same session_id to find details; include_tools adds commands and output.`,
+      `- Shell: agentlog session ${skip ? `--offset ${skip} ` : ""}${s.session}`,
+      resume && `- In ${agentName(s.agent)} on ${s.machine} you can also reopen it: ${resume}`,
+      "",
+      "Check the current state of the files first: they may have changed since. The session is history, so do not run its old commands again without a reason.",
+    ].filter((x) => x || x === "").join("\n");
+  }
+  $("handoff").onclick = async () => {
+    on.toast(await copy(handoff()) ? "Copied. Paste it into any agent to continue this session there." : "Your browser did not allow copying.");
   };
 
-  for (const [b, name] of [["open-find", "find"], ["toggle-outline", "outline"], ["tools", "tools"], ["resume", "copy"], ["delete", "trash"], ["back", "back"],
+  for (const [b, name] of [["open-find", "find"], ["toggle-outline", "outline"], ["tools", "tools"], ["handoff", "ai"], ["delete", "trash"], ["back", "back"],
     ["find-prev", "up"], ["find-next", "down"], ["find-close", "close"], ["outline-close", "close"]]) $(b).prepend(icon(name));
 
-  return { open, close, step, openFind, get session() { return s; }, get finding() { return !$("find").hidden; } };
+  return { open, close, step, openFind, get session() { return s; }, handoff: () => $("handoff").click(), get loaded() { return !!box.querySelector(".msg"); }, get finding() { return !$("find").hidden; } };
 }

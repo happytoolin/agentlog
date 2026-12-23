@@ -2,7 +2,8 @@ import { agentIcon, agentName } from "./icons.js";
 import { insights } from "./insights.js";
 import { menu } from "./menu.js";
 import { reader } from "./reader.js";
-import { $, api, base, clock, dayName, h, icon, isCheck, keyOf, plural, shortDate, shortModel, store, titleOf } from "./util.js";
+import "./tooltip.js";
+import { $, api, base, clock, dayName, h, icon, isCheck, keyOf, plural, problem, shortDate, shortModel, store, titleOf } from "./util.js";
 
 const PAGE = 100;
 const state = {
@@ -34,7 +35,9 @@ function setProject(cwd) {
 }
 
 async function loadMeta() {
-  const m = await api("meta");
+  let m;
+  try { m = await api("meta"); } catch (err) { $("status").textContent = "Not connected"; $("status").title = err.message; return; }
+  state.version = m.version;
   state.charts = m.charts;
   const all = (id) => m.facets[id] || [];
   filters.agent.items([{ value: "", name: "All agents" }, ...all("agent").map((f) => ({ value: f.name, name: agentName(f.name), count: f.count, icon: () => agentIcon(f.name) }))]);
@@ -101,7 +104,9 @@ async function loadList(more = false) {
   try {
     data = await api("sessions", params, null, state.search.signal);
   } catch (err) {
-    if (run === state.listRun) $("list").replaceChildren(h("p", { className: "note" }, err.message));
+    if (run !== state.listRun || err.name === "AbortError") return;
+    const p = problem(more ? "Could not load more sessions" : "Could not load the sessions", err, () => { p.remove(); loadList(more); });
+    more ? $("list").append(p) : $("list").replaceChildren(p);
     return;
   } finally {
     clearTimeout(slow);
@@ -177,6 +182,11 @@ function marked(snippet) {
   return snippet.split(/(«[^»]*»)/).map((p) => (p[0] === "«" && p.at(-1) === "»" ? h("mark", {}, p.slice(1, -1)) : p));
 }
 
+// about is the tooltip of a session: what its row has no room for.
+const about = (s) => [titleOf(s).slice(0, 300), s.cwd, [agentName(s.agent), s.model, s.machine, s.branch && s.branch !== "HEAD" && `branch ${s.branch}`].filter(Boolean).join(" · "),
+  [s.started && `${shortDate(s.started)}, ${clock(s.started)}`, s.ended && s.ended !== s.started && `${shortDate(s.ended)}, ${clock(s.ended)}`].filter(Boolean).join(" to "),
+  plural(s.messages, "message")].filter(Boolean).map((x) => x.replace(/\s+/g, " ")).join("\n");
+
 function row(s, i, { dated, fold, rest = [], child, depth = 0 }) {
   const left = state.deleted ? Math.max(1, Math.ceil((s.purge - Date.now()) / 864e5)) : 0;
   const info = [s.cwd && base(s.cwd), s.machine, shortModel(s.model), s.helpers ? plural(s.helpers, "helper") : ""];
@@ -185,14 +195,13 @@ function row(s, i, { dated, fold, rest = [], child, depth = 0 }) {
   box.onclick = (e) => { e.stopPropagation(); pick(i, box.checked, e.shiftKey, all); };
   const more = fold ? h("button", { className: "fold", tabIndex: -1, title: folded ? `Show ${rest.length} more with this title` : "Show only the last one" }, folded ? `+${rest.length}` : "−") : null;
   if (more) more.onclick = (e) => { e.stopPropagation(); folded ? state.unfolded.add(fold) : state.unfolded.delete(fold); drawList(); };
-  const el = h("div", { className: "row" + (child ? " child" : "") + (view.session && keyOf(view.session) === keyOf(s) ? " open" : ""), title: titleOf(s), role: "option", data: { key: keyOf(s), ...(depth ? { depth } : {}) } },
+  const el = h("div", { className: "row" + (child ? " child" : "") + (view.session && keyOf(view.session) === keyOf(s) ? " open" : ""), title: about(s), role: "option", data: { key: keyOf(s), ...(depth ? { depth } : {}) } },
     child ? h("span", {}) : agentIcon(s.agent),
     h("span", { className: "name" }, s.helper && !depth ? h("span", { className: "helper", title: "Started by another session" }, "↳ ") : null, titleOf(s)),
     h("time", {}, more, dated ? shortDate(s.ended) : s.ended ? clock(s.ended) : ""),
     s.snippet ? h("span", { className: "snip" }, marked(s.snippet)) : null,
     h("div", { className: "foot" }, h("span", { className: "info" }, info.filter(Boolean).join(" · ")),
       h("span", { className: "count" }, state.deleted ? `${plural(left, "day")} left` : s.messages.toLocaleString())), box);
-  if (!state.deleted) el.querySelector(".count").title = plural(s.messages, "message");
   el.ariaSelected = el.classList.contains("open");
   el.onclick = (e) => (e.metaKey || e.ctrlKey ? pick(i, !box.checked, false, all) : e.shiftKey ? pick(i, true, true) : openSession(s, { at: s.ref, isHit: true }));
   return el;
@@ -200,7 +209,7 @@ function row(s, i, { dated, fold, rest = [], child, depth = 0 }) {
 
 $("list").onscroll = (e) => {
   const l = e.target;
-  if (!state.deleted && !query() && state.rows.length < state.total && !state.loadingMore && l.scrollTop + l.clientHeight > l.scrollHeight - 600) {
+  if (!state.deleted && !query() && state.rows.length < state.total && !state.loadingMore && !l.querySelector(":scope > .problem") && l.scrollTop + l.clientHeight > l.scrollHeight - 600) {
     state.loadingMore = true;
     loadList(true).finally(() => (state.loadingMore = false));
   }
@@ -419,7 +428,7 @@ document.onkeydown = (e) => {
     return;
   }
   if (field) return;
-  const act = view.session && { n: () => view.step(1), p: () => view.step(-1), f: () => view.openFind(), t: () => $("tools").click() }[e.key];
+  const act = view.session && { n: () => view.step(1), p: () => view.step(-1), f: () => view.openFind(), t: () => $("tools").click(), c: () => view.handoff() }[e.key];
   if (act) { e.preventDefault(); act(); return; }
   if (e.key === "Backspace" || e.key === "Delete") {
     e.preventDefault();
@@ -429,5 +438,31 @@ document.onkeydown = (e) => {
 };
 
 readURL();
-loadMeta().catch((err) => ($("status").textContent = err.message));
+loadMeta();
+
+// ---- when the server stops, or something unexpected fails
+
+let waiting = false;
+addEventListener("agentlog-offline", async () => {
+  if (waiting) return;
+  waiting = true;
+  for (let n = 0; ; n++) {
+    let m;
+    try { m = await (await fetch("/api/meta")).json(); } catch { /* still away */ }
+    if (m) {
+      if (m.version !== state.version) return location.reload(); // the page of another version
+      break;
+    }
+    $("offline").hidden = false;
+    await new Promise((ok) => setTimeout(ok, 2000));
+  }
+  waiting = false;
+  $("offline").hidden = true;
+  loadMeta();
+  loadList();
+  if (view.session && !view.loaded) view.open(view.session, { at: place });
+});
+addEventListener("error", (e) => { if (e.message) toast("Something went wrong: " + e.message); });
+addEventListener("unhandledrejection", (e) => { if (e.reason?.name !== "AbortError") toast("Something went wrong: " + (e.reason?.message || e.reason)); });
+
 loadList();

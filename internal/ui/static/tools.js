@@ -1,4 +1,4 @@
-import { api, h, icon, plural, toolName } from "./util.js";
+import { api, h, icon, plural, problem, toolName } from "./util.js";
 import { block, code, diff, langOf, patch } from "./render.js";
 
 const first = (o, ...names) => names.map((n) => o?.[n]).find((v) => v != null && v !== "");
@@ -120,7 +120,7 @@ export function group(tools, { session, after, cwd }) {
   const names = tools.calls.slice(0, 4).map((c) => (n === c.count ? toolName(c.name) : `${c.count} ${toolName(c.name)}`));
   if (tools.calls.length > 4) names.push(`${tools.calls.length - 4} more`);
   const list = h("div", { className: "calls" });
-  const el = h("details", { className: "tools" }, h("summary", {}, icon("tools"), h("b", {}, n ? plural(n, "tool call") : plural(tools.events, "tool event")), h("span", {}, names.join(", "))), list);
+  const el = h("details", { className: "tools" }, h("summary", { title: tools.calls.map((c) => `${c.count} × ${toolName(c.name)}`).join("\n") }, icon("tools"), h("b", {}, n ? plural(n, "tool call") : plural(tools.events, "tool event")), h("span", {}, names.join(", "))), list);
   let events = [], loading;
   const open = new Set();
 
@@ -139,15 +139,18 @@ export function group(tools, { session, after, cwd }) {
     });
     list.replaceChildren(...rows);
     if (el.more) {
-      const b = h("button", { className: "link", onclick: () => { b.textContent = "Loading…"; load(); } }, "Show more");
+      const b = h("button", { className: "link", onclick: () => { b.textContent = "Loading…"; loading = null; el.load(); } }, "Show more");
       list.append(b);
     }
     el.dispatchEvent(new Event("drawn", { bubbles: true }));
   }
   el.load = (all) => {
     if (!loading || (all && el.more)) {
-      if (!loading) list.replaceChildren(h("p", { className: "path" }, "Loading…"));
-      loading = load(all).catch((err) => { loading = null; list.replaceChildren(h("p", { className: "path" }, err.message)); });
+      if (!events.length) list.replaceChildren(h("p", { className: "path" }, "Loading…"));
+      loading = load(all).catch((err) => { loading = null; 
+        const retry = () => el.load(all);
+        if (!events.length) list.replaceChildren(problem("Could not load the tool calls", err, retry));
+        else list.lastChild.replaceWith(problem("Could not load more tool calls", err, retry)); });
     }
     return loading;
   };

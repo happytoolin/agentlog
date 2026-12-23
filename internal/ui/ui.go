@@ -133,6 +133,8 @@ func (s *server) api(fn func(*http.Request) (any, error)) http.HandlerFunc {
 			code := http.StatusInternalServerError
 			if errors.As(err, &badRequest{}) {
 				code = http.StatusBadRequest
+			} else if errors.Is(err, index.ErrNotFound) {
+				code = http.StatusNotFound
 			}
 			w.WriteHeader(code)
 			v = map[string]string{"error": err.Error()}

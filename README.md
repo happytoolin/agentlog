@@ -201,6 +201,8 @@ conversations with their tool calls, models, context size and compactions. It al
 
 - Tool calls fold into one line per group. Open one to see commands, output, and edits as diffs.
 - The outline lists your prompts in a long session, and find looks through all of it, tool calls too.
+- The sparkle button copies a prompt with the session ID and how to read it. Paste it into any agent, on any of your
+  machines, to carry on there.
 - Filter by agent, project, machine and time. The address keeps your filters and your place, so reload and back work.
 
 | Key | |
@@ -210,6 +212,7 @@ conversations with their tool calls, models, context size and compactions. It al
 | <kbd>n</kbd> <kbd>p</kbd> | Next and previous prompt |
 | <kbd>f</kbd> | Find in this session |
 | <kbd>t</kbd> | Show or hide all tool calls |
+| <kbd>c</kbd> | Copy a prompt that continues the session in any agent |
 | <kbd>⌫</kbd> | Delete the session |
 
 ![Search results with one hit open](docs/search.png)
