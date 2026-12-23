@@ -76,10 +76,16 @@ func (q *Query) Close() error { return q.db.Close() }
 
 // Result is a query result as column names and rows of JSON-friendly values.
 type Result struct {
-	Columns   []string `json:"columns"`
-	Rows      [][]any  `json:"rows"`
-	Truncated bool     `json:"truncated,omitempty"`
-	Note      string   `json:"note,omitempty"`
+	Reason     string   `json:"truncation_reason,omitempty"`
+	KeepWindow bool     `json:"-"`
+	Backend    string   `json:"backend,omitempty"`
+	Indexed    string   `json:"indexed_at,omitempty"`
+	NextOffset *int     `json:"next_offset,omitempty"`
+	Offset     *int     `json:"-"`
+	Columns    []string `json:"columns"`
+	Rows       [][]any  `json:"rows"`
+	Truncated  bool     `json:"truncated,omitempty"`
+	Note       string   `json:"note,omitempty"`
 }
 
 // ErrNotReadOnly is returned for statements other than SELECT.
@@ -89,6 +95,11 @@ var ErrNotReadOnly = errors.New("only one SELECT statement is allowed")
 // cut to maxCell characters. The row limit is applied inside DuckDB, so a query without
 // LIMIT does not load its whole result.
 func (q *Query) Select(ctx context.Context, sqlText string, maxRows, maxCell int) (*Result, error) {
+	return q.SelectBounded(ctx, sqlText, 0, maxRows, maxCell)
+}
+
+// SelectBounded also caps the encoded rows collected for MCP before rendering.
+func (q *Query) SelectBounded(ctx context.Context, sqlText string, budget, maxRows, maxCell int) (*Result, error) {
 	sqlText = strings.TrimRight(strings.TrimSpace(sqlText), "; \t\n")
 	conn, err := q.db.Conn(ctx)
 	if err != nil {
@@ -128,10 +139,11 @@ func (q *Query) Select(ctx context.Context, sqlText string, maxRows, maxCell int
 	}
 	defer rows.Close()
 	cols, _ := rows.Columns()
-	res := &Result{Columns: cols, Rows: [][]any{}}
+	res := &Result{Backend: "parquet", Columns: cols, Rows: [][]any{}}
 	for rows.Next() {
 		if len(res.Rows) >= maxRows {
 			res.Truncated = true
+			res.Reason = "row_limit"
 			break
 		}
 		vals := make([]any, len(cols))
@@ -144,6 +156,21 @@ func (q *Query) Select(ctx context.Context, sqlText string, maxRows, maxCell int
 		}
 		for i, v := range vals {
 			vals[i] = jsonValue(v, maxCell)
+		}
+		if budget > 0 {
+			b, err := json.Marshal(vals)
+			if err != nil {
+				return nil, err
+			}
+			if len(b) >= budget {
+				if len(res.Rows) == 0 {
+					return nil, errors.New("SQL row exceeds the response budget. Select fewer columns or reduce max_cell")
+				}
+				res.Truncated = true
+				res.Reason = "byte_budget"
+				break
+			}
+			budget -= len(b)
 		}
 		res.Rows = append(res.Rows, vals)
 	}
@@ -198,6 +225,14 @@ func cut(s string, n int) string {
 	return string(r[:n]) + fmt.Sprintf("… [%d more characters]", len(r)-n)
 }
 
+func (r *Result) Page(offset int) {
+	r.Offset = &offset
+	if r.Truncated {
+		next := offset + len(r.Rows)
+		r.NextOffset = &next
+	}
+}
+
 // Markdown renders a result as a compact table for agents and terminals.
 func (r *Result) Markdown() string {
 	var b strings.Builder
@@ -219,8 +254,10 @@ func (r *Result) Markdown() string {
 		b.WriteString("| " + strings.Join(cells, " | ") + " |\n")
 	}
 	fmt.Fprintf(&b, "\n%d rows", len(r.Rows))
-	if r.Truncated {
-		b.WriteString(" (truncated: add filters or a smaller limit)")
+	if r.NextOffset != nil {
+		fmt.Fprintf(&b, " (next page: offset %d)", *r.NextOffset)
+	} else if r.Truncated {
+		b.WriteString(" (truncated: narrow your query)")
 	}
 	b.WriteString("\n")
 	if r.Note != "" {

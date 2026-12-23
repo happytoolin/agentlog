@@ -56,9 +56,11 @@ sql = "SELECT machine, count(DISTINCT session_id) FROM t GROUP BY 1 ORDER BY 2 D
 
 ### S3 keys
 
-agentlog takes the first of these that is set: `access_key_id` and `secret_access_key` in the config, the environment
-(`AGENTLOG_S3_ACCESS_KEY_ID` and `AGENTLOG_S3_SECRET_ACCESS_KEY`, or the same with `R2_` or `AWS_`), `keychain`, `key_command`,
-`env_file`, and last the AWS credential chain (profiles, SSO, roles).
+Explicit sources take priority in this order. First come inline credentials, then the keychain, key command and environment file.
+After these, agentlog checks complete pairs in the environment (AGENTLOG_S3_, R2_, AWS_) and finally the AWS credential chain.
+Use `agentlog keys` to see the selected source. A scheduler may have a different environment.
+Keychain entries are scoped to endpoint and bucket. Re-enter keys from pre-release bucket-only builds with `agentlog keys set`.
+Remote HTTP needs an explicit `allow_http = true` under `[s3]`. Prefer HTTPS. Plain HTTP exposes transcript contents in transit.
 
 `key_command` runs in the shell and has a minute to print the keys, as `NAME=value` lines or as the JSON of AWS's
 [`credential_process`](https://docs.aws.amazon.com/sdkref/latest/guide/feature-process-credentials.html). With 1Password, for example:
@@ -80,7 +82,7 @@ with an error; it never falls back to another one.
 - `sync` merges the part files of each finished month into one compact file.
 - `push` uploads this machine's folders. It removes a remote file only when compaction or redaction replaced it (listed in
   the folder's `.superseded` file), and moves it to `.trash/<date>/` in the bucket first. A file that is only missing
-  locally is kept, and `pull` restores it. `agentlog trash` lists the trash; `agentlog trash empty` deletes it.
+  locally is kept, and `pull` restores it while the original archive identity remains available. `agentlog trash` lists the trash; `agentlog trash empty` deletes it.
 - `pull` downloads the folders of the other machines. `push` uploads each folder's `.superseded` file after the new files, and
   `pull` ignores the files it names, so pulling while another machine replaces files does not leave both copies.
 
@@ -129,3 +131,65 @@ DuckDB is linked in with cgo, so a C compiler is needed. The release workflow bu
 (amd64) on GitHub runners. The macOS archives (arm64, amd64) are built on a Mac with `scripts/release-darwin.sh <tag>`,
 which also updates the Homebrew formula (`scripts/brew.sh <tag>`).
 The pictures in `docs/` come from `scripts/screenshots.mjs`, which invents its sessions.
+
+## Agent access
+
+The default connection is read-only and can search all configured machines. The optional
+`agentlog mcp --no-sql` removes the SQL tool. For a narrower connection, configure an MCP client
+manually with a command like the following, using the exact working directory as stored.
+
+```json
+{"command":"agentlog","args":["mcp","--project","/home/me/project"]}
+```
+
+This profile exposes only health, search and sessions. It scans Parquet with an exact, case-sensitive
+working-directory filter on each row. Rows without a matching directory are excluded, including some
+events of the same session. It does not constrain a separate CLI, plugin or direct filesystem access.
+Remove any wider connection separately. Avoid connecting agents you do not trust with the selected history.
+
+Use `agentlog search --skip-counts` or MCP `skip_counts` to skip exact index totals on broad searches.
+Search scans use plain words ordered newest first. Phrase, prefix and relevance search require indexing.
+Search results include event references. Use the structured `next_offset` for paged session results.
+If an MCP result exceeds 128 KiB, request fewer columns, less text or a smaller window. A zero-sized
+context window returns only the referenced hit. Check `health` before relying on a recent conversation.
+
+## Upgrading and recovery
+
+1. Stop older writers and restart MCP clients and the browser after upgrading. Keep a protected, verified
+   copy of the archive and state, including hidden files. Older versions used a different writer lock.
+2. Check `agentlog status` and `agentlog redact --check`. Review matches before the next sync. A sync
+   checks this machine's older partitions against the expanded metadata rules and rewrites matching rows.
+   Replacements are irreversible. Run `agentlog redact --filters` separately to apply external filters to older rows.
+3. Run `agentlog sync`, `agentlog health`, `agentlog doctor` and another `agentlog redact --check` on each owner.
+   Review bucket trash, prior object versions, offline copies and original files separately. Rotate exposed keys.
+   Rebuild the index with `agentlog index --rebuild` after a failed rewrite once the problem is resolved.
+   A disabled index stays on disk until removed. Protect the state directory and review old file permissions.
+4. Use `agentlog health` for the latest sync outcome. The timestamps identify the last successful stage.
+   A failed or interrupted writer can leave the index unavailable until a successful sync or rebuild.
+   Exit 3 means a partial backup or degraded health. Exit 1 means an operational error. Exit 2 indicates usage errors.
+
+Keep the same machine ID and store location after the first sync. The state directory records the archive ID,
+absolute path and machine. When a volume disappears, reconnect it at its original location. Restore a complete
+backup with its original `.agentlog-id` and deletion records before reusing old offsets. A Parquet-only mirror
+does not include this identity or deletion records. Do not fabricate an ID or delete the old state to bypass a check.
+
+For an independent archive, use new `AGENTLOG_HOME` and `AGENTLOG_STATE` directories, unset `AGENTLOG_CONFIG`,
+and specify a different store and a unique machine name. To recover from a trusted bucket without old state,
+use a fresh configuration, review the bucket and credentials, then pull before enabling scheduled writes.
+Check the results against the old archive before removing anything. Expired original transcripts cannot be
+recreated from offsets. Retain independent backups for recovery.
+
+### Checking backup integrity
+
+Run `agentlog doctor --copies` periodically to compare SHA-256 digests for the current local Parquet files
+against all configured mirrors and this machine's copies on S3. This reads each expected object in full
+and can incur cloud transfer charges. It cannot detect a file missing everywhere. New uploads include
+a digest checked on download. Older objects without that metadata still get a size check.
+
+## Removing agentlog
+
+Run `agentlog schedule remove`, uninstall the agentlog plugin in each connected client and remove agentlog
+entries from MCP settings and skill directories. Stop running UI and MCP processes. Remove stored keychain
+credentials with `agentlog keys remove` while the old configuration is available. Revoke dedicated cloud credentials.
+Uninstall the binary. Separately review the configuration, any key file, store, state directory, mirrors, remote
+bucket, version history and trash. Uninstalling the program leaves these data in place.

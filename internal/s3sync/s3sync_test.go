@@ -364,3 +364,29 @@ func TestSyncDeletionsSharesLists(t *testing.T) {
 		t.Fatalf("after loss b has %q", got)
 	}
 }
+
+func TestPullChecksSizeAndLayout(t *testing.T) {
+	f, c := setup(t)
+	root := t.TempDir()
+	k := dirA + "part-1.parquet"
+	write(t, root, k, "good")
+	f.objects["p/"+k] = "longer"
+	f.objects["p/unrelated.parquet"] = "x"
+	f.hook = func(w http.ResponseWriter, method, key string) bool {
+		if method == "GET" && key == "p/"+k {
+			io.WriteString(w, "bad")
+			return true
+		}
+		return false
+	}
+	if _, err := c.Pull(context.Background(), root, "b"); err == nil {
+		t.Fatal("accepted incomplete download")
+	}
+	b, _ := os.ReadFile(filepath.Join(root, k))
+	if string(b) != "good" {
+		t.Fatal("overwrote original")
+	}
+	if _, err := os.Stat(filepath.Join(root, "unrelated.parquet")); !os.IsNotExist(err) {
+		t.Fatal("downloaded unrelated object")
+	}
+}

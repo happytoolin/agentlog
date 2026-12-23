@@ -18,14 +18,24 @@ import (
 	"github.com/happytoolin/agentlog/internal/deletions"
 	"github.com/happytoolin/agentlog/internal/extract"
 	"github.com/happytoolin/agentlog/internal/index"
+	"github.com/happytoolin/agentlog/internal/state"
 	"github.com/happytoolin/agentlog/internal/store"
 )
 
 //go:embed static
 var static embed.FS
 
+// Privacy deliberately excludes credentials, shell commands and custom patterns.
+type Privacy struct {
+	Sources, Presets        []string
+	Cloud, Off              bool
+	Mirrors, Rules, Filters int
+	Interval                string
+}
+
 // Options configure Serve.
 type Options struct {
+	Privacy                          Privacy
 	Root, StateDir, Machine, Version string
 	Port                             int
 	Charts                           []config.Chart
@@ -82,6 +92,9 @@ func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	files, _ := fs.Sub(static, "static")
 	mux.Handle("GET /", http.FileServerFS(files))
+	mux.HandleFunc("GET /api/health", s.api(func(*http.Request) (any, error) {
+		return map[string]any{"sync": state.ReadHealth(s.StateDir), "ready": index.Ready(s.StateDir), "privacy": s.Privacy}, nil
+	}))
 	mux.HandleFunc("GET /api/meta", s.api(s.meta))
 	mux.HandleFunc("GET /api/sessions", s.api(s.sessions))
 	mux.HandleFunc("GET /api/session", s.api(s.session))

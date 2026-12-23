@@ -387,3 +387,14 @@ dialog form { display: flex; justify-content: flex-end; gap: 8px; }
 #offline { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 24px); z-index: 7; padding: 9px 16px; border-radius: 9px; box-shadow: 0 6px 24px #0003; text-align: center; font-size: 13px; background: var(--danger); color: light-dark(#fff, #1c1d20); }
 #offline code { font: 12px var(--mono); }
 .offscreen { position: fixed; top: 0; left: -999px; }
+
+#health { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:9px 16px; border:0; border-top:1px solid var(--line); border-radius:0; font-size:12px; background:transparent; color:var(--accent); }
+#health:hover { background:var(--hover); }
+#sync-state { color:var(--dim); }
+#sync-state::before { content:""; display:inline-block; width:7px; height:7px; margin-right:7px; border-radius:50%; background:currentColor; }
+#health.issue #sync-state { color:var(--danger); }
+#health-details { display:grid; grid-template-columns:auto 1fr; gap:8px 14px; padding:14px; background:var(--side); border-radius:8px; font-size:13px; }
+#health-details dt { color:var(--dim); }
+#health-details dd { margin:0; overflow-wrap:anywhere; text-align:right; }
+#privacy { max-width:min(440px, 92vw); }
+#privacy p { font-size:13px; }

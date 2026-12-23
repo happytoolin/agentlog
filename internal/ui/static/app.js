@@ -46,8 +46,41 @@ async function loadMeta() {
   const n = all("agent").reduce((a, f) => a + f.count, 0), at = m.updated ? Date.parse(m.updated) : 0;
   const day = at && dayName(at) === "Today" ? "" : shortDate(at) + " ";
   $("status").textContent = plural(n, "session");
-  $("status").title = at ? `Last sync: ${day}${clock(at)}` : "";
+  $("status").title = at ? `Index updated: ${day}${clock(at)}` : "";
 }
+
+let lastReady;
+async function loadHealth() {
+  const button = $("health"), status = $("sync-state");
+  try {
+    const { sync, ready, privacy: p } = await api("health");
+    const degraded = ["partial", "failed"].includes(sync.outcome);
+    const label = degraded ? "Needs attention" : sync.outcome === "running" ? "Sync started" :
+      !ready ? "Index out of date" : sync.outcome === "ok" ? "Last sync OK" : "No sync record";
+    status.textContent = label;
+    button.classList.toggle("issue", degraded || !ready);
+    $("health-summary").textContent = [label, sync.stage, sync.skipped ? plural(sync.skipped, "issue") : "",
+      degraded || !ready ? "Run agentlog sync, then agentlog doctor." : ""].filter(Boolean).join(" · ");
+    const format = (v) => v ? new Date(v).toLocaleString() : "No record";
+    const rows = [
+      ["Last attempt", format(sync.attempt)], ["Ingested", format(sync.ingest)],
+      ["Indexed", format(sync.indexed)], ["Cloud backup", p.Cloud ? format(sync.cloud) : "Off"],
+      ["Local mirrors", p.Mirrors ? format(sync.mirrors) : "Off"],
+      ["Sources", p.Sources?.join(", ") || "None"], ["Interval", p.Interval || "Unknown"],
+      ["Redaction", p.Off ? "Off" : [p.Presets?.join(", ") || "Default", plural(p.Rules, "rule"), plural(p.Filters, "filter")].join(" · ")],
+    ];
+    $("health-details").replaceChildren(...rows.flatMap(([label, value]) => [h("dt", {}, label), h("dd", {}, value)]));
+    if (lastReady === false && ready) { loadMeta(); loadList(); }
+    lastReady = ready;
+  } catch {
+    status.textContent = "Status unavailable";
+    $("health-summary").textContent = "Reconnect to agentlog to check the last sync.";
+    $("health-details").replaceChildren();
+  }
+}
+$("health").onclick = () => { loadHealth(); $("privacy").showModal(); };
+loadHealth();
+setInterval(() => { if (!document.hidden) loadHealth(); }, 30000);
 
 // ---- address: what is open and how the list is filtered, so a reload or a link comes back here
 
@@ -171,9 +204,15 @@ function drawList() {
   }
   if (!state.rows.length) {
     out.push(h("p", { className: "note" }, state.deleted ? "Nothing here. Deleted sessions stay for 7 days."
-      : filtered() ? "No sessions match." : "No sessions yet. Run agentlog sync."));
+      : filtered() ? "No sessions match. Try fewer words. To search tool output, use agentlog search with --tools." : "No sessions yet. Run agentlog sync, then agentlog doctor."));
+    if (filtered() && !state.deleted) out.push(h("button", { className: "link", onclick: () => {
+      $("q").value = "";
+      Object.values(filters).forEach((f) => f.set(""));
+      refilter();
+    } }, "Clear search and filters"));
   }
   list.replaceChildren(...out);
+  activeOption();
   list.scrollTop = top;
   drawBulk();
 }
@@ -202,6 +241,7 @@ function row(s, i, { dated, fold, rest = [], child, depth = 0 }) {
     s.snippet ? h("span", { className: "snip" }, marked(s.snippet)) : null,
     h("div", { className: "foot" }, h("span", { className: "info" }, info.filter(Boolean).join(" · ")),
       h("span", { className: "count" }, state.deleted ? `${plural(left, "day")} left` : s.messages.toLocaleString())), box);
+  el.id = "session-" + i;
   el.ariaSelected = el.classList.contains("open");
   el.onclick = (e) => (e.metaKey || e.ctrlKey ? pick(i, !box.checked, false, all) : e.shiftKey ? pick(i, true, true) : openSession(s, { at: s.ref, isHit: true }));
   return el;
@@ -331,12 +371,19 @@ function openSession(s, { at = "", isHit = false, silent = false } = {}) {
     el.classList.toggle("open", on);
     el.ariaSelected = on;
   });
+  activeOption();
+}
+function activeOption() {
+  const row = $("list").querySelector(".row.open");
+  if (row) $("list").setAttribute("aria-activedescendant", row.id);
+  else $("list").removeAttribute("aria-activedescendant");
 }
 function closeSession(silent) {
   view.close();
   place = "";
   document.body.classList.remove("reading");
-  document.querySelectorAll(".row.open").forEach((el) => el.classList.remove("open"));
+  document.querySelectorAll(".row.open").forEach((el) => { el.classList.remove("open"); el.ariaSelected = false; });
+  activeOption();
   $("empty").hidden = state.insights;
   if (silent !== true) writeURL(true);
 }
@@ -403,7 +450,7 @@ let typing;
 $("q").oninput = () => { clearTimeout(typing); typing = setTimeout(() => { writeURL(); loadList(); }, 200); };
 
 document.onkeydown = (e) => {
-  if ($("confirm").open) return;
+  if ($("confirm").open || $("privacy").open) return;
   // The browser's own search sees only the loaded part of a session.
   if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === "f" && view.session && e.target !== $("find-text")) {
     e.preventDefault();

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Point the Homebrew formula in happytoolin/homebrew-happytap at a release.
-# Usage: scripts/brew.sh v0.1.0 [--print]   (after scripts/release-darwin.sh, which adds the macOS archives)
+# Usage: scripts/brew.sh v0.1.0 [--print]   (after publishing the complete release)
 set -eu
 v="${1:?usage: $0 <tag> [--print]}"
 repo="happytoolin/agentlog"

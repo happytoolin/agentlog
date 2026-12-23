@@ -6,7 +6,7 @@
 
 ### Your agents forget. agentlog doesn't.
 
-**A permanent archive of every coding agent session, and lossless context for the agents that wrote them.**
+**Search your coding sessions across agents and machines, even after a conversation is compacted.**
 
 [![CI](https://github.com/happytoolin/agentlog/actions/workflows/ci.yml/badge.svg)](https://github.com/happytoolin/agentlog/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/happytoolin/agentlog?include_prereleases&sort=date&label=release)](https://github.com/happytoolin/agentlog/releases)
@@ -27,15 +27,15 @@ replaces a long conversation with a short summary. What is left sits on one mach
 
 ### An archive that outlives the agent
 
-- **Every session, for good.** agentlog copies each transcript line by line, original included, and keeps it after the agent
+- **Keep the sessions you choose.** agentlog saves transcript lines with your redaction settings and keeps them after the agent
   deletes its file. Only you delete from the archive.
 - **Every agent and machine in one place.** Eight coding agents, one format, and a bucket of your own (Cloudflare R2, AWS S3, MinIO) to share it.
 - **Yours, in an open format.** Plain Parquet files that DuckDB, pandas or Spark can read. One binary, no account, no telemetry, and
-  API keys in known formats are redacted before anything is stored.
+  built-in redaction for common key formats. Treat the archive as sensitive.
 
 ### Lossless context for your agents
 
-- **Compaction stops being a loss.** Afterwards the agent is told that its earlier messages are still there word for word, and how to look them up.
+- **Recover context.** After compaction the agent learns how many messages are indexed and how to find them.
 - **Memory across sessions.** Any agent can search what any other agent did, on any machine: *"how did we fix this in March?"*
 - **Pick up anywhere.** Copy a session as a prompt and continue it in another agent.
 
@@ -104,14 +104,17 @@ for traces that you copy back from Daytona, E2B or containers.
 
 ## Quick start
 
+> This page describes main. The published v0.0.1 predates keychain support, health reporting and preview flags. Run `agentlog version` and `agentlog guide` for the installed build.
+
+Choose a local archive for one machine, add a mirror for an external drive, or enable S3 for multiple machines. The default stays local. A connected agent can read history across projects. Review [what stays visible](#redaction) before connecting it.
+
 Paste this into Claude Code, Codex, Cursor or any other coding agent:
 
 ```text
 Read https://raw.githubusercontent.com/happytoolin/agentlog/main/INSTALL.md and set up agentlog on this machine with me.
 ```
 
-Your agent installs agentlog, finds your agent data, asks what to back up, how often and where, and schedules the job. S3 keys
-go into a file you edit yourself, never into the chat.
+Your agent installs agentlog, finds your agent data, asks what to back up, how often and where, and schedules the job. With S3, enter credentials yourself in a terminal. Never send them in chat.
 
 ### Or by hand
 
@@ -128,7 +131,7 @@ macOS and Linux, into `~/.local/bin`:
 curl -fsSL https://raw.githubusercontent.com/happytoolin/agentlog/main/install.sh | sh
 ```
 
-Windows: see [INSTALL.md](INSTALL.md), or take an archive from [Releases](https://github.com/happytoolin/agentlog/releases). With Go 1.26+ and
+Windows: see [INSTALL.md](INSTALL.md), or take an archive from [Releases](https://github.com/happytoolin/agentlog/releases). With Go 1.26.12+ and
 a C compiler:
 
 ```sh
@@ -141,8 +144,11 @@ Then set it up:
 
 ```sh
 agentlog detect                       # what agent data is on this machine
+agentlog init --machine laptop --sources detected --dry-run  # inspect before saving
 agentlog init --machine laptop --sources detected --interval 1h
 agentlog sync                         # the first run reads everything
+agentlog health                       # last sync and backup stages as JSON
+agentlog doctor                       # compare transcripts and archive
 agentlog schedule install             # launchd, systemd timer, cron or Task Scheduler
 agentlog ui                           # browse it
 ```
@@ -177,12 +183,11 @@ When a conversation outgrows the context window, the agent compacts it: a summar
 decisions are gone. *Lossless context management* ([LCM](https://arxiv.org/abs/2605.04050)) means that the full history stays
 retrievable behind the summary. agentlog brings that to the agents you already use, with no proxy and no change to the agent:
 
-1. **Before a compaction**, a hook saves the conversation up to that point.
+1. **Before a compaction**, a hook starts a background sync. Recent turns can still be pending.
 2. **After it**, the agent gets a note like this one, next to its own summary:
 
-   > The earlier messages of this conversation were compacted, but agentlog still has them word for word: 711 messages, plus tool
-   > calls and output, under session_id 7f3c… When you need a detail that the summary leaves out, look it up instead of guessing or
-   > asking the user again.
+   > agentlog indexed 711 messages for this session. Recent turns may be pending. Redaction and text limits apply.
+   > Use search with the session ID and then context with the hit reference.
 
 3. **When it needs a detail**, it calls `search` and `context` and reads the original messages. Most searches take 1–20 ms.
 
@@ -194,6 +199,7 @@ tools and skills.
 ## Use it from agents
 
 ```sh
+agentlog connect --dry-run
 agentlog connect
 ```
 
@@ -237,6 +243,7 @@ The hooks need `sh`; on Windows that is Git Bash. Keep the scheduled sync: it co
 
 | Tool | What it does |
 |---|---|
+| `health` | Last sync outcome, index readiness and capabilities |
 | `search` | Ranked full-text search over messages and compaction summaries; with `include_tools`, also tool calls and output |
 | `context` | The messages around a hit |
 | `session` | One conversation, paged |
@@ -244,8 +251,9 @@ The hooks need `sh`; on Windows that is Git Bash. Keep the scheduled sync: it co
 | `stats` | Sessions, prompts, tool calls and tokens by agent, model, project, tool, day and more |
 | `sql` | One read-only DuckDB SELECT over every stored event |
 
-Every tool filters by agent, machine, project, branch and time, has a hard size limit, and tells the agent how to page. The tools
-cannot change the store. The CLI has the same queries:
+Tools are read-only. Search, sessions and stats accept filters. Session pages include a next offset when more events remain.
+MCP returns structured rows alongside Markdown, with a 128 KiB result budget. For reduced access, use `agentlog mcp --no-sql`
+or [restrict reads to an exact working directory](docs/reference.md#agent-access). CLI examples follow.
 
 ```sh
 agentlog search "duckdb appender" --since 30d
@@ -332,8 +340,10 @@ WHERE tool IS NOT NULL AND text LIKE '%npm test%' GROUP BY 1 ORDER BY 2 DESC LIM
 
 ## Redaction
 
-Text is redacted when a line is stored, so what the rules match never reaches the store, the bucket, the local copies or the search
-index. It is replaced with `[REDACTED:<kind>]`. This is the only change made to the original line.
+Built-in rules apply to message text, raw JSON, working directory, Git branch, model and tool name. Matches become
+`[REDACTED:<kind>]`. Source paths, session IDs, roles, event types, machine names and timestamps stay intact for references and sync.
+Sensitive values can remain. Protect the store and the search index. Custom filters can exclude structural JSON fields.
+The checker covers configured rules and excludes external filters. See [upgrading and recovery](docs/reference.md#upgrading-and-recovery).
 
 | Preset | Finds | Speed per core |
 |---|---|---|
@@ -397,6 +407,12 @@ echo "ask Jane Miller to review it" | agentlog redact --try   # ask [REDACTED:pe
 - If it fails, the sync stops and stores nothing unfiltered. The next sync continues from there.
 - Filters run on new lines. `agentlog redact --filters` runs them on everything this machine already stored, which cannot be undone. The
   model does about 130 KB/s on an 18-core MacBook, or two hours per GB.
+
+## Archive health
+
+Open **Privacy & sync** in the browser to check the last ingest, index, cloud and mirror stages separately.
+A partial run saves readable sources and exits with code 3. Check the errors, fix access and sync again.
+Use [the recovery guide](docs/reference.md#upgrading-and-recovery) before moving a store or removing agentlog.
 
 ## More
 

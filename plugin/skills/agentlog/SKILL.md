@@ -5,9 +5,11 @@ description: Search and read past AI agent sessions (Claude Code, Codex, Cursor,
 
 # Search past agent sessions
 
-agentlog stores every agent session from every machine of the user. If the
-`agentlog` MCP tools (search, sessions, session, context, stats, sql) are
+agentlog archives configured sources. Recent turns may be missing, redacted or shortened. If the
+`agentlog` MCP tools (health, search, sessions, session, context, stats, sql) are
 available, use them. Otherwise use the CLI below. Both are read-only.
+
+Check health for freshness if results are missing or recent. Respect restricted project mode. Never switch to the CLI to defeat a restriction. Prefer structured rows. Follow next_offset for session pages. Narrow truncated searches. Parquet scans use recent order and plain words. Context requires the index.
 
 ## Find
 

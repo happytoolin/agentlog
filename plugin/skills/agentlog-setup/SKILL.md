@@ -25,14 +25,16 @@ with its file count and size, and each one-time import that was found.
 
 ## 3. Ask the user
 
+Start with the storage choice. Offer local only by default, a local mirror for an extra drive, or S3 for multiple machines.
+Explain that default connections can read across projects, including tool output. Use the installed binary's guide if it differs from these instructions.
+
 1. **Machine name.** A short fixed id such as `laptop`, `macmini`, `work-pc`.
    It names this machine's folder in the store and must never change or be
    reused by another machine. Suggest one from the host name.
 2. **Live sources.** Which agents to back up continuously. Default: every live
    source that `detect` found (`--sources detected`).
 3. **Frequency.** How often to sync: `15m`, `30m`, `1h` (default) or `6h`.
-4. **Local store.** Default `~/.agentlog/store`. Size is about one fifth of the
-   transcript files.
+4. **Local store.** Default `~/.agentlog/store`. Allow room for the store, index and temporary rebuilds. Compression varies.
 5. **Extra local backups (optional).** Folders that get a mirror of the store,
    such as an external drive or NAS mount (`--copy-to`, repeatable).
 6. **S3 sync (optional).** Needed to share sessions between machines or keep an
@@ -45,7 +47,7 @@ with its file count and size, and each one-time import that was found.
    Ask whether this machine should also download the other machines' data
    (`--s3-pull`, default on).
 
-7. **Secrets.** Known key formats are always replaced before anything is stored
+7. **Secrets.** Common formats in text and display metadata are replaced by default
    (preset `secrets`). Offer `gitleaks` too: many more kinds of keys, and a slower
    first sync.
 8. **Personal data.** Off by default. Always ask this as its own question, and
@@ -63,7 +65,9 @@ with its file count and size, and each one-time import that was found.
 
 Pass the presets as `--redact`, such as `--redact secrets,gitleaks,pii`.
 
-## 4. Write the config
+## 4. Preview and write the config
+
+Run the planned command with `--dry-run` first. Show the sources, sizes, redaction example and destinations. Explain that source references and session IDs stay intact. Confirm the choices before writing. Never reuse existing state for a different machine or store.
 
 ```sh
 agentlog init --machine <id> --sources detected --interval 1h \
@@ -75,7 +79,7 @@ agentlog init --machine <id> --sources detected --interval 1h \
 
 ## 5. S3 keys: never ask the user to paste them into the chat
 
-Ask the user to run this in a terminal of their own (it needs one, so you cannot run
+Skip this entire step for local-only setups or an existing AWS role. Otherwise ask the user to run this in a terminal of their own (it needs one, so you cannot run
 it for them), and wait until they say it worked:
 
 ```sh
@@ -112,7 +116,7 @@ anything already stored, so they are safe to run again.
 
 ## 7. Connect the agents
 
-Run `agentlog connect </dev/null`. It lists the agents it found and what it would
+Run `agentlog connect --dry-run`. It lists the agents it found and what it would
 add, and changes nothing. Show the user the list, ask which ones they want, then:
 
 ```sh
@@ -134,6 +138,7 @@ stdio MCP server with command `agentlog mcp`.
 
 ## 8. Confirm
 
+Run `agentlog health` and `agentlog doctor`. A partial run needs attention. Show skipped counts without sensitive filenames. Verify a search and context lookup with a non-sensitive term the user selected if messages are available.
 Run `agentlog status` and show the user: sources, schedule, S3 state, and the
 event counts per agent and machine.
 

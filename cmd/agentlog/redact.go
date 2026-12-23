@@ -18,7 +18,7 @@ import (
 
 // rewriteVersion changes when Rewrite starts fixing something new, so stores written
 // before are scanned again.
-const rewriteVersion = "1"
+const rewriteVersion = "2"
 
 func redactMarker() string { return filepath.Join(config.StateDir(), "redact.done") }
 
@@ -107,6 +107,9 @@ them on lines that are already stored.
 			return errors.New("the config has no [[redact.filters]]")
 		}
 		return locked(func() error {
+			if err := beginWrite(c); err != nil {
+				return err
+			}
 			if _, err := doRedact(c, true, *filters, false); err != nil {
 				return err
 			}

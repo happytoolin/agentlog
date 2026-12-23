@@ -32,7 +32,12 @@ func Databases(c *config.Config) (int64, error) {
 			continue
 		}
 		key := "db|" + name
-		sig := dbSig(filepath.Join(config.Home(), src.DB))
+		dbPath := filepath.Join(config.Home(), src.DB)
+		if _, e := os.Stat(dbPath); e != nil && !os.IsNotExist(e) {
+			errs = append(errs, e)
+			continue
+		}
+		sig := dbSig(dbPath)
 		if sig == nil || (st.Files[key] != nil && equal(st.Files[key].Sig, sig)) {
 			continue
 		}

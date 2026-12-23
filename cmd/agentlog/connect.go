@@ -219,6 +219,7 @@ func addMCP(path, exe string) error {
 
 func cmdConnect(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
+	dry := fs.Bool("dry-run", false, "preview changes without installing anything")
 	yes := fs.Bool("yes", false, "do not ask first")
 	var ids []string
 	for _, a := range agentTargets {
@@ -248,10 +249,13 @@ Agents: %s (default: every one found)
 	if err != nil {
 		return err
 	}
-	return connect(ctx, config.Home(), schedule.StablePath(exe), only, *yes)
+	return planConnect(ctx, config.Home(), schedule.StablePath(exe), only, *yes, *dry)
 }
 
 func connect(ctx context.Context, home, exe string, only []string, yes bool) error {
+	return planConnect(ctx, home, exe, only, yes, false)
+}
+func planConnect(ctx context.Context, home, exe string, only []string, yes, dry bool) error {
 	var steps []connectStep
 	for _, a := range agentTargets {
 		if slices.Contains(only, a.ID) || len(only) == 0 && a.found(home) {
@@ -279,6 +283,12 @@ func connect(ctx context.Context, home, exe string, only []string, yes bool) err
 			work = true
 		}
 		fmt.Printf("  %-15s %s\n", st.Name, state)
+	}
+	if work {
+		fmt.Println("Connected agents can read archive history across projects and machines, including tool output.")
+	}
+	if dry {
+		return nil
 	}
 	if work && !yes {
 		fmt.Print("\nConnect these agents? [Y/n] ")

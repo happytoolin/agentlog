@@ -85,18 +85,29 @@ func (w *Writer) openAppender() error {
 	})
 }
 
-// Add buffers one row for partition p. Secrets in the text and raw line are redacted. Rows
-// of a session that was deleted for good are dropped.
-func (w *Writer) Add(p Partition, r *trace.Row) error {
+// Stable session IDs and source references are used by offsets, deletes and links.
+// Display metadata follows the same policy as transcript text.
+var protected = []string{"text", "raw", "cwd", "git_branch", "model", "tool"}
+
+// Add applies redaction to a new event. Importers can supply already filtered raw JSON.
+func (w *Writer) Add(p Partition, r *trace.Row) error            { return w.add(p, r, false) }
+func (w *Writer) AddFilteredRaw(p Partition, r *trace.Row) error { return w.add(p, r, true) }
+func (w *Writer) add(p Partition, r *trace.Row, filtered bool) error {
 	if _, ok := w.purged[deletions.Key{Agent: r.Agent, Session: r.SessionID}]; ok {
 		return nil
 	}
-	var err error
-	if r.Text, err = redact.Full(r.Text); err != nil {
-		return err
-	}
-	if r.Raw, err = redact.Full(r.Raw); err != nil {
-		return err
+	for _, field := range []*string{&r.Text, &r.Raw, &r.Cwd, &r.GitBranch, &r.Model, &r.Tool} {
+		if filtered && field == &r.Raw {
+			continue
+		}
+		if *field == "" {
+			continue
+		}
+		v, err := redact.Full(*field)
+		if err != nil {
+			return err
+		}
+		*field = v
 	}
 	vals := append([]driver.Value{p.Month}, toDriver(r.Values())...)
 	if err := w.app.AppendRow(vals...); err != nil {
@@ -135,7 +146,7 @@ func (w *Writer) Flush() error {
 	sort.Slice(parts, func(i, j int) bool { return fmt.Sprint(parts[i]) < fmt.Sprint(parts[j]) })
 	for _, p := range parts {
 		dir := p.Dir(w.root)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
 		w.seq++
@@ -147,7 +158,7 @@ func (w *Writer) Flush() error {
 		if _, err := w.conn.ExecContext(ctx, q); err != nil {
 			return fmt.Errorf("write %s: %w", out, err)
 		}
-		if err := os.Rename(tmp, out); err != nil {
+		if err := publish(tmp, out); err != nil {
 			return err
 		}
 		w.Files = append(w.Files, out)
@@ -339,24 +350,33 @@ func quoteAll(ss []string) string {
 	return strings.Join(q, ", ")
 }
 
-// eachSecret calls fn for every row of the listed files whose text or raw line holds a
-// secret, with the names of the rules that found it.
-func eachSecret(db *sql.DB, list string, fn func(kinds []string)) error {
-	rows, err := db.Query(fmt.Sprintf("SELECT coalesce(text, ''), coalesce(raw, '') FROM read_parquet([%s], union_by_name=true) WHERE %s OR %s",
-		list, redact.Candidate("text"), redact.Candidate("raw")))
+// eachSecret counts a rule at most once per event, across all protected fields.
+func eachSecret(db *sql.DB, list string, fn func([]string)) error {
+	var fields, conditions []string
+	for _, c := range protected {
+		fields = append(fields, "coalesce("+c+", '')")
+		conditions = append(conditions, "("+redact.Candidate(c)+")")
+	}
+	rows, err := db.Query(fmt.Sprintf("SELECT %s FROM read_parquet([%s], union_by_name=true) WHERE %s", strings.Join(fields, ", "), list, strings.Join(conditions, " OR ")))
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	values := make([]string, len(protected))
+	ptr := make([]any, len(values))
+	for i := range values {
+		ptr[i] = &values[i]
+	}
 	for rows.Next() {
-		var text, raw string
-		if err := rows.Scan(&text, &raw); err != nil {
+		if err := rows.Scan(ptr...); err != nil {
 			return err
 		}
-		kinds := redact.Kinds(raw)
-		for _, k := range redact.Kinds(text) {
-			if !slices.Contains(kinds, k) {
-				kinds = append(kinds, k)
+		var kinds []string
+		for _, v := range values {
+			for _, k := range redact.Kinds(v) {
+				if !slices.Contains(kinds, k) {
+					kinds = append(kinds, k)
+				}
 			}
 		}
 		if len(kinds) > 0 {
@@ -458,7 +478,7 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, purge []stri
 	var cols []string
 	for _, c := range strings.Split(columnNames(), ", ") {
 		e := "r." + c
-		if how != keepText && (c == "text" || c == "raw") {
+		if how != keepText && slices.Contains(protected, c) {
 			e = string(how) + "(" + e + ") AS " + c
 		}
 		cols = append(cols, e)
@@ -487,7 +507,7 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, purge []stri
 		os.Remove(tmp)
 		return 0, err
 	}
-	if err := os.Rename(tmp, out); err != nil {
+	if err := publish(tmp, out); err != nil {
 		return 0, err
 	}
 	for _, p := range parts {
@@ -502,7 +522,7 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, purge []stri
 const SupersededFile = ".superseded"
 
 func addSuperseded(dir string, names []string) error {
-	f, err := os.OpenFile(filepath.Join(dir, SupersededFile), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(filepath.Join(dir, SupersededFile), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -546,4 +566,11 @@ func (s *Superseded) Has(rel string) bool {
 		s.cache[dir] = m
 	}
 	return m[name]
+}
+
+func publish(tmp, out string) error {
+	if err := os.Chmod(tmp, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, out)
 }

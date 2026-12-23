@@ -1,16 +1,19 @@
 name: install
 # Runs the steps of INSTALL.md as a new user would.
 on:
+  release:
+    types: [released]
   workflow_dispatch:
   push:
     branches: [main]
     paths: [INSTALL.md, install.sh, .github/workflows/install.yml]
+permissions:
+  contents: read
 jobs:
   sh:
     strategy:
       matrix:
-        # macOS is checked locally, like the release.
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - run: |

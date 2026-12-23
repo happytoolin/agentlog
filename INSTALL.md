@@ -29,8 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/happytoolin/agentlog/main/install.s
 
 ```powershell
 $ErrorActionPreference = "Stop"
-$all = Invoke-RestMethod "https://api.github.com/repos/happytoolin/agentlog/releases?per_page=100"
-$tag = ($all | ForEach-Object { $_ } | Sort-Object published_at | Select-Object -Last 1).tag_name
+$tag = (Invoke-RestMethod "https://api.github.com/repos/happytoolin/agentlog/releases/latest").tag_name
 $name = "agentlog-$tag-windows-amd64"; $url = "https://github.com/happytoolin/agentlog/releases/download/$tag"
 $tmp = Join-Path $env:TEMP $name; $dir = "$env:LOCALAPPDATA\Programs\agentlog"
 New-Item -ItemType Directory -Force $tmp, $dir | Out-Null
@@ -43,7 +42,7 @@ if ($path -notlike "*$dir*") { [Environment]::SetEnvironmentVariable("Path", "$p
 $env:Path += ";$dir"
 ```
 
-**Another system:** with Go 1.26+ and a C compiler, `CGO_ENABLED=1 go install github.com/happytoolin/agentlog/cmd/agentlog@latest`.
+**Another system:** with Go 1.26.12+ and a C compiler, `CGO_ENABLED=1 go install github.com/happytoolin/agentlog/cmd/agentlog@latest`.
 
 Then check that `agentlog version` works. If the command is not found, its folder is not on the `PATH`: tell the user which
 line to add to their shell profile, and use the full path until then.
@@ -64,3 +63,7 @@ user what to back up, how often and where, runs the first sync, schedules the ne
 - How to update: `brew upgrade agentlog`, or run the install step again.
 - How to remove it: `agentlog schedule remove`, then `brew uninstall agentlog` or delete the program. The stored sessions stay
   until they delete the store folder that `agentlog status` shows.
+
+For removal, disconnect agent plugins and MCP entries as well as the schedule. Review stored credentials and
+remaining copies using [Removing agentlog](docs/reference.md#removing-agentlog). The store, state, index and
+cloud data have independent lifetimes. Use the guide printed by the installed version for setup and upgrades.

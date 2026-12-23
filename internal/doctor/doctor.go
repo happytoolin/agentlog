@@ -21,18 +21,19 @@ import (
 
 // Report is the result of a check.
 type Report struct {
-	Files      int       // transcript files on disk
-	Complete   int       // files whose every line is stored
-	Active     int       // files written to in the last hour (may be ahead of the store)
-	Missing    []Problem // files with lines that are not stored
-	Duplicated []Problem // files with a line stored more than once
-	Deleted    int       // files with lines of sessions the user deleted
-	Gone       int       // stored files that no longer exist on disk (kept in the store)
-	Lines      int64     // lines on disk
-	Stored     int64     // distinct stored lines of those files
-	Index      *index.Info
-	IndexStale int // store files the index has not read yet
-	Took       time.Duration
+	Files         int       // transcript files on disk
+	Complete      int       // files whose every line is stored
+	Active        int       // files written to in the last hour (may be ahead of the store)
+	Missing       []Problem // files with lines that are not stored
+	Duplicated    []Problem // files with a line stored more than once
+	Deleted       int       // files with lines of sessions the user deleted
+	Gone          int       // stored files that no longer exist on disk (kept in the store)
+	Lines         int64     // lines on disk
+	Stored        int64     // distinct stored lines of those files
+	IndexDisabled bool
+	Index         *index.Info
+	IndexStale    int // store files the index has not read yet
+	Took          time.Duration
 }
 
 // Problem is one file that does not match.
@@ -46,7 +47,7 @@ type stored struct{ rows, distinct int64 }
 // Run checks this machine's live sources against the store.
 func Run(ctx context.Context, c *config.Config) (*Report, error) {
 	t0 := time.Now()
-	rep := &Report{}
+	rep := &Report{IndexDisabled: c.SearchIndexDisabled()}
 	q, err := store.Open(c.StoreDir())
 	if err != nil {
 		return nil, err
@@ -71,7 +72,14 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 		have[k] = s
 	}
 	seen := map[string]bool{}
-	files := sources.Find(ingest.Roots(c), c.Sources, nil)
+	roots, errs := ingest.CheckedRoots(c)
+	files, issues := sources.Discover(roots, c.Sources, nil)
+	if len(errs) > 0 {
+		return nil, errs[0]
+	}
+	if len(issues) > 0 {
+		return nil, issues[0]
+	}
 	for _, f := range files {
 		k := f.Key()
 		if seen[k] {
@@ -80,14 +88,14 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 		seen[k] = true
 		n, mod, err := countLines(f.Path)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		s := have[k]
 		if s.distinct < n && len(del) > 0 {
 			// Lines of sessions the user deleted are not missing.
 			d, err := ingest.CountDeleted(f, del)
 			if err != nil {
-				continue
+				return nil, err
 			}
 			if d > 0 {
 				rep.Deleted++
@@ -122,12 +130,14 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 	sort.Slice(rep.Missing, func(i, j int) bool {
 		return rep.Missing[i].Disk-rep.Missing[i].Store > rep.Missing[j].Disk-rep.Missing[j].Store
 	})
-	if index.Exists(config.StateDir()) {
+	if !c.SearchIndexDisabled() && index.Exists(config.StateDir()) {
 		r := index.NewReader(config.StateDir(), c.StoreDir())
 		defer r.Close()
 		if in, err := r.Stat(ctx); err == nil {
 			rep.Index = in
 			rep.IndexStale = staleFiles(c.StoreDir(), in)
+		} else {
+			return nil, err
 		}
 	}
 	rep.Took = time.Since(t0)
@@ -204,7 +214,9 @@ func (r *Report) Markdown(maxList int) string {
 	}
 	list("missing lines (run agentlog sync; if it stays, report it)", r.Missing, "on disk", "stored")
 	list("stored more than once", r.Duplicated, "lines", "rows")
-	if r.Index == nil {
+	if r.IndexDisabled {
+		b.WriteString("\nsearch index: disabled in config\n")
+	} else if r.Index == nil {
 		b.WriteString("\nsearch index: not built (run agentlog index)\n")
 	} else {
 		fmt.Fprintf(&b, "\nsearch index: %d store files, %d events, %d distinct texts, %d sessions, %.2f GiB, updated %s\n",

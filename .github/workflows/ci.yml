@@ -3,11 +3,12 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   build:
     strategy:
       matrix:
-        # macOS is built and checked locally: scripts/release-darwin.sh
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
@@ -19,9 +20,16 @@ jobs:
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           git fetch -q --depth=1 origin "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
+      - run: go mod verify
+      - run: go mod tidy -diff
+      - if: runner.os == 'Linux'
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          go test -race ./...
+          go test ./internal/index -run '^$' -bench BenchmarkArchiveSearch -benchtime=2x
       - run: go vet ./...
         env:
           CGO_ENABLED: "1"

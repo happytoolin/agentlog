@@ -33,6 +33,7 @@
     <button id="bulk-cancel" title="Clear the selection (Esc)">Cancel</button>
   </div>
   <div id="list" role="listbox" aria-label="Sessions" tabindex="0"></div>
+  <button id="health" aria-haspopup="dialog"><span id="sync-state" role="status">Checking archive…</span><span>Privacy &amp; sync ›</span></button>
   <footer>
     <span id="status"></span>
     <button id="trash" class="link" title="Deleted sessions stay for 7 days">Recently deleted</button>
@@ -85,6 +86,14 @@
 </main>
 <div id="offline" role="alert" hidden><b>agentlog is not running.</b> Start it with <code>agentlog ui</code>. This page connects again by itself.</div>
 <div id="toast" role="status" hidden><span></span><button class="link">Undo</button></div>
+<dialog id="privacy" aria-labelledby="privacy-title">
+  <h2 id="privacy-title">Privacy &amp; sync</h2>
+  <p id="health-summary"></p>
+  <dl id="health-details"></dl>
+  <p>Session IDs and source references remain intact. Redaction can miss sensitive text. By default, connected agents can read across projects.</p>
+  <p>Deleted sessions can be restored for seven days. Original transcripts and older copies in bucket trash may remain.</p>
+  <form method="dialog"><button autofocus>Close</button></form>
+</dialog>
 <dialog id="confirm">
   <h2></h2><p></p>
   <form method="dialog"><button value="no" autofocus>Cancel</button><button value="yes" class="danger">Delete forever</button></form>

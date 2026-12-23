@@ -26,10 +26,16 @@ var FlushBytes = 96 << 20
 // Roots are this machine's home folder plus one root per subfolder of each root_dirs
 // entry (stored as machine "<machine>.<subfolder>").
 func Roots(c *config.Config) []sources.Root {
+	roots, _ := CheckedRoots(c)
+	return roots
+}
+func CheckedRoots(c *config.Config) ([]sources.Root, []error) {
+	var errs []error
 	roots := []sources.Root{{Machine: c.Machine, Dir: config.Home()}}
 	for _, rd := range c.RootDirs {
 		entries, err := os.ReadDir(config.Expand(rd))
 		if err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		for _, e := range entries {
@@ -38,14 +44,15 @@ func Roots(c *config.Config) []sources.Root {
 			}
 		}
 	}
-	return roots
+	return roots, errs
 }
 
 // Result summarizes one ingest run.
 type Result struct {
-	Rows  int64
-	Files int
-	Took  time.Duration
+	Rows    int64
+	Files   int
+	Took    time.Duration
+	Skipped []error
 }
 
 // Run reads new lines from every configured live source.
@@ -74,7 +81,10 @@ func Run(c *config.Config, extraHomes map[string][]string) (Result, error) {
 		}
 		return nil
 	}
-	for _, f := range sources.Find(Roots(c), c.Sources, extraHomes) {
+	roots, errs := CheckedRoots(c)
+	files, issues := sources.Discover(roots, c.Sources, extraHomes)
+	res.Skipped = append(errs, issues...)
+	for _, f := range files {
 		n, err := File(w, st, f, flush)
 		if flushErr != nil {
 			return res, flushErr // never save state for rows that were not written
@@ -83,7 +93,7 @@ func Run(c *config.Config, extraHomes map[string][]string) (Result, error) {
 			return res, err // nothing since the last flush is stored; the next run reads it again
 		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "skip %s: %v\n", f.Path, err)
+			res.Skipped = append(res.Skipped, fmt.Errorf("skip %s: %w", f.Path, err))
 			continue
 		}
 		if n > 0 {

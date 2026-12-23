@@ -18,7 +18,7 @@ import (
 // folder shared with other machines' backups, never loses data. It only touches
 // agent=*/machine=*/month=*/*.parquet.
 func Mirror(src, dst, machine string) (copied, removed int, err error) {
-	if err := os.MkdirAll(dst, 0o755); err != nil {
+	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return 0, 0, err
 	}
 	want := map[string]bool{}
@@ -34,11 +34,14 @@ func Mirror(src, dst, machine string) (copied, removed int, err error) {
 		want[rel] = true
 		machines[machineOf(rel)] = true
 		d := filepath.Join(dst, filepath.FromSlash(rel))
-		if di, err := os.Stat(d); err == nil && di.Size() == fi.Size() {
+		if di, err := os.Stat(d); err == nil && di.Size() == fi.Size() && di.ModTime().Equal(fi.ModTime()) {
 			continue
 		}
 		if err := copyFile(f, d); err != nil {
 			return copied, removed, fmt.Errorf("copy %s: %w", rel, err)
+		}
+		if err := os.Chtimes(d, fi.ModTime(), fi.ModTime()); err != nil {
+			return copied, removed, err
 		}
 		copied++
 	}
@@ -55,7 +58,10 @@ func Mirror(src, dst, machine string) (copied, removed int, err error) {
 		if !store.IsOwn(m, machine) {
 			obsolete = machines[m]
 		}
-		if obsolete && os.Remove(f) == nil {
+		if obsolete {
+			if err := os.Remove(f); err != nil {
+				return copied, removed, err
+			}
 			removed++
 		}
 	}
@@ -71,7 +77,7 @@ func machineOf(rel string) string {
 }
 
 func copyFile(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
 	in, err := os.Open(src)
@@ -79,11 +85,12 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	out, err := os.CreateTemp(filepath.Dir(dst), ".copy-*")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
+	defer os.Remove(tmp)
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
 		os.Remove(tmp)

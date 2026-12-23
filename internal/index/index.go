@@ -126,14 +126,16 @@ func storeFiles(root string) ([]file, error) {
 		}
 		fi, err := d.Info()
 		if err != nil {
-			return nil
+			return err
 		}
 		rel, _ := filepath.Rel(root, p)
 		out = append(out, file{filepath.ToSlash(rel), fi.Size(), fi.ModTime().Unix()})
 		return nil
 	})
-	if os.IsNotExist(err) {
-		return nil, nil
+	if os.IsNotExist(err) && len(out) == 0 {
+		if _, rootErr := os.Stat(root); os.IsNotExist(rootErr) {
+			return nil, nil
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].rel < out[j].rel })
 	return out, err
@@ -187,10 +189,16 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 	for rows.Next() {
 		var f file
 		var id int64
-		rows.Scan(&id, &f.rel, &f.size, &f.mtime)
+		if err := rows.Scan(&id, &f.rel, &f.size, &f.mtime); err != nil {
+			rows.Close()
+			return nil, err
+		}
 		have[f.rel], ids[f.rel] = f, id
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	disk, err := storeFiles(root)
 	if err != nil {
@@ -257,7 +265,9 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 	if st.Rebuilt {
 		db.Exec("INSERT INTO fts(fts) VALUES('optimize')")
 	}
-	db.Exec("INSERT OR REPLACE INTO meta VALUES('updated', ?)", time.Now().UTC().Format(time.RFC3339))
+	if _, err := db.Exec("INSERT OR REPLACE INTO meta VALUES('updated', ?)", time.Now().UTC().Format(time.RFC3339)); err != nil {
+		return nil, err
+	}
 	if st.Removed+st.Added > 0 || st.Rebuilt {
 		db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	}
@@ -706,4 +716,18 @@ func hashText(s string) int64 {
 		h.Write([]byte(f))
 	}
 	return int64(h.Sum64())
+}
+
+// A failed or interrupted writer must not leave an apparently current index.
+func MarkDirty(dir string) error { return os.WriteFile(filepath.Join(dir, "index.dirty"), nil, 0600) }
+func MarkReady(dir string) error {
+	err := os.Remove(filepath.Join(dir, "index.dirty"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+func Ready(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "index.dirty"))
+	return os.IsNotExist(err) && Exists(dir)
 }

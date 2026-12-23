@@ -14,7 +14,9 @@ import (
 	"github.com/happytoolin/agentlog/internal/config"
 	"github.com/happytoolin/agentlog/internal/deletions"
 	"github.com/happytoolin/agentlog/internal/index"
+	"github.com/happytoolin/agentlog/internal/redact"
 	"github.com/happytoolin/agentlog/internal/s3sync"
+	"github.com/happytoolin/agentlog/internal/state"
 	"github.com/happytoolin/agentlog/internal/store"
 	"github.com/happytoolin/agentlog/internal/ui"
 )
@@ -25,10 +27,21 @@ func cmdUI(ctx context.Context, args []string) error {
 	noOpen := fs.Bool("no-open", false, "do not open the browser")
 	fs.Parse(args)
 	return withConfig(func(c *config.Config) error {
-		if !index.Exists(config.StateDir()) {
+		if err := state.Check(config.StateDir(), c.StoreDir(), c.Machine); err != nil {
+			return err
+		}
+		if c.SearchIndexDisabled() {
+			return fmt.Errorf("the browser requires [search] index = true and a sync")
+		}
+		if !index.Ready(config.StateDir()) {
 			return fmt.Errorf("no search index yet: run `agentlog sync` or `agentlog index`")
 		}
 		return ui.Serve(ctx, ui.Options{Root: c.StoreDir(), StateDir: config.StateDir(), Machine: c.Machine,
+			Privacy: ui.Privacy{
+				Sources: c.Sources, Cloud: c.S3.Enabled, Mirrors: len(c.Local.CopyTo),
+				Rules: len(redact.Names()), Filters: len(c.Redact.Filters), Off: redact.Disabled(),
+				Interval: c.Interval, Presets: c.Redact.Presets,
+			},
 			Version: version, Port: *port, Charts: c.Charts, Ready: func(url string, running bool) {
 				if running {
 					fmt.Println("agentlog ui is already running:", url)

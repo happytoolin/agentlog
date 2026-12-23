@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -19,7 +20,6 @@ import (
 	"github.com/happytoolin/agentlog/internal/doctor"
 	"github.com/happytoolin/agentlog/internal/index"
 	"github.com/happytoolin/agentlog/internal/ingest"
-	"github.com/happytoolin/agentlog/internal/localcopy"
 	"github.com/happytoolin/agentlog/internal/mcpserver"
 	"github.com/happytoolin/agentlog/internal/redact"
 	"github.com/happytoolin/agentlog/internal/s3sync"
@@ -40,7 +40,7 @@ Setup:
   agentlog schedule install|remove|status
   agentlog guide                      print the setup guide, for an agent to follow
   agentlog keys [set|remove]          keep the S3 keys in the system's keychain
-  agentlog connect [agent...] [--yes] add the plugin, or the skills and MCP server, to the agents found here
+  agentlog connect [--dry-run|--yes]  add the plugin, or the skills and MCP server, to the agents found here
   agentlog install-skill [--dirs]     only write the skills into the given folders
 
 Data:
@@ -63,9 +63,10 @@ Query:
   agentlog context <id> <ref>         the messages around a search hit (ref from search)
   agentlog stats [--by day,model]     sessions, prompts, tool calls and tokens (--csv and --json to export)
   agentlog sql "<select>"             run read-only DuckDB SQL over view t (t_raw adds the raw line)
-  agentlog mcp                        MCP server on stdio for agents
+  agentlog mcp [--no-sql | --project <cwd>]  read-only MCP server on stdio
   agentlog hook                       for the hooks of the agentlog plugin (reads the event on stdin)
 
+  agentlog health                     show sync health as JSON (exit 3 for degraded state)
   agentlog sources                    list live sources and importers
   agentlog version
 `
@@ -95,13 +96,36 @@ func main() {
 	case "import":
 		err = withConfig(func(c *config.Config) error {
 			return locked(func() error {
-				_, err := ingest.Import(c, args, logf(false))
-				return err
+				if err := beginWrite(c); err != nil {
+					return err
+				}
+				if _, err := ingest.Import(c, args, logf(false)); err != nil {
+					return err
+				}
+				return doIndex(ctx, c, false, false)
 			})
 		})
 	case "push", "pull":
 		err = withConfig(func(c *config.Config) error {
-			return locked(func() error { return doS3(ctx, c, cmd == "push", cmd == "pull", false) })
+			return locked(func() error {
+				if err := beginWrite(c); err != nil {
+					return err
+				}
+				if cmd == "pull" && c.S3.Enabled {
+					if err := syncDeletions(ctx, c); err != nil {
+						return err
+					}
+				}
+				if cmd == "push" {
+					if _, err := doRedact(c, false, false, false); err != nil {
+						return err
+					}
+				}
+				if err := doS3(ctx, c, cmd == "push", cmd == "pull", false); err != nil {
+					return err
+				}
+				return doIndex(ctx, c, false, false)
+			})
 		})
 	case "index":
 		err = cmdIndex(ctx, args)
@@ -115,8 +139,18 @@ func main() {
 		err = cmdContext(ctx, args)
 	case "compact":
 		err = withConfig(func(c *config.Config) error {
-			return locked(func() error { return doCompact(c, args, false) })
+			return locked(func() error {
+				if err := beginWrite(c); err != nil {
+					return err
+				}
+				if err := doCompact(c, args, false); err != nil {
+					return err
+				}
+				return doIndex(ctx, c, false, false)
+			})
 		})
+	case "health":
+		err = cmdHealth()
 	case "status":
 		err = cmdStatus(ctx)
 	case "search":
@@ -130,7 +164,26 @@ func main() {
 	case "sql":
 		err = cmdSQL(ctx, args)
 	case "mcp":
-		err = withConfig(func(c *config.Config) error { return mcpserver.Serve(ctx, c.StoreDir(), config.StateDir(), version) })
+		fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+		noSQL := fs.Bool("no-sql", false, "omit the SQL tool")
+		project := fs.String("project", "", "restrict to search and sessions for an exact working directory")
+		fs.Parse(args)
+		emptyScope := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "project" && strings.TrimSpace(*project) == "" {
+				emptyScope = true
+			}
+		})
+		if fs.NArg() != 0 || emptyScope {
+			err = errors.New("usage: agentlog mcp [--no-sql] [--project <exact cwd>]")
+			break
+		}
+		err = withConfig(func(c *config.Config) error {
+			if err := state.Check(config.StateDir(), c.StoreDir(), c.Machine); err != nil {
+				return err
+			}
+			return mcpserver.Serve(ctx, c.StoreDir(), config.StateDir(), version, mcpserver.Options{NoSQL: *noSQL, NoIndex: c.SearchIndexDisabled(), Project: *project})
+		})
 	case "hook":
 		cmdHook(ctx)
 	case "ui":
@@ -158,6 +211,9 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "agentlog:", err)
+		if errors.Is(err, errPartial) {
+			os.Exit(3)
+		}
 		os.Exit(1)
 	}
 }
@@ -224,6 +280,13 @@ func logf(quiet bool) func(string, ...any) {
 }
 
 func doIngest(c *config.Config, quiet bool) error {
+	if err := beginWrite(c); err != nil {
+		return err
+	}
+	return ingestSources(c, quiet, &state.Health{})
+}
+
+func ingestSources(c *config.Config, quiet bool, h *state.Health) error {
 	r, err := ingest.Run(c, nil)
 	if err != nil {
 		return err
@@ -234,10 +297,14 @@ func doIngest(c *config.Config, quiet bool) error {
 	// A database that cannot be read must not stop the backup of the transcript files.
 	n, err := ingest.Databases(c)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s ingest: %v\n", stamp(), err)
+		r.Skipped = append(r.Skipped, err)
 	}
 	if n > 0 {
 		fmt.Printf("%s ingest: %d new rows from databases\n", stamp(), n)
+	}
+	h.Skipped = len(r.Skipped)
+	if h.Skipped > 0 {
+		return fmt.Errorf("%w (%d issues): %w", errPartial, h.Skipped, errors.Join(r.Skipped...))
 	}
 	return nil
 }
@@ -300,6 +367,13 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 			fmt.Printf("%s pull: %d files downloaded (%.1f MiB), %d removed\n", stamp(), st.Downloaded, float64(st.Bytes)/(1<<20), st.Deleted)
 		}
 		if st.Restored > 0 {
+			// A recovered partition may have been backed up before a rules change.
+			if e := os.Remove(redactMarker()); e != nil && !os.IsNotExist(e) {
+				return fmt.Errorf("%w: invalidate redaction marker: %w", errRestoreRewrite, e)
+			}
+			if _, e := doRedact(c, true, false, quiet); e != nil {
+				return fmt.Errorf("%w: %w", errRestoreRewrite, e)
+			}
 			fmt.Printf("%s pull: restored %d of this machine's files that were missing from the local store\n", stamp(), st.Restored)
 		}
 	}
@@ -311,51 +385,7 @@ func cmdSync(ctx context.Context, args []string) error {
 	quiet := fs.Bool("quiet", false, "print only when something changed (for the scheduled job)")
 	fs.Parse(args)
 	return withConfig(func(c *config.Config) error {
-		return syncLocked(func() error {
-			var errs []error
-			// First learn which sessions were deleted, here or on another machine, so that
-			// ingest does not store them again.
-			if err := syncDeletions(ctx, c); err != nil {
-				errs = append(errs, err)
-			}
-			// Ingest must succeed: later steps depend on it. After that, one failing step
-			// (an offline bucket, an unmounted backup drive) does not stop the others.
-			if err := doIngest(c, *quiet); err != nil {
-				return errors.Join(append(errs, err)...)
-			}
-			if err := doPurge(c); err != nil {
-				errs = append(errs, err)
-			}
-			// Once per change of the redaction rules: rewrite own files that hold secrets.
-			// Rewritten files replace their old copies everywhere through push and the
-			// local copies; the index is rebuilt so it keeps no old text either.
-			rewrote, err := doRedact(c, false, false, *quiet)
-			if err != nil {
-				errs = append(errs, err)
-			}
-			if err := doCompact(c, nil, true); err != nil {
-				errs = append(errs, err)
-			}
-			if err := doS3(ctx, c, true, true, *quiet); err != nil {
-				errs = append(errs, fmt.Errorf("s3: %w", err))
-			}
-			for _, dst := range c.Local.CopyTo {
-				n, rm, err := localcopy.Mirror(c.StoreDir(), config.Expand(dst), c.Machine)
-				if err != nil {
-					errs = append(errs, fmt.Errorf("local copy to %s: %w", dst, err))
-					continue
-				}
-				if !*quiet || n+rm > 0 {
-					fmt.Printf("%s local copy %s: %d copied, %d removed\n", stamp(), dst, n, rm)
-				}
-			}
-			if !c.SearchIndexDisabled() {
-				if err := doIndex(ctx, c, rewrote > 0, *quiet); err != nil {
-					errs = append(errs, err)
-				}
-			}
-			return errors.Join(errs...)
-		})
+		return syncLocked(func() error { return runSync(ctx, c, *quiet) })
 	})
 }
 
@@ -453,6 +483,7 @@ func cmdInit(ctx context.Context, args []string) error {
 		return err
 	}
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	dry := fs.Bool("dry-run", false, "preview sources, privacy and destinations without saving or contacting S3")
 	machine := fs.String("machine", c.Machine, "fixed name of this machine (lowercase, digits, dashes); never reuse or change it")
 	storeDir := fs.String("store", c.Store, "local Parquet store folder")
 	src := fs.String("sources", strings.Join(c.Sources, ","), "comma-separated live sources, or \"detected\" for every source found on this machine")
@@ -471,9 +502,20 @@ func cmdInit(ctx context.Context, args []string) error {
 	fs.Var(&copyTo, "copy-to", "extra local backup folder (repeatable)")
 	fs.Var(&rootDirs, "root-dir", "folder whose subfolders are extra homes, such as sandbox trace copies (repeatable)")
 	fs.Parse(args)
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected init argument %q", fs.Arg(0))
+	}
 	if *machine == "" {
 		h, _ := os.Hostname()
 		return fmt.Errorf("--machine is required, for example --machine %s", suggestMachine(h))
+	}
+	if c.Machine != "" && (*machine != c.Machine || config.Expand(*storeDir) != c.StoreDir()) {
+		if _, err := os.Stat(filepath.Join(config.StateDir(), "state.json")); err == nil || index.Exists(config.StateDir()) || store.HasFiles(store.Glob(c.StoreDir(), "")) {
+			return errors.New("cannot change a populated archive's store or machine in place. Restore the original settings or use a new AGENTLOG_HOME and AGENTLOG_STATE")
+		}
+	}
+	if err := state.Check(config.StateDir(), config.Expand(*storeDir), *machine); err != nil {
+		return err
 	}
 	c.Machine, c.Store, c.Interval = *machine, *storeDir, *interval
 	if *src == "detected" {
@@ -496,6 +538,7 @@ func cmdInit(ctx context.Context, args []string) error {
 		}
 	}
 	if *envFile != c.S3.EnvFile {
+		c.S3.AccessKeyID, c.S3.SecretAccessKey = "", ""
 		c.S3.Keychain, c.S3.KeyCommand = false, "" // the user chose the file
 	}
 	c.S3.Enabled, c.S3.Endpoint, c.S3.Region, c.S3.Bucket, c.S3.Prefix = *s3on, *endpoint, *region, *bucket, *prefix
@@ -511,6 +554,35 @@ func cmdInit(ctx context.Context, args []string) error {
 	}
 	if err := redact.Configure(c.Redact.Options()); err != nil {
 		return err
+	}
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if *dry {
+		roots, errs := ingest.CheckedRoots(c)
+		files, issues := sources.Discover(roots, c.Sources, nil)
+		issues = append(issues, errs...)
+		var size int64
+		for _, f := range files {
+			if fi, e := os.Stat(f.Path); e == nil {
+				size += fi.Size()
+			}
+		}
+		fmt.Printf("Preview for %s\nSources: %s (%d transcript files, %.1f MiB before compression, excluding databases)\nStore: %s\nIndex: %t, in %s\nRedaction: %d rules and %d filters\n", c.Machine, strings.Join(c.Sources, ", "), len(files), float64(size)/(1<<20), c.StoreDir(), !c.SearchIndexDisabled(), config.StateDir(), len(redact.Names()), len(c.Redact.Filters))
+		fmt.Println("Allow space for the archive, search index and temporary rebuilds. Compression varies.")
+		if !redact.Disabled() {
+			fmt.Println("Example (built-in rules):", redact.String("Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789"))
+		}
+		for _, dst := range c.Local.CopyTo {
+			fmt.Println("Mirror:", dst)
+		}
+		if c.S3.Enabled {
+			fmt.Printf("Cloud: s3://%s/%s (pull %t)\n", c.S3.Bucket, c.S3.Prefix, c.S3.Pull)
+		} else {
+			fmt.Println("Cloud: off")
+		}
+		fmt.Println("Session IDs and source references stay intact. Other sensitive text can remain. Nothing saved.")
+		return errors.Join(issues...)
 	}
 	if err := c.Save(); err != nil {
 		return err
@@ -559,6 +631,13 @@ func cmdStatus(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	h := state.ReadHealth(config.StateDir())
+	fmt.Printf("sync     %s %s (skipped %d)\ningested %s\nindexed  %s\ncloud    %s\nmirrors  %s\n", h.Outcome, h.Stage, h.Skipped, orNone(h.Ingest), orNone(h.Indexed), orNone(h.Cloud), orNone(h.Mirrors))
+	for _, p := range append([]string{c.StoreDir()}, c.Local.CopyTo...) {
+		if fi, e := os.Stat(config.Expand(p)); e == nil && fi.Mode().Perm()&0077 != 0 && runtime.GOOS != "windows" {
+			fmt.Printf("warning: %s allows group or other access. Review archive permissions.\n", p)
+		}
+	}
 	fmt.Printf("config   %s\nmachine  %s\nstore    %s\nsources  %s\ninterval %s\nschedule %s\n", config.Path(), c.Machine, c.StoreDir(), strings.Join(c.Sources, ","), c.Interval, schedule.Status())
 	if c.S3.Enabled {
 		fmt.Printf("s3       s3://%s/%s (endpoint %s, pull %v)\n", c.S3.Bucket, c.S3.Prefix, orNone(c.S3.Endpoint), c.S3.Pull)
@@ -573,8 +652,7 @@ func cmdStatus(ctx context.Context) error {
 	}
 	q, err := store.Open(c.StoreDir())
 	if err != nil {
-		fmt.Println("\n" + err.Error())
-		return nil
+		return err
 	}
 	defer q.Close()
 	r, err := q.Select(ctx, `SELECT agent, machine, count(*) AS events, count(DISTINCT session_id) AS sessions,
@@ -610,6 +688,9 @@ func filterFlags(fs *flag.FlagSet) *store.Filter {
 func openQuery() (*store.Query, error) {
 	c, err := config.Load()
 	if err != nil {
+		return nil, err
+	}
+	if err := state.Check(config.StateDir(), c.StoreDir(), c.Machine); err != nil {
 		return nil, err
 	}
 	return store.Open(c.StoreDir())
@@ -649,7 +730,7 @@ func reader() *index.Reader {
 		return nil
 	}
 	c, err := config.Load()
-	if err != nil {
+	if err != nil || c.SearchIndexDisabled() || !index.Ready(config.StateDir()) || state.Check(config.StateDir(), c.StoreDir(), c.Machine) != nil {
 		return nil
 	}
 	return index.NewReader(config.StateDir(), c.StoreDir())
@@ -659,10 +740,11 @@ func cmdSearch(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("search", flag.ExitOnError)
 	f := filterFlags(fs)
 	limit := fs.Int("limit", 20, "maximum hits")
+	skipCounts := fs.Bool("skip-counts", false, "skip exact index totals for broad searches")
 	perSession := fs.Int("per-session", 3, "hits per session (0 = no limit)")
 	tools := fs.Bool("tools", false, "also search tool calls and output")
 	anyWord := fs.Bool("any", false, "match any word instead of all")
-	sortBy := fs.String("sort", "hybrid", "hybrid (relevance with a mild boost for recent), relevance, or recent")
+	sortBy := fs.String("sort", "", "hybrid (relevance with a mild boost for recent), relevance, or recent")
 	session := fs.String("session", "", "only this session (id or prefix)")
 	scan := fs.Bool("scan", false, "scan the whole store instead of the index (finds text the index cuts, slow)")
 	asJSON := fs.Bool("json", false, "print JSON")
@@ -670,7 +752,7 @@ func cmdSearch(ctx context.Context, args []string) error {
 	query := strings.Join(words, " ")
 	if r := reader(); r != nil && !*scan {
 		defer r.Close()
-		return printResult(*asJSON)(r.Search(ctx, query, *f, index.Options{Tools: *tools, Any: *anyWord, Sort: *sortBy,
+		return printResult(*asJSON)(r.Search(ctx, query, *f, index.Options{SkipCounts: *skipCounts, Tools: *tools, Any: *anyWord, Sort: *sortBy,
 			Session: *session, Limit: *limit, Snippet: 24, PerSession: *perSession}))
 	}
 	q, err := openQuery()
@@ -678,7 +760,7 @@ func cmdSearch(ctx context.Context, args []string) error {
 		return err
 	}
 	defer q.Close()
-	return printResult(*asJSON)(q.Search(ctx, query, *f, *limit, 300))
+	return printResult(*asJSON)(q.Scan(ctx, query, *f, *limit, store.ScanOptions{Session: *session, Tools: *tools, Any: *anyWord, PerSession: *perSession, Sort: *sortBy}))
 }
 
 func cmdSessions(ctx context.Context, args []string) error {
@@ -697,6 +779,9 @@ func cmdSessions(ctx context.Context, args []string) error {
 		return err
 	}
 	defer q.Close()
+	if len(words) > 0 {
+		return printResult(*asJSON)(q.Scan(ctx, strings.Join(words, " "), *f, *limit, store.ScanOptions{Tools: *tools, PerSession: 1}))
+	}
 	return printResult(*asJSON)(q.Sessions(ctx, strings.Join(words, " "), *f, *limit))
 }
 
@@ -740,7 +825,7 @@ func cmdSession(ctx context.Context, args []string) error {
 		return err
 	}
 	defer q.Close()
-	return printResult(*asJSON)(q.Session(ctx, pos[0], *offset, *limit, *maxText, *all))
+	return printResult(*asJSON)(q.Session(ctx, pos[0], *offset, *limit, *maxText, *all, *tools))
 }
 
 func cmdContext(ctx context.Context, args []string) error {
@@ -764,6 +849,7 @@ func cmdContext(ctx context.Context, args []string) error {
 
 func cmdDoctor(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	copies := fs.Bool("copies", false, "compare every local mirror and owned S3 object byte for byte (downloads data)")
 	list := fs.Int("list", 20, "files to list per problem")
 	fs.Parse(args)
 	return withConfig(func(c *config.Config) error {
@@ -772,6 +858,15 @@ func cmdDoctor(ctx context.Context, args []string) error {
 			return err
 		}
 		fmt.Print(rep.Markdown(*list))
+		if *copies {
+			if err := doctor.CheckCopies(ctx, c); err != nil {
+				return fmt.Errorf("%w: %w", errPartial, err)
+			}
+			fmt.Println("All configured copies match.")
+		}
+		if len(rep.Missing)+len(rep.Duplicated)+rep.IndexStale > 0 || (!c.SearchIndexDisabled() && rep.Index == nil) {
+			return errPartial
+		}
 		return nil
 	})
 }
@@ -798,11 +893,22 @@ func cmdIndex(ctx context.Context, args []string) error {
 	rebuild := fs.Bool("rebuild", false, "delete the index and build it again")
 	fs.Parse(args)
 	return withConfig(func(c *config.Config) error {
-		return locked(func() error { return doIndex(ctx, c, *rebuild, false) })
+		return locked(func() error {
+			if c.SearchIndexDisabled() {
+				return errors.New("index disabled in config")
+			}
+			if err := state.Bind(config.StateDir(), c.StoreDir(), c.Machine); err != nil {
+				return err
+			}
+			return doIndex(ctx, c, *rebuild, false)
+		})
 	})
 }
 
 func doIndex(ctx context.Context, c *config.Config, rebuild, quiet bool) error {
+	if c.SearchIndexDisabled() {
+		return nil
+	}
 	st, err := index.Update(ctx, c.StoreDir(), config.StateDir(), rebuild)
 	if err != nil {
 		return fmt.Errorf("index: %w", err)
@@ -811,7 +917,7 @@ func doIndex(ctx context.Context, c *config.Config, rebuild, quiet bool) error {
 		fmt.Printf("%s index: %d store files added, %d dropped, %d events, %d new texts in %s\n",
 			stamp(), st.Added, st.Removed, st.Docs, st.Texts, st.Took.Round(time.Millisecond))
 	}
-	return nil
+	return index.MarkReady(config.StateDir())
 }
 
 // ---------------------------------------------------------------- schedule / skills

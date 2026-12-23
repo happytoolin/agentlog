@@ -52,16 +52,29 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 			return nil, err
 		}
 		defer db.Close()
+		db.SetMaxOpenConns(1)
+		for _, q := range store.Limits(store.IndexLimits) {
+			if _, err := db.Exec(q); err != nil {
+				return nil, err
+			}
+		}
 		rows, err := db.Query(fmt.Sprintf("SELECT left(md5(raw), 16) FROM read_parquet(%s)", store.Quote(g)))
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var h string
-			rows.Scan(&h)
+			if err := rows.Scan(&h); err != nil {
+				rows.Close()
+				return nil, err
+			}
 			var v uint64
 			fmt.Sscanf(h, "%016x", &v)
 			haveRaw[v] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
 		}
 		rows.Close()
 		rows, err = db.Query(fmt.Sprintf(`SELECT DISTINCT raw->>'$.table', raw->>'$.id', raw->>'$.time_updated'
@@ -71,13 +84,20 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 		}
 		for rows.Next() {
 			var table, id, updated sql.NullString
-			rows.Scan(&table, &id, &updated)
+			if err := rows.Scan(&table, &id, &updated); err != nil {
+				rows.Close()
+				return nil, err
+			}
 			if id.String != "" {
 				have[sources.RowKey(table.String, id.String, updated.String)] = true
 				if table.String == "message" {
 					have[sources.MessageKey(id.String)] = true
 				}
 			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
 		}
 		rows.Close()
 		rows, err = db.Query(fmt.Sprintf("SELECT DISTINCT session_id, source FROM read_parquet(%s)", store.Quote(g)))
@@ -86,9 +106,16 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 		}
 		for rows.Next() {
 			var sid, src sql.NullString
-			rows.Scan(&sid, &src)
+			if err := rows.Scan(&sid, &src); err != nil {
+				rows.Close()
+				return nil, err
+			}
 			have[sid.String] = true
 			have[strings.SplitN(filepath.Base(strings.SplitN(src.String, "#", 2)[0]), ".", 2)[0]] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
 		}
 		rows.Close()
 	}
@@ -145,7 +172,7 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 			r.Machine = c.Machine
 			month := r.Month("unknown")
 			have[r.SessionID] = true
-			if err := w.Add(store.Partition{Agent: r.Agent, Machine: c.Machine, Month: month}, &r); err != nil {
+			if err := w.AddFilteredRaw(store.Partition{Agent: r.Agent, Machine: c.Machine, Month: month}, &r); err != nil {
 				return err
 			}
 			st.Added++

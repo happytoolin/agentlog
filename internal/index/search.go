@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,6 +82,9 @@ func sessionRows(ctx context.Context, db *sql.DB, set deletions.Set) (string, er
 func (r *Reader) conn() (*sql.DB, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !Ready(filepath.Dir(r.path)) {
+		return nil, fmt.Errorf("index unavailable or outdated: run agentlog sync")
+	}
 	fi, err := os.Stat(r.path)
 	if err != nil {
 		return nil, fmt.Errorf("no search index yet: run `agentlog sync` or `agentlog index`")
@@ -121,6 +125,7 @@ type Options struct {
 	Snippet int    // snippet length in tokens
 	// PerSession caps the hits shown per session (0 = no cap, 1 = one row per session).
 	PerSession int
+	SkipCounts bool // omit exact totals for interactive queries
 }
 
 // MatchExpr turns user words into an FTS5 query: each word or "quoted phrase" is a phrase,
@@ -191,8 +196,11 @@ func filterSQL(f store.Filter, sessions bool) (string, []any, error) {
 			add(alias+".machine = ?", f.Machine)
 		}
 	}
+	if f.ExactProject != "" {
+		add("s.cwd = ?", f.ExactProject)
+	}
 	if f.Project != "" {
-		add(alias+".cwd LIKE ?", "%"+f.Project+"%")
+		add("instr(lower(s.cwd),lower(?))>0", f.Project)
 	}
 	if f.Branch != "" {
 		add(alias+".branch = ?", f.Branch)
@@ -303,46 +311,111 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 	q := `SELECT d.id, d.text_id, d.kind, s.agent, s.machine, s.session, d.ts, coalesce(d.role, ''), coalesce(d.tool, ''),
 		p.path, d.line, coalesce(s.title, ''), bm25(fts) ` + from + ` ORDER BY ` + order + ` LIMIT ` + strconv.Itoa(candidates)
 	var total, sessionCount int
-	if err := db.QueryRowContext(ctx, `SELECT count(*), count(DISTINCT d.sid) `+from, qargs...).Scan(&total, &sessionCount); err != nil {
-		return nil, fmt.Errorf("search: %w", err)
+	if !o.SkipCounts {
+		if err := db.QueryRowContext(ctx, `SELECT count(*), count(DISTINCT d.sid) `+from, qargs...).Scan(&total, &sessionCount); err != nil {
+			return nil, fmt.Errorf("search: %w", err)
+		}
 	}
-	rows, err := db.QueryContext(ctx, q, qargs...)
-	if err != nil {
-		return nil, fmt.Errorf("search: %w", err)
-	}
-	now := time.Now().UnixMilli()
-	var all []hit
-	for rows.Next() {
-		var h hit
-		var bm float64
-		if err := rows.Scan(&h.doc, &h.text, &h.kind, &h.agent, &h.machine, &h.sess, &h.ts, &h.role, &h.tool, &h.source, &h.line, &h.title, &bm); err != nil {
-			rows.Close()
+	var scanned int
+	load := func(q string) ([]hit, error) {
+		rows, err := db.QueryContext(ctx, q, qargs...)
+		if err != nil {
+			return nil, fmt.Errorf("search: %w", err)
+		}
+		now := time.Now().UnixMilli()
+		var all []hit
+		for rows.Next() {
+			var h hit
+			var bm float64
+			if err := rows.Scan(&h.doc, &h.text, &h.kind, &h.agent, &h.machine, &h.sess, &h.ts, &h.role, &h.tool, &h.source, &h.line, &h.title, &bm); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			h.score = score(-bm, h.kind, h.ts, now, o.Sort)
+			all = append(all, h)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
 			return nil, err
 		}
-		h.score = score(-bm, h.kind, h.ts, now, o.Sort)
-		all = append(all, h)
+		scanned = len(all)
+		all = dedupeTexts(all)
+		sort.SliceStable(all, func(i, j int) bool {
+			if o.Sort == "recent" {
+				return all[i].ts > all[j].ts
+			}
+			return all[i].score > all[j].score
+		})
+		all = capPerSession(all, o.PerSession)
+		return all, nil
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	all, err := load(q)
+	if err != nil {
 		return nil, err
 	}
-	all = dedupeTexts(all)
-	sort.SliceStable(all, func(i, j int) bool {
+	// Only pay for a second ranking pass when repeated events have crowded
+	// entire sessions off the first page. One representative per session
+	// fills the gaps, without sorting the whole archive in a window function.
+	partial := total > candidates || o.SkipCounts && scanned == candidates
+	if partial && len(all) < limit && (o.SkipCounts || sessionCount > len(all)) {
+		best := "min(score)"
 		if o.Sort == "recent" {
-			return all[i].ts > all[j].ts
+			best = "max(ts)"
 		}
-		return all[i].score > all[j].score
-	})
-	all = capPerSession(all, o.PerSession)
+		extra, err := load(fmt.Sprintf(`WITH ranked AS MATERIALIZED (
+    SELECT d.id,d.sid,d.ts,bm25(fts) score %s
+   ), best AS (
+    SELECT id,score,%s FROM ranked GROUP BY sid
+   )
+   SELECT d.id,d.text_id,d.kind,s.agent,s.machine,s.session,d.ts,coalesce(d.role,''),coalesce(d.tool,''),
+    p.path,d.line,coalesce(s.title,''),best.score FROM best JOIN docs d ON d.id=best.id
+    JOIN ses s ON s.id=d.sid JOIN srcs p ON p.id=d.src ORDER BY %s LIMIT %d`, from, best, strings.Replace(order, "bm25(fts)", "best.score", 1), limit+1))
+		if err != nil {
+			return nil, err
+		}
+		seen := map[[3]string]bool{}
+		for _, h := range all {
+			seen[[3]string{h.agent, h.machine, h.sess}] = true
+		}
+		for _, h := range extra {
+			if !seen[[3]string{h.agent, h.machine, h.sess}] {
+				all = append(all, h)
+			}
+		}
+	}
 	more := len(all) > limit
 	if more {
 		all = all[:limit]
 	}
 	res := &store.Result{Columns: []string{"when", "agent", "machine", "session_id", "title", "session_hits", "role", "ref", "snippet"}, Rows: [][]any{}}
 	tok := max(8, min(64, o.Snippet))
+	snippets := map[int64]string{}
+	for i := 0; i < len(all); i += 200 {
+		batch := all[i:min(i+200, len(all))]
+		params := []any{tok, match}
+		for _, h := range batch {
+			params = append(params, h.text)
+		}
+		rows, err := db.QueryContext(ctx, "SELECT rowid,snippet(fts,0,'«','»',' … ',?) FROM fts WHERE fts MATCH ? AND rowid IN ("+strings.Repeat("?,", len(batch)-1)+"?)", params...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id int64
+			var snip string
+			if err := rows.Scan(&id, &snip); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			snippets[id] = snip
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
 	for _, h := range all {
-		var snip string
-		db.QueryRowContext(ctx, `SELECT snippet(fts, 0, '«', '»', ' … ', ?) FROM fts WHERE fts MATCH ? AND rowid = ?`, tok, match, h.text).Scan(&snip)
+		snip := snippets[h.text]
 		title := h.title
 		role := h.role
 		if h.kind != KindMessage {
@@ -350,12 +423,21 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 		}
 		res.Rows = append(res.Rows, []any{fmtTS(h.ts), h.agent, h.machine, h.sess, title, h.hits, role, ref(h.source, h.line), snip})
 	}
-	res.Truncated = more
+	res.Truncated = more || sessionCount > len(all) || (partial && (o.SkipCounts || o.PerSession != 1))
+	if res.Truncated {
+		res.Reason = "ranked_limit"
+	}
 	res.Note = fmt.Sprintf("%d matching events in %d sessions", total, sessionCount)
+	if o.SkipCounts {
+		res.Note = "Exact totals omitted"
+	}
+	if partial {
+		res.Note += " (session hit counts reflect ranked candidates)"
+	}
 	if !o.Tools {
 		res.Note += " (messages and summaries; set include_tools for tool calls and output)"
 	}
-	if total == 0 && !o.Any && len(splitQuery(query)) > 1 {
+	if len(all) == 0 && !o.Any && len(splitQuery(query)) > 1 {
 		res.Note += "; no event has every word: try match_any"
 	}
 	return res, nil
@@ -401,7 +483,7 @@ func dedupeTexts(hs []hit) []hit {
 	seen := map[string]int{}
 	var out []hit
 	for _, h := range hs {
-		k := h.sess + "|" + strconv.FormatInt(h.text, 10)
+		k := h.agent + "|" + h.machine + "|" + h.sess + "|" + strconv.FormatInt(h.text, 10)
 		if i, ok := seen[k]; ok {
 			out[i].hits++
 			if h.ts > out[i].ts {
@@ -422,7 +504,7 @@ func fmtTS(ms int64) string {
 	if ms <= 0 {
 		return ""
 	}
-	return time.UnixMilli(ms).UTC().Format("2006-01-02 15:04")
+	return time.UnixMilli(ms).UTC().Format(time.RFC3339Nano)
 }
 
 // resolveSession expands a session id prefix (at least 6 characters) to the full id.
@@ -574,6 +656,9 @@ const eventCols = `d.ts, d.kind, coalesce(d.role, ''), coalesce(d.tool, ''), p.p
 // Context returns the messages around one event (ref is source#line from search): before
 // and after count real messages, skipping tool calls and repeated lines.
 func (r *Reader) Context(ctx context.Context, session, refStr string, before, after, maxChars int, tools bool) (*store.Result, error) {
+	if before < 0 || after < 0 || maxChars < 1 {
+		return nil, fmt.Errorf("invalid context window")
+	}
 	db, err := r.conn()
 	if err != nil {
 		return nil, err
@@ -626,6 +711,9 @@ func (r *Reader) Context(ctx context.Context, session, refStr string, before, af
 
 // collapse drops consecutive repeats of the same text and keeps n events.
 func collapse(es []event, n int) []event {
+	if n <= 0 {
+		return nil
+	}
 	var out []event
 	for _, e := range es {
 		if len(out) > 0 && out[len(out)-1].text == e.text {
@@ -661,6 +749,9 @@ func eventResult(es []event, maxChars int, hitSource string, hitLine int64) *sto
 
 // Session pages through one session's messages (and tool events with tools).
 func (r *Reader) Session(ctx context.Context, session string, offset, limit, maxChars int, tools bool) (*store.Result, error) {
+	if offset < 0 || limit < 1 || maxChars < 1 {
+		return nil, fmt.Errorf("invalid session page")
+	}
 	db, err := r.conn()
 	if err != nil {
 		return nil, err
@@ -686,6 +777,7 @@ func (r *Reader) Session(ctx context.Context, session string, offset, limit, max
 	db.QueryRowContext(ctx, `SELECT coalesce(title,'') FROM ses WHERE session = ? ORDER BY title IS NULL LIMIT 1`, session).Scan(&title)
 	res := eventResult(es, maxChars, "", -1)
 	res.Truncated = more
+	res.Page(offset)
 	if len(es) == 0 && offset == 0 {
 		return nil, fmt.Errorf("session %s has no indexed messages", session)
 	}
@@ -694,9 +786,7 @@ func (r *Reader) Session(ctx context.Context, session string, offset, limit, max
 		res.Note += ": " + title
 	}
 	res.Note += r.familyNote(ctx, db, session)
-	if more {
-		res.Note += fmt.Sprintf("; next page: offset %d", offset+limit)
-	}
+
 	return res, nil
 }
 
@@ -714,8 +804,10 @@ func (r *Reader) Stat(ctx context.Context) (*Info, error) {
 		return nil, err
 	}
 	in := &Info{}
-	db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM docs), (SELECT count(*) FROM texts),
-		(SELECT count(*) FROM ses), coalesce((SELECT v FROM meta WHERE k='updated'), '')`).Scan(&in.Files, &in.Docs, &in.Texts, &in.Sessions, &in.Updated)
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM docs), (SELECT count(*) FROM texts),
+		(SELECT count(*) FROM ses), coalesce((SELECT v FROM meta WHERE k='updated'), '')`).Scan(&in.Files, &in.Docs, &in.Texts, &in.Sessions, &in.Updated); err != nil {
+		return nil, err
+	}
 	if fi, err := os.Stat(r.path); err == nil {
 		in.Bytes = fi.Size()
 	}

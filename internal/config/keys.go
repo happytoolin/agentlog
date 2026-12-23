@@ -29,18 +29,16 @@ const keychainService = "agentlog"
 // keychainWait is short, because the system can ask the user something that nobody sees.
 var keychainWait = 30 * time.Second
 
-func (c *Config) keychainAccount() string { return "s3:" + c.S3.Bucket }
+func (c *Config) keychainAccount() string {
+	return "s3:" + strings.TrimSuffix(c.S3.Endpoint, "/") + "/" + c.S3.Bucket
+}
 
-// S3Keys finds the keys: in the config, the environment, the system's keychain, the output
-// of key_command, or env_file. A place that the config names but that has no keys is an
+// S3Keys finds the keys: in the config, the system keychain, key_command, env_file,
+// then environment. A place that the config names but that has no keys is an
 // error, so a sync never goes on with other keys than the user meant.
 func (c *Config) S3Keys() (Keys, error) {
 	if c.S3.AccessKeyID != "" && c.S3.SecretAccessKey != "" {
 		return Keys{ID: c.S3.AccessKeyID, Secret: c.S3.SecretAccessKey, From: "the config file"}, nil
-	}
-	if k := pick(os.Getenv); k.Secret != "" {
-		k.From = "the environment"
-		return k, nil
 	}
 	switch {
 	case c.S3.Keychain:
@@ -63,6 +61,10 @@ func (c *Config) S3Keys() (Keys, error) {
 			return k, fmt.Errorf("no keys in %s", p)
 		}
 		k.From = p
+		return k, nil
+	}
+	if k := pick(os.Getenv); k.Secret != "" {
+		k.From = "the environment"
 		return k, nil
 	}
 	return Keys{From: "the AWS credential chain"}, nil

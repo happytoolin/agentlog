@@ -26,12 +26,13 @@ main() {
 
   tag="${AGENTLOG_VERSION:-}"
   if [ -z "$tag" ]; then
-    # The list is not in order of date, and "latest" leaves out pre-releases.
-    tag=$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=100" | tr ',' '\n' |
-      awk -F'"' '$2 == "tag_name" { t = $4 } $2 == "published_at" { print $4, t }' | sort | tail -n 1 | cut -d ' ' -f 2)
+    tag=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" |
+      awk -F'"' '{ for (i=2; i<=NF; i+=2) if ($i=="tag_name") {print $(i+2); exit} }')
     [ -n "$tag" ] || fail "could not find the latest release"
   fi
 
+  case "$tag" in v[0-9]*) ;; *) fail "invalid version" ;; esac
+  case "$tag" in *[!a-zA-Z0-9.-]*) fail "invalid version" ;; esac
   name="agentlog-$tag-$os-$arch"
   url="https://github.com/$repo/releases/download/$tag"
   tmp=$(mktemp -d)

@@ -7,9 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
-	"time"
 )
 
 // File is the read position of one source file.
@@ -55,15 +52,7 @@ func (s *State) Save() error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 		return err
 	}
-	b, err := json.Marshal(s)
-	if err != nil {
-		return err
-	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	return saveJSON(filepath.Dir(s.path), filepath.Base(s.path), s)
 }
 
 // CtxString returns a string value from a file's context.
@@ -74,36 +63,24 @@ func (f *File) CtxString(k string) string {
 	return ""
 }
 
-// Lock makes sure only one agentlog run writes at a time. A lock older than 6 hours
-// is treated as left over from a crash.
-type Lock struct{ path string }
+// Keep the inode in place. The OS releases the advisory lock on close or crash.
+type Lock struct{ file *os.File }
 
 var ErrLocked = errors.New("another agentlog run is active")
 
 func Acquire(dir string) (*Lock, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	p := filepath.Join(dir, "lock")
-	if b, err := os.ReadFile(p); err == nil {
-		// A lock whose process is gone was left by a crash; a lock older than 6 hours is
-		// treated the same where process checks are not available.
-		pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-		fi, _ := os.Stat(p)
-		if (pid > 0 && !processAlive(pid)) || (fi != nil && time.Since(fi.ModTime()) > 6*time.Hour) {
-			os.Remove(p)
-		}
-	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(filepath.Join(dir, "writer.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return nil, ErrLocked
-		}
 		return nil, err
 	}
-	f.WriteString(strconv.Itoa(os.Getpid()))
-	f.Close()
-	return &Lock{p}, nil
+	if err := tryLock(f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &Lock{f}, nil
 }
 
-func (l *Lock) Release() { os.Remove(l.path) }
+func (l *Lock) Release() { l.file.Close() }

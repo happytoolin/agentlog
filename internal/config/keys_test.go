@@ -93,3 +93,21 @@ func TestKeyCommandAndFile(t *testing.T) {
 		}
 	}
 }
+
+func TestKeychainOverridesAmbientCredentials(t *testing.T) {
+	clearKeyEnv(t)
+	keyring.MockInit()
+	c := &Config{S3: S3{Keychain: true, Bucket: "example", Endpoint: "https://one.example"}}
+	if err := c.StoreKeys(Keys{ID: "chosen", Secret: "synthetic"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_ACCESS_KEY_ID", "ambient")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
+	if k, err := c.S3Keys(); err != nil || k.ID != "chosen" {
+		t.Fatal("configured credential was ignored")
+	}
+	c.S3.Endpoint = "https://two.example"
+	if _, err := c.S3Keys(); err == nil {
+		t.Fatal("reused credentials for a different endpoint")
+	}
+}

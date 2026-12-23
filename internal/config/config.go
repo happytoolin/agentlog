@@ -107,6 +107,7 @@ type S3 struct {
 	SecretAccessKey string `toml:"secret_access_key"`
 	// EnvFile is a KEY=VALUE file with the keys (AGENTLOG_S3_*, AWS_*, or R2_*).
 	EnvFile   string `toml:"env_file"`
+	AllowHTTP bool   `toml:"allow_http,omitempty"`
 	PathStyle bool   `toml:"path_style"`
 }
 
@@ -238,11 +239,12 @@ func (c *Config) Save() error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(p), ".config-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
 	fmt.Fprintln(f, "# agentlog configuration. Docs: https://github.com/happytoolin/agentlog")
 	if err := toml.NewEncoder(f).Encode(c); err != nil {
 		f.Close()

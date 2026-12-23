@@ -209,6 +209,11 @@ try {
     await page.goto(url);
     await page.getByRole("option", { name: /Add offline sync/ }).click();
     await page.locator(".msg").nth(3).waitFor();
+    await page.locator("#health").click();
+    await page.locator("#privacy[open]").waitFor();
+    await page.locator("#health-details").getByText("Redaction").waitFor();
+    await page.keyboard.press("Escape");
+    await page.locator("#privacy").waitFor({ state: "hidden" });
     await page.mouse.move(900, 740);
     await page.screenshot({ path: join(docs, `ui-${colorScheme}.png`) });
     if (colorScheme === "light") {

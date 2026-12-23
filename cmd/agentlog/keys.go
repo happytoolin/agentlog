@@ -102,7 +102,7 @@ func setKeys(ctx context.Context, c *config.Config, current, file bool) error {
 	} else if c.S3.Keychain, c.S3.EnvFile = true, ""; true {
 		// Never fall back to a file on its own: the user has to choose that.
 		if err = c.StoreKeys(k); err != nil {
-			err = fmt.Errorf("%w\nNothing changed. On a machine without a keychain, use agentlog keys set --file", err)
+			err = fmt.Errorf("%w\nCheck the keychain before retrying, since a timed-out operation may still complete. On a machine without a keychain, use agentlog keys set --file", err)
 		}
 	}
 	if err != nil {
@@ -112,6 +112,7 @@ func setKeys(ctx context.Context, c *config.Config, current, file bool) error {
 		return err
 	}
 	fmt.Println("stored the keys in " + where)
+	fmt.Println("Explicitly configured keys take priority over environment credentials.")
 	if old != "" && old != where && exists(old) {
 		fmt.Printf("agentlog no longer reads %s. Delete it when nothing else needs it.\n", old)
 	}
@@ -145,9 +146,17 @@ func writeKeyFile(path string, k config.Keys) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	os.Remove(tmp) // an old one could have wider permissions
-	if err := os.WriteFile(tmp, fmt.Appendf(nil, "AGENTLOG_S3_ACCESS_KEY_ID=%s\nAGENTLOG_S3_SECRET_ACCESS_KEY=%s\n", k.ID, k.Secret), 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".keys-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := fmt.Fprintf(f, "AGENTLOG_S3_ACCESS_KEY_ID=%s\nAGENTLOG_S3_SECRET_ACCESS_KEY=%s\n", k.ID, k.Secret); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

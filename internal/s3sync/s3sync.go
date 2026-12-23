@@ -13,13 +13,17 @@ package s3sync
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -42,6 +46,15 @@ type Client struct {
 }
 
 func New(ctx context.Context, c *config.Config) (*Client, error) {
+	if c.S3.Endpoint != "" {
+		u, err := url.Parse(c.S3.Endpoint)
+		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return nil, errors.New("invalid S3 endpoint")
+		}
+		if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback() || c.S3.AllowHTTP)) {
+			return nil, errors.New("use HTTPS for S3 or explicitly allow unencrypted HTTP with s3.allow_http")
+		}
+	}
 	keys, err := c.S3Keys()
 	if err != nil {
 		return nil, err
@@ -86,6 +99,10 @@ func (c *Client) List(ctx context.Context) (map[string]Object, error) {
 	return files, err
 }
 
+// Accept only the layout agentlog writes, even in a shared bucket.
+var partitionKey = regexp.MustCompile(`^agent=[a-zA-Z0-9_-]+/machine=[a-z0-9-]+(?:\.[^/\\:\x00-\x1f]+)?/month=(?:[0-9]{4}-(?:0[1-9]|1[0-2])|unknown)/(?:\.superseded|(?:part|compact)-[a-zA-Z0-9_.-]+\.parquet)$`)
+var deletionMachine = regexp.MustCompile("^[a-z0-9][a-z0-9-]*$")
+
 // list returns the Parquet objects, and the size of each folder's .superseded list.
 func (c *Client) list(ctx context.Context) (map[string]Object, map[string]int64, error) {
 	out, lists := map[string]Object{}, map[string]int64{}
@@ -98,7 +115,7 @@ func (c *Client) list(ctx context.Context) (map[string]Object, map[string]int64,
 		for _, o := range page.Contents {
 			k := strings.TrimPrefix(aws.ToString(o.Key), c.prefix)
 			switch {
-			case strings.HasPrefix(k, ".trash/"):
+			case !partitionKey.MatchString(k):
 			case strings.HasSuffix(k, ".parquet"):
 				out[k] = Object{Key: k, Size: aws.ToInt64(o.Size)}
 			case path.Base(k) == store.SupersededFile:
@@ -156,7 +173,7 @@ func (c *Client) Check(ctx context.Context) error {
 	if _, err := c.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &c.bucket, Prefix: aws.String(c.prefix), MaxKeys: aws.Int32(1)}); err != nil {
 		return fmt.Errorf("list s3://%s/%s: %w", c.bucket, c.prefix, err)
 	}
-	k := c.prefix + ".agentlog-check"
+	k := c.prefix + ".agentlog-check-" + rand.Text()
 	if _, err := c.s3.PutObject(ctx, &s3.PutObjectInput{Bucket: &c.bucket, Key: &k, Body: strings.NewReader(time.Now().UTC().String())}); err != nil {
 		return fmt.Errorf("write s3://%s/%s: %w", c.bucket, k, err)
 	}
@@ -171,7 +188,7 @@ func localFiles(root string, keep func(machine string) bool) (map[string]int64, 
 	for _, m := range matches {
 		rel, _ := filepath.Rel(root, m)
 		rel = filepath.ToSlash(rel)
-		if !keep(machineOf(rel)) {
+		if !partitionKey.MatchString(rel) || !keep(machineOf(rel)) {
 			continue
 		}
 		fi, err := os.Stat(m)
@@ -286,7 +303,7 @@ func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) 
 }
 
 func (c *Client) upload(ctx context.Context, root, k string) (int64, error) {
-	f, err := os.Open(filepath.Join(root, filepath.FromSlash(k)))
+	f, err := os.OpenInRoot(root, filepath.FromSlash(k))
 	if err != nil {
 		return 0, err
 	}
@@ -295,8 +312,15 @@ func (c *Client) upload(ctx context.Context, root, k string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return 0, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
 	key := c.prefix + k
-	if _, err := c.s3.PutObject(ctx, &s3.PutObjectInput{Bucket: &c.bucket, Key: &key, Body: f, ContentLength: aws.Int64(fi.Size())}); err != nil {
+	if _, err := c.s3.PutObject(ctx, &s3.PutObjectInput{Bucket: &c.bucket, Key: &key, Body: f, ContentLength: aws.Int64(fi.Size()), Metadata: map[string]string{"agentlog-sha256": fmt.Sprintf("%x", h.Sum(nil))}}); err != nil {
 		return 0, fmt.Errorf("upload %s: %w", k, err)
 	}
 	return fi.Size(), nil
@@ -307,6 +331,14 @@ func (c *Client) upload(ctx context.Context, root, k string) (int64, error) {
 // this machine's own files that are on the bucket but missing locally and were not merged
 // by compaction (for example after the store folder was lost).
 func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) {
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return Stats{}, err
+	}
+	archive, err := os.OpenRoot(root)
+	if err != nil {
+		return Stats{}, err
+	}
+	defer archive.Close()
 	remote, lists, err := c.list(ctx)
 	if err != nil {
 		return Stats{}, err
@@ -334,7 +366,9 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 	var todo []string
 	for k, r := range remote {
 		if store.IsOwn(machineOf(k), machine) {
-			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(k))); os.IsNotExist(err) && !sup.Has(k) {
+			if _, err := archive.Stat(filepath.FromSlash(k)); err != nil && !os.IsNotExist(err) {
+				return st, err
+			} else if os.IsNotExist(err) && !sup.Has(k) {
 				todo = append(todo, k)
 				st.Restored++
 			}
@@ -355,24 +389,31 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 			return fmt.Errorf("download %s: %w", k, err)
 		}
 		defer out.Body.Close()
-		dst := filepath.Join(root, filepath.FromSlash(k))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		dst := filepath.FromSlash(k)
+		if err := archive.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 			return err
 		}
-		tmp := dst + ".tmp"
-		f, err := os.Create(tmp)
+		tmp := dst + "." + rand.Text() + ".tmp"
+		f, err := archive.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err != nil {
 			return err
 		}
-		n, err := io.Copy(f, out.Body)
+		defer archive.Remove(tmp)
+		h := sha256.New()
+		n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(out.Body, remote[k].Size+1))
+		if want := out.Metadata["agentlog-sha256"]; err == nil && want != "" && fmt.Sprintf("%x", h.Sum(nil)) != want {
+			err = fmt.Errorf("checksum mismatch for %s. Existing file preserved", k)
+		}
+		if err == nil && n != remote[k].Size {
+			err = fmt.Errorf("size mismatch for %s. Retry sync", k)
+		}
 		if cerr := f.Close(); err == nil {
 			err = cerr
 		}
 		if err != nil {
-			os.Remove(tmp)
 			return err
 		}
-		if err := os.Rename(tmp, dst); err != nil {
+		if err := archive.Rename(tmp, dst); err != nil {
 			return err
 		}
 		st.add(&st.Downloaded, n)
@@ -383,7 +424,9 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 	}
 	for k := range local {
 		if _, ok := remote[k]; !ok {
-			os.Remove(filepath.Join(root, filepath.FromSlash(k)))
+			if err := archive.Remove(filepath.FromSlash(k)); err != nil {
+				return st, err
+			}
 			st.Deleted++
 		}
 	}
@@ -404,7 +447,7 @@ func (c *Client) SyncDeletions(ctx context.Context, root, machine string) error 
 		}
 		for _, o := range page.Contents {
 			name := strings.TrimPrefix(aws.ToString(o.Key), base)
-			if m, ok := strings.CutSuffix(name, ".jsonl"); ok && !strings.ContainsAny(m, `/\`) {
+			if m, ok := strings.CutSuffix(name, ".jsonl"); ok && deletionMachine.MatchString(m) {
 				remote[m] = aws.ToInt64(o.Size)
 			}
 		}
@@ -447,10 +490,10 @@ func (c *Client) SyncDeletions(ctx context.Context, root, machine string) error 
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 			return err
 		}
-		if err := os.WriteFile(p+".tmp", b, 0o644); err != nil {
+		if err := os.WriteFile(p+".tmp", b, 0o600); err != nil {
 			return err
 		}
 		if err := os.Rename(p+".tmp", p); err != nil {
@@ -586,4 +629,16 @@ func (c *Client) EmptyTrash(ctx context.Context, before string) (int, int64, err
 		return err
 	})
 	return len(todo), bytes, err
+}
+
+// OpenObject streams an owned archive object for an explicit integrity audit.
+func (c *Client) OpenObject(ctx context.Context, rel string) (io.ReadCloser, error) {
+	if !partitionKey.MatchString(rel) {
+		return nil, fmt.Errorf("invalid archive object %q", rel)
+	}
+	o, err := c.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: &c.bucket, Key: aws.String(c.prefix + rel)})
+	if err != nil {
+		return nil, err
+	}
+	return o.Body, nil
 }

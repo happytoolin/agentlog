@@ -109,6 +109,16 @@ type Root struct{ Machine, Dir string }
 // Find lists the files of the given sources under each root, in a stable order.
 // extra maps a source name to more home folders (for example other Codex homes).
 func Find(roots []Root, names []string, extra map[string][]string) []File {
+	out, _ := Discover(roots, names, extra)
+	return out
+}
+func Discover(roots []Root, names []string, extra map[string][]string) ([]File, []error) {
+	var errs []error
+	record := func(err error) {
+		if err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+	}
 	var out []File
 	for _, r := range roots {
 		for _, n := range names {
@@ -122,8 +132,10 @@ func Find(roots []Root, names []string, extra map[string][]string) []File {
 			}
 			for _, home := range homes {
 				for _, g := range src.Globs {
-					for _, p := range glob(home, g) {
-						if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+					for _, p := range globChecked(home, g, record) {
+						if fi, err := os.Stat(p); err != nil {
+							record(err)
+						} else if fi.Mode().IsRegular() {
 							out = append(out, File{Agent: n, Machine: r.Machine, Root: rootFor(home, r.Dir, g), Path: p})
 						}
 					}
@@ -132,7 +144,7 @@ func Find(roots []Root, names []string, extra map[string][]string) []File {
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out
+	return out, errs
 }
 
 // rootFor keeps source paths readable: files in an extra home are stored relative to
@@ -146,6 +158,9 @@ func rootFor(home, main, _ string) string {
 
 // glob expands a pattern where ** matches zero or more folders.
 func glob(root, pattern string) []string {
+	return globChecked(root, pattern, func(error) {})
+}
+func globChecked(root, pattern string, record func(error)) []string {
 	parts := strings.Split(pattern, "/")
 	var walk func(dir string, i int) []string
 	walk = func(dir string, i int) []string {
@@ -157,6 +172,7 @@ func glob(root, pattern string) []string {
 			res = append(res, walk(dir, i+1)...)
 			entries, err := os.ReadDir(dir)
 			if err != nil {
+				record(err)
 				return res
 			}
 			for _, e := range entries {
@@ -166,11 +182,26 @@ func glob(root, pattern string) []string {
 			}
 			return res
 		}
-		matches, _ := filepath.Glob(filepath.Join(dir, parts[i]))
+		var matches []string
+		if strings.ContainsAny(parts[i], "*?[") {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				record(err)
+				return nil
+			}
+			for _, e := range entries {
+				if match, _ := filepath.Match(parts[i], e.Name()); match {
+					matches = append(matches, filepath.Join(dir, e.Name()))
+				}
+			}
+		} else {
+			matches = []string{filepath.Join(dir, parts[i])}
+		}
 		var res []string
 		for _, m := range matches {
 			if i < len(parts)-1 {
 				if fi, err := os.Stat(m); err != nil || !fi.IsDir() {
+					record(err)
 					continue
 				}
 				// Orca links the history of its accounts to ~/.claude: do not read it twice.

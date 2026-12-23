@@ -286,3 +286,65 @@ func TestWriterRedacts(t *testing.T) {
 		}
 	}
 }
+
+func TestMetadataMigrationAndScanScope(t *testing.T) {
+	root := t.TempDir()
+	defer redact.Configure(redact.Options{})
+	for i := range 2 {
+		if i == 1 {
+			if err := redact.Configure(redact.Options{Patterns: []string{"REVIEWMARKER"}}); err != nil {
+				t.Fatal(err)
+			}
+			r, err := SecretCounts(root)
+			if err != nil || len(r.Rows) != 1 {
+				t.Fatal(r, err)
+			}
+			if n, err := Rewrite(OwnDirs(root, "me"), false, t.Logf); err != nil || n != 1 {
+				t.Fatal(n, err)
+			}
+		}
+		w, err := NewWriter(root, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for j, id := range []string{"session-a", "session-b"} {
+			text := "unrelated"
+			if j == 0 {
+				text = "uniqueitem"
+			}
+			r := &trace.Row{Agent: "claude", Machine: "me", SessionID: id, Cwd: "/REVIEWMARKER", GitBranch: "REVIEWMARKER", Model: "REVIEWMARKER", Type: "user", Role: "user", Text: text, Raw: "{}", Source: id, LineNo: int64(i)}
+			if err := w.Add(Partition{"claude", "me", "2026-01"}, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+	}
+	r, err := SecretCounts(root)
+	if err != nil || len(r.Rows) != 0 {
+		t.Fatal(r, err)
+	}
+	q, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	ctx := context.Background()
+	r, err = q.Scan(ctx, "uniqueitem", Filter{}, 10, ScanOptions{Session: "session-b"})
+	if err != nil || len(r.Rows) != 0 {
+		t.Fatal(r, err)
+	}
+	r, err = q.Scan(ctx, "uniqueitem", Filter{}, 10, ScanOptions{Session: "session-a", PerSession: 1})
+	if err != nil || len(r.Rows) != 1 || strings.Contains(r.Markdown(), "REVIEWMARKER") {
+		t.Fatal(r, err)
+	}
+	if _, err = q.Scan(ctx, "uniqueitem", Filter{}, 10, ScanOptions{Session: "session"}); err == nil {
+		t.Fatal("ambiguous id")
+	}
+	r, err = q.Session(ctx, "session-a", 0, 1, 500, true, false)
+	if err != nil || r.NextOffset == nil || *r.NextOffset != 1 {
+		t.Fatal(r, err)
+	}
+}
