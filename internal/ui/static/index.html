@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>agentlog</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside>
+  <header>
+    <div class="search">
+      <input id="q" type="search" placeholder="Search sessions" aria-label="Search sessions" autocomplete="off" spellcheck="false">
+      <kbd>/</kbd>
+    </div>
+    <div class="filters">
+      <select id="agent" aria-label="Agent"></select>
+      <select id="machine" aria-label="Machine"></select>
+      <select id="since" aria-label="Time">
+        <option value="">Any time</option>
+        <option value="1d">Last 24 hours</option>
+        <option value="7d">Last 7 days</option>
+        <option value="30d">Last 30 days</option>
+        <option value="90d">Last 90 days</option>
+      </select>
+    </div>
+    <button id="project" class="chip" hidden></button>
+  </header>
+  <div id="bulk" hidden>
+    <span id="bulk-count"></span>
+    <button id="bulk-all" class="link">Select all shown</button>
+    <span class="grow"></span>
+    <button id="bulk-restore" hidden>Restore</button>
+    <button id="bulk-delete" class="danger">Delete</button>
+    <button id="bulk-cancel">Cancel</button>
+  </div>
+  <div id="list" role="listbox" aria-label="Sessions" tabindex="0"></div>
+  <footer>
+    <span id="status"></span>
+    <button id="trash" class="link">Recently deleted</button>
+  </footer>
+</aside>
+<main>
+  <div id="empty"><p>Select a session to read it.</p>
+    <dl>
+      <div><dt><kbd>/</kbd></dt><dd>Search</dd></div>
+      <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Move through sessions</dd></div>
+      <div><dt><kbd>⌫</kbd></dt><dd>Delete</dd></div>
+    </dl>
+  </div>
+  <article id="reader" hidden>
+    <header>
+      <button id="back" aria-label="Back to the list">←</button>
+      <div class="heading"><h1 id="title"></h1><p id="sub"></p></div>
+      <div class="actions">
+        <label><input type="checkbox" id="tools"> Tool calls</label>
+        <button id="resume"></button>
+        <button id="restore" hidden>Restore</button>
+        <button id="delete" class="danger">Delete</button>
+      </div>
+    </header>
+    <div id="scroll" tabindex="-1"><div id="messages"></div></div>
+  </article>
+</main>
+<div id="toast" role="status" hidden><span></span><button class="link">Undo</button></div>
+<dialog id="confirm">
+  <h2></h2><p></p>
+  <form method="dialog"><button value="no" autofocus>Cancel</button><button value="yes" class="danger">Delete forever</button></form>
+</dialog>
+<script src="app.js" type="module"></script>
+</body>
+</html>

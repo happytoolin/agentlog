@@ -105,12 +105,15 @@ type server struct {
 func (s *server) query() (*store.Query, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.q != nil {
+	if s.q != nil && !s.q.Stale() {
 		return s.q, nil
 	}
 	q, err := store.Open(s.root)
 	if err != nil {
 		return nil, err
+	}
+	if s.q != nil {
+		s.q.Close()
 	}
 	s.q = q
 	return q, nil
@@ -147,7 +150,7 @@ func (s *server) index() *index.Reader {
 
 // New builds the server.
 func New(root, stateDir, version string) *mcp.Server {
-	srv := &server{root: root, stateDir: stateDir, idx: index.NewReader(stateDir)}
+	srv := &server{root: root, stateDir: stateDir, idx: index.NewReader(stateDir, root)}
 	s := mcp.NewServer(&mcp.Implementation{Name: "agentlog", Version: version}, &mcp.ServerOptions{Instructions: instructions})
 	ro := &mcp.ToolAnnotations{ReadOnlyHint: true}
 

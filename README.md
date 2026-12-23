@@ -115,6 +115,25 @@ agentlog sql "SELECT model, sum(output_tokens) FROM t WHERE ts > now() - INTERVA
 agentlog doctor     # are all lines on disk in the store, and is the index current?
 ```
 
+### Browse and delete in the browser
+
+```sh
+agentlog ui          # opens http://127.0.0.1:7717
+```
+
+The page is part of the binary and is served on this machine only. It lists the sessions of every machine, searches them,
+shows a conversation with or without its tool calls, and deletes sessions (one, a range with shift-click, or all shown).
+
+- A deleted session disappears at once from the page, search, SQL and the MCP tools on this machine, and from the others
+  after they sync. For 7 days you can restore it under *Recently deleted*.
+- After that, or with *Delete forever*, each machine removes the session's rows from its own store files on its next sync
+  and never stores that session again, even if you resume it in the agent.
+- Subagents of a deleted session go with it.
+- The agent's own transcript file (such as in `~/.claude/projects`) is not touched. The bucket's `.trash/` keeps the
+  replaced store files until you run `agentlog trash empty`.
+- Deletes are shared as `.deleted/<machine>.jsonl` in the store and the bucket. Every machine needs a version of agentlog
+  that has `agentlog ui`; older versions ignore the lists.
+
 ### Search index
 
 `sync` keeps a local SQLite FTS5 index in the state folder (`index.db`). It is built from the Parquet store, never synced,

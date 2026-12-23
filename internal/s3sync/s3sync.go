@@ -31,6 +31,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/spa5k/agentlog/internal/config"
+	"github.com/spa5k/agentlog/internal/deletions"
 	"github.com/spa5k/agentlog/internal/store"
 )
 
@@ -387,6 +388,87 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 		}
 	}
 	return st, nil
+}
+
+// SyncDeletions shares the lists of deleted sessions: it downloads the other machines'
+// lists and uploads this machine's own. Lines of the own list that exist only in the
+// bucket (after the store folder was lost) are added back.
+func (c *Client) SyncDeletions(ctx context.Context, root, machine string) error {
+	remote := map[string]int64{}
+	base := c.prefix + deletions.Dir + "/"
+	p := s3.NewListObjectsV2Paginator(c.s3, &s3.ListObjectsV2Input{Bucket: &c.bucket, Prefix: aws.String(base)})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return err
+		}
+		for _, o := range page.Contents {
+			name := strings.TrimPrefix(aws.ToString(o.Key), base)
+			if m, ok := strings.CutSuffix(name, ".jsonl"); ok && !strings.ContainsAny(m, `/\`) {
+				remote[m] = aws.ToInt64(o.Size)
+			}
+		}
+	}
+	read := func(m string) ([]byte, error) {
+		key := base + m + ".jsonl"
+		o, err := c.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: &c.bucket, Key: &key})
+		if err != nil {
+			return nil, fmt.Errorf("download %s: %w", key, err)
+		}
+		defer o.Body.Close()
+		return io.ReadAll(o.Body)
+	}
+	for m, size := range remote {
+		p := deletions.File(root, m)
+		if fi, err := os.Stat(p); err == nil && fi.Size() == size {
+			continue // lists only grow
+		}
+		b, err := read(m)
+		if err != nil {
+			return err
+		}
+		if m == machine {
+			own, err := os.ReadFile(p)
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			have := map[string]bool{}
+			for _, l := range strings.Split(string(own), "\n") {
+				have[l] = true
+			}
+			var add strings.Builder
+			for _, l := range strings.Split(string(b), "\n") {
+				if l != "" && !have[l] {
+					add.WriteString(l + "\n")
+				}
+			}
+			if err := deletions.AppendRaw(root, machine, []byte(add.String())); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(p+".tmp", b, 0o644); err != nil {
+			return err
+		}
+		if err := os.Rename(p+".tmp", p); err != nil {
+			return err
+		}
+	}
+	fi, err := os.Stat(deletions.File(root, machine))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if size, ok := remote[machine]; ok && size == fi.Size() {
+		return nil
+	}
+	_, err = c.upload(ctx, root, deletions.Dir+"/"+machine+".jsonl")
+	return err
 }
 
 var mu sync.Mutex

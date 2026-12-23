@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/spa5k/agentlog/internal/config"
+	"github.com/spa5k/agentlog/internal/deletions"
 	"github.com/spa5k/agentlog/internal/extract"
 	"github.com/spa5k/agentlog/internal/sources"
 	"github.com/spa5k/agentlog/internal/state"
@@ -135,17 +136,7 @@ func File(w *store.Writer, st *state.State, f sources.File, flush func() error) 
 	fallback := fi.ModTime().UTC().Format("2006-01")
 	n := 0
 	err = sources.Scan(f.Path, &cur, func(l sources.Line) error {
-		raw := extract.Line(l.Data)
-		row := trace.Row{Agent: f.Agent, Machine: f.Machine, Source: rel, LineNo: l.No, Raw: raw}
-		j := gjson.Parse(raw)
-		if !gjson.Valid(raw) {
-			j = gjson.Result{}
-		}
-		if extract.HasParser(f.Agent) {
-			extract.Event(f.Agent, j, ctx, &row)
-		} else {
-			extract.Generic(j, &row)
-		}
+		row := parse(f, rel, ctx, l)
 		if row.TS != nil {
 			ctx["last_month"] = row.TS.UTC().Format("2006-01")
 		}
@@ -155,7 +146,6 @@ func File(w *store.Writer, st *state.State, f sources.File, flush func() error) 
 		} else if m := ctx.Str("last_month"); m != "" {
 			month = m
 		}
-		row.SessionID = ctx.Str("session_id")
 		sub, _ := ctx["subagent"].(bool)
 		row.IsSubagent = isSub || sub
 		if err := w.Add(store.Partition{Agent: f.Agent, Machine: f.Machine, Month: month}, &row); err != nil {
@@ -179,6 +169,38 @@ func File(w *store.Writer, st *state.State, f sources.File, flush func() error) 
 	}
 	st.Files[key] = &cur
 	return n, nil
+}
+
+// parse turns one line into a row. ctx carries values between the lines of a file.
+func parse(f sources.File, rel string, ctx extract.Ctx, l sources.Line) trace.Row {
+	raw := extract.Line(l.Data)
+	row := trace.Row{Agent: f.Agent, Machine: f.Machine, Source: rel, LineNo: l.No, Raw: raw}
+	j := gjson.Parse(raw)
+	if !gjson.Valid(raw) {
+		j = gjson.Result{}
+	}
+	if extract.HasParser(f.Agent) {
+		extract.Event(f.Agent, j, ctx, &row)
+	} else {
+		extract.Generic(j, &row)
+	}
+	row.SessionID = ctx.Str("session_id")
+	return row
+}
+
+// CountDeleted counts the lines of f that belong to deleted sessions.
+func CountDeleted(f sources.File, del deletions.Set) (int64, error) {
+	ctx := extract.Ctx{"session_id": extract.SessionFromName(filepath.Base(f.Path))}
+	var st state.File
+	var n int64
+	err := sources.Scan(f.Path, &st, func(l sources.Line) error {
+		row := parse(f, "", ctx, l)
+		if _, ok := del[deletions.Key{Agent: f.Agent, Session: row.SessionID}]; ok {
+			n++
+		}
+		return nil
+	})
+	return n, err
 }
 
 func copyCtx(m map[string]any) map[string]any {

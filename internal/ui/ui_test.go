@@ -1,0 +1,282 @@
+package ui
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spa5k/agentlog/internal/deletions"
+	"github.com/spa5k/agentlog/internal/index"
+	"github.com/spa5k/agentlog/internal/ingest"
+	"github.com/spa5k/agentlog/internal/sources"
+	"github.com/spa5k/agentlog/internal/state"
+	"github.com/spa5k/agentlog/internal/store"
+)
+
+type env struct {
+	t                 *testing.T
+	home, root, state string
+	st                *state.State
+	runs              int
+	srv               *httptest.Server
+}
+
+func newEnv(t *testing.T) *env {
+	d := t.TempDir()
+	e := &env{t: t, home: filepath.Join(d, "home"), root: filepath.Join(d, "store"), state: filepath.Join(d, "state")}
+	e.st, _ = state.Load(e.state)
+	return e
+}
+
+func (e *env) write(rel, body string) {
+	p := filepath.Join(e.home, filepath.FromSlash(rel))
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	f.WriteString(body)
+	f.Close()
+}
+
+func (e *env) claude(id string, n int) {
+	for i := range n {
+		role := []string{"user", "assistant"}[i%2]
+		e.write(".claude/projects/x/"+id+".jsonl", fmt.Sprintf(`{"type":%q,"sessionId":%q,"cwd":"/w/app","timestamp":"2026-01-02T03:04:%02dZ","message":{"role":%q,"content":"%s says pineapple %d"}}`+"\n", role, id, i, role, id, i))
+	}
+}
+
+func (e *env) codex(id, parent string) {
+	meta := fmt.Sprintf(`{"id":%q,"cwd":"/w/app","source":"cli"}`, id)
+	if parent != "" {
+		meta = fmt.Sprintf(`{"id":%q,"parent_thread_id":%q,"cwd":"/w/app","source":{"subagent":{"other":"x"}}}`, id, parent)
+	}
+	e.write(".codex/sessions/2026/01/02/rollout-2026-01-02T03-04-05-"+id+".jsonl",
+		`{"timestamp":"2026-01-02T03:04:05Z","type":"session_meta","payload":`+meta+"}\n"+
+			`{"timestamp":"2026-01-02T03:04:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"codex question"}]}}`+"\n")
+}
+
+func (e *env) sync() {
+	e.t.Helper()
+	e.runs++
+	w, err := store.NewWriter(e.root, fmt.Sprint("r", e.runs))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, f := range sources.Find([]sources.Root{{Machine: "m", Dir: e.home}}, []string{"claude", "codex"}, nil) {
+		if _, err := ingest.File(w, e.st, f, nil); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		e.t.Fatal(err)
+	}
+	w.Close()
+	if _, err := index.Update(context.Background(), e.root, e.state, false); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) serve() {
+	s := newServer(Options{Root: e.root, StateDir: e.state, Machine: "m",
+		Children: func(ctx context.Context) (map[string][]string, error) { return CodexChildren(ctx, e.root) }})
+	e.srv = httptest.NewServer(s.handler())
+	e.t.Cleanup(func() { e.srv.Close(); s.idx.Close() })
+}
+
+func (e *env) get(path string, out any) {
+	e.t.Helper()
+	res, err := http.Get(e.srv.URL + path)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 200 {
+		e.t.Fatalf("GET %s: %d %s", path, res.StatusCode, b)
+	}
+	if err := json.Unmarshal(b, out); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) post(path, body string) string {
+	e.t.Helper()
+	req, _ := http.NewRequest("POST", e.srv.URL+path, strings.NewReader(body))
+	req.Header.Set("X-Agentlog", "1")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 200 {
+		e.t.Fatalf("POST %s: %d %s", path, res.StatusCode, b)
+	}
+	return string(b)
+}
+
+func (e *env) list(query string) string {
+	e.t.Helper()
+	var r struct{ Sessions []index.SessionInfo }
+	e.get("/api/sessions?"+query, &r)
+	var ids []string
+	for _, s := range r.Sessions {
+		ids = append(ids, s.Session)
+	}
+	return strings.Join(ids, ",")
+}
+
+func (e *env) count(all bool, where string) int64 {
+	e.t.Helper()
+	open := store.Open
+	if all {
+		open = store.OpenAll
+	}
+	q, err := open(e.root)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer q.Close()
+	r, err := q.Select(context.Background(), "SELECT count(*) FROM t WHERE "+where, 1, 10)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return r.Rows[0][0].(int64)
+}
+
+const (
+	keep = "11111111-1111-4111-8111-111111111111"
+	gone = "22222222-2222-4222-8222-222222222222"
+	cp   = "33333333-3333-4333-8333-333333333333"
+	cc   = "44444444-4444-4444-8444-444444444444"
+	cg   = "55555555-5555-4555-8555-555555555555"
+)
+
+func TestDeleteRestorePurge(t *testing.T) {
+	e := newEnv(t)
+	e.claude(keep, 6)
+	e.claude(gone, 4)
+	e.sync()
+	e.serve()
+	body := `{"sessions":[{"agent":"claude","session":"` + gone + `"}]}`
+	both := func(want string) {
+		t.Helper()
+		for _, q := range []string{"", "q=pineapple"} {
+			if got := e.list(q); strings.Contains(got, gone) != (want == "both") || !strings.Contains(got, keep) {
+				t.Fatalf("list %q = %s, want %s", q, got, want)
+			}
+		}
+	}
+	both("both")
+	e.post("/api/delete", body)
+	both("kept only")
+	if got := e.list("deleted=1"); got != gone {
+		t.Fatalf("recently deleted = %q", got)
+	}
+	if n, all := e.count(false, "session_id='"+gone+"'"), e.count(true, "session_id='"+gone+"'"); n != 0 || all != 4 {
+		t.Fatalf("visible %d, stored %d; want 0 and 4", n, all)
+	}
+	r := index.NewReader(e.state, e.root)
+	defer r.Close()
+	if _, err := r.Session(context.Background(), gone, 0, 10, 100, false); err == nil || !strings.Contains(err.Error(), "deleted") {
+		t.Fatalf("session of a deleted session: %v", err)
+	}
+	e.post("/api/restore", body)
+	both("both")
+
+	// Delete for good: the rows, and only those, leave the store and the index, and new
+	// lines or a second read of the file do not bring them back.
+	e.post("/api/delete", strings.Replace(body, "]}", `],"now":true}`, 1))
+	if got := e.list("deleted=1"); got != "" {
+		t.Fatalf("recently deleted = %q, want none", got)
+	}
+	del, _ := deletions.Load(e.root)
+	n, err := store.Purge(store.OwnDirs(e.root, "m"), del.Due(time.Now()), t.Logf)
+	if err != nil || n != 1 {
+		t.Fatalf("purge: %d, %v", n, err)
+	}
+	e.claude(gone, 2)
+	e.claude(keep, 1)
+	e.st.Files = map[string]*state.File{}
+	e.sync()
+	if left, kept := e.count(true, "session_id='"+gone+"'"), e.count(true, "session_id='"+keep+"'"); left != 0 || kept < 7 {
+		t.Fatalf("after purge: %d rows of the deleted session, %d of the other", left, kept)
+	}
+	both("kept only")
+	f := sources.File{Agent: "claude", Machine: "m", Root: e.home, Path: filepath.Join(e.home, ".claude/projects/x", gone+".jsonl")}
+	if n, err := ingest.CountDeleted(f, del); err != nil || n != 6 {
+		t.Fatalf("CountDeleted = %d, %v; want 6", n, err)
+	}
+}
+
+func TestDeleteTakesCodexSubagents(t *testing.T) {
+	e := newEnv(t)
+	e.claude(keep, 2)
+	e.codex(cp, "")
+	e.codex(cc, cp)
+	e.codex(cg, cc)
+	e.sync()
+	e.serve()
+	if got := e.post("/api/delete", `{"sessions":[{"agent":"codex","session":"`+cp+`"}]}`); !strings.Contains(got, `"subagents":2`) {
+		t.Fatalf("delete = %s", got)
+	}
+	if n := e.count(false, "agent='codex'"); n != 0 {
+		t.Fatalf("%d codex rows still visible", n)
+	}
+	e.post("/api/restore", `{"sessions":[{"agent":"codex","session":"`+cp+`"}]}`)
+	if n := e.count(false, "agent='codex'"); n != 6 {
+		t.Fatalf("%d codex rows after restore, want 6", n)
+	}
+}
+
+func TestReadPagesAndFindsHit(t *testing.T) {
+	e := newEnv(t)
+	e.claude(keep, 40)
+	e.sync()
+	e.serve()
+	base := "/api/session?agent=claude&machine=m&session=" + keep
+	var p index.Page
+	e.get(base+"&limit=10&offset=35", &p)
+	if p.Total != 40 || len(p.Messages) != 5 {
+		t.Fatalf("total %d, page %d", p.Total, len(p.Messages))
+	}
+	ref := p.Messages[0].Ref
+	e.get(base+"&limit=8&at="+url.QueryEscape(ref), &p)
+	if p.Offset != 33 || p.Messages[2].Ref != ref {
+		t.Fatalf("offset %d for %s", p.Offset, ref)
+	}
+	var full struct{ Text string }
+	e.get("/api/event?agent=claude&machine=m&session="+keep+"&ref="+url.QueryEscape(ref), &full)
+	if !strings.Contains(full.Text, "pineapple 35") {
+		t.Fatalf("event = %q", full.Text)
+	}
+}
+
+func TestGuard(t *testing.T) {
+	e := newEnv(t)
+	e.claude(keep, 2)
+	e.sync()
+	e.serve()
+	req, _ := http.NewRequest("GET", e.srv.URL+"/api/sessions", nil)
+	req.Host = "evil.example"
+	if res, _ := http.DefaultClient.Do(req); res.StatusCode != 403 {
+		t.Errorf("foreign host: %d", res.StatusCode)
+	}
+	body := `{"sessions":[{"agent":"claude","session":"` + keep + `"}]}`
+	if res, _ := http.Post(e.srv.URL+"/api/delete", "text/plain", strings.NewReader(body)); res.StatusCode != 403 {
+		t.Errorf("delete without the header: %d", res.StatusCode)
+	}
+	if e.list("") != keep {
+		t.Error("the forged delete had an effect")
+	}
+}

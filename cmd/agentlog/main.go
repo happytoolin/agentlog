@@ -48,6 +48,7 @@ Data:
   agentlog index [--rebuild]          update the local search index (sync does this too)
   agentlog redact [--check]           remove secrets from stored files (sync does this once per rule change)
   agentlog trash [list|empty]         files push replaced in the bucket, kept in .trash/
+  agentlog ui [--port N] [--no-open]  browse, search and delete sessions in the browser
   agentlog status                     config, schedule, and what the store holds
   agentlog doctor                     compare transcript files on disk with the store and the index
 
@@ -122,6 +123,10 @@ func main() {
 		err = cmdSQL(ctx, args)
 	case "mcp":
 		err = withConfig(func(c *config.Config) error { return mcpserver.Serve(ctx, c.StoreDir(), config.StateDir(), version) })
+	case "codex-children": // used by ui
+		err = cmdCodexChildren(ctx)
+	case "ui":
+		err = cmdUI(ctx, args)
 	case "schedule":
 		err = cmdSchedule(args)
 	case "install-skill":
@@ -250,12 +255,20 @@ func cmdSync(ctx context.Context, args []string) error {
 	fs.Parse(args)
 	return withConfig(func(c *config.Config) error {
 		return locked(func() error {
+			var errs []error
+			// First learn which sessions were deleted, here or on another machine, so that
+			// ingest does not store them again.
+			if err := syncDeletions(ctx, c); err != nil {
+				errs = append(errs, err)
+			}
 			// Ingest must succeed: later steps depend on it. After that, one failing step
 			// (an offline bucket, an unmounted backup drive) does not stop the others.
 			if err := doIngest(c, *quiet); err != nil {
-				return err
+				return errors.Join(append(errs, err)...)
 			}
-			var errs []error
+			if err := doPurge(c); err != nil {
+				errs = append(errs, err)
+			}
 			// Once per change of the redaction rules: rewrite own files that hold secrets.
 			// Rewritten files replace their old copies everywhere through push and the
 			// local copies; the index is rebuilt so it keeps no old text either.
@@ -555,7 +568,11 @@ func reader() *index.Reader {
 	if !index.Exists(config.StateDir()) {
 		return nil
 	}
-	return index.NewReader(config.StateDir())
+	c, err := config.Load()
+	if err != nil {
+		return nil
+	}
+	return index.NewReader(config.StateDir(), c.StoreDir())
 }
 
 func cmdSearch(ctx context.Context, args []string) error {

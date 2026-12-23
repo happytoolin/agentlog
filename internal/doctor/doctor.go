@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/spa5k/agentlog/internal/config"
+	"github.com/spa5k/agentlog/internal/deletions"
 	"github.com/spa5k/agentlog/internal/index"
 	"github.com/spa5k/agentlog/internal/ingest"
 	"github.com/spa5k/agentlog/internal/sources"
@@ -25,6 +26,7 @@ type Report struct {
 	Active     int       // files written to in the last hour (may be ahead of the store)
 	Missing    []Problem // files with lines that are not stored
 	Duplicated []Problem // files with a line stored more than once
+	Deleted    int       // files with lines of sessions the user deleted
 	Gone       int       // stored files that no longer exist on disk (kept in the store)
 	Lines      int64     // lines on disk
 	Stored     int64     // distinct stored lines of those files
@@ -55,6 +57,10 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	del, err := deletions.Load(c.StoreDir())
+	if err != nil {
+		return nil, err
+	}
 	have := map[string]stored{}
 	for _, r := range res.Rows {
 		machine, agent, source := fmt.Sprint(r[0]), fmt.Sprint(r[1]), fmt.Sprint(r[2])
@@ -76,9 +82,20 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 		if err != nil {
 			continue
 		}
+		s := have[k]
+		if s.distinct < n && len(del) > 0 {
+			// Lines of sessions the user deleted are not missing.
+			d, err := ingest.CountDeleted(f, del)
+			if err != nil {
+				continue
+			}
+			if d > 0 {
+				rep.Deleted++
+				n -= d
+			}
+		}
 		rep.Files++
 		rep.Lines += n
-		s := have[k]
 		rep.Stored += min(s.distinct, n)
 		switch {
 		case s.distinct >= n:
@@ -106,7 +123,7 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 		return rep.Missing[i].Disk-rep.Missing[i].Store > rep.Missing[j].Disk-rep.Missing[j].Store
 	})
 	if index.Exists(config.StateDir()) {
-		r := index.NewReader(config.StateDir())
+		r := index.NewReader(config.StateDir(), c.StoreDir())
 		defer r.Close()
 		if in, err := r.Stat(ctx); err == nil {
 			rep.Index = in
@@ -174,6 +191,9 @@ func (r *Report) Markdown(maxList int) string {
 	fmt.Fprintf(&b, "  missing lines: %d files\n", len(r.Missing))
 	fmt.Fprintf(&b, "  stored more than once: %d files\n", len(r.Duplicated))
 	fmt.Fprintf(&b, "  kept in the store after the agent deleted the file: %d files\n", r.Gone)
+	if r.Deleted > 0 {
+		fmt.Fprintf(&b, "  with sessions you deleted (not counted as missing): %d files\n", r.Deleted)
+	}
 	if r.Lines > 0 {
 		fmt.Fprintf(&b, "  lines stored: %.3f%%\n", 100*float64(r.Stored)/float64(r.Lines))
 	}

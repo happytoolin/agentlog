@@ -3,6 +3,7 @@ package index
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -12,20 +13,68 @@ import (
 	"sync"
 	"time"
 
+	"github.com/spa5k/agentlog/internal/deletions"
 	"github.com/spa5k/agentlog/internal/store"
 )
 
 // Reader answers queries from the index. It is safe for concurrent use and reopens the
 // index when it was rebuilt.
 type Reader struct {
-	path string
-	mu   sync.Mutex
-	db   *sql.DB
-	fi   os.FileInfo
+	path  string
+	root  string // the store, for its deletion lists
+	mu    sync.Mutex
+	db    *sql.DB
+	fi    os.FileInfo
+	del   deletions.Set
+	stamp string
 }
 
-// NewReader returns a reader for the index in stateDir. The index must exist.
-func NewReader(stateDir string) *Reader { return &Reader{path: Path(stateDir)} }
+// NewReader returns a reader for the index in stateDir over the store at root. The index
+// must exist. Sessions the user deleted are left out of every result.
+func NewReader(stateDir, root string) *Reader {
+	return &Reader{path: Path(stateDir), root: root, stamp: "-"}
+}
+
+// deleted returns the deleted sessions, loaded again when a list changed.
+func (r *Reader) deleted() (deletions.Set, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	stamp := deletions.Stamp(r.root)
+	if stamp != r.stamp {
+		del, err := deletions.Load(r.root)
+		if err != nil {
+			return nil, err
+		}
+		r.del, r.stamp = del, stamp
+	}
+	return r.del, nil
+}
+
+// hiddenSQL is a condition on sessions (alias s) that leaves out the deleted ones.
+func (r *Reader) hiddenSQL(ctx context.Context, db *sql.DB) (string, error) {
+	del, err := r.deleted()
+	if err != nil || len(del) == 0 {
+		return "1", err
+	}
+	ids, err := sessionRows(ctx, db, del)
+	return "s.id NOT IN (" + ids + ")", err
+}
+
+// sessionRows lists the index's row ids of the given sessions, comma-separated.
+func sessionRows(ctx context.Context, db *sql.DB, set deletions.Set) (string, error) {
+	keys := make([]deletions.Key, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	b, err := json.Marshal(keys)
+	if err != nil {
+		return "", err
+	}
+	var ids string
+	err = db.QueryRowContext(ctx, `SELECT coalesce(group_concat(s.id), '') FROM json_each(?) j
+		JOIN ses s ON s.session = j.value->>'session' AND s.agent = j.value->>'agent'`, string(b)).Scan(&ids)
+	return ids, err
+}
 
 func (r *Reader) conn() (*sql.DB, error) {
 	r.mu.Lock()
@@ -217,6 +266,11 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 	if err != nil {
 		return nil, err
 	}
+	hidden, err := r.hiddenSQL(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	w += " AND " + hidden
 	kinds := "d.kind IN (1, 2)"
 	if o.Tools {
 		kinds = "1"
@@ -369,6 +423,23 @@ func fmtTS(ms int64) string {
 
 // resolveSession expands a session id prefix (at least 6 characters) to the full id.
 func (r *Reader) resolveSession(ctx context.Context, db *sql.DB, id string) (string, error) {
+	full, err := expandSession(ctx, db, id)
+	if err != nil {
+		return "", err
+	}
+	del, err := r.deleted()
+	if err != nil {
+		return "", err
+	}
+	for k := range del {
+		if k.Session == full {
+			return "", fmt.Errorf("session %s was deleted", full)
+		}
+	}
+	return full, nil
+}
+
+func expandSession(ctx context.Context, db *sql.DB, id string) (string, error) {
 	id = strings.TrimSpace(id)
 	if len(id) >= 32 {
 		return id, nil
@@ -419,6 +490,11 @@ func (r *Reader) Sessions(ctx context.Context, query string, f store.Filter, lim
 	if err != nil {
 		return nil, err
 	}
+	hidden, err := r.hiddenSQL(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	w += " AND " + hidden
 	rows, err := db.QueryContext(ctx, fmt.Sprintf(`SELECT agent, machine, session, coalesce(started, 0), coalesce(ended, 0), coalesce(events, 0),
 		coalesce(cwd,''), coalesce(branch,''), coalesce(title,''), coalesce(first_prompt,'') FROM ses s WHERE events > 0 AND %s
 		ORDER BY ended DESC LIMIT ?`, w), append(args, limit+1)...)
@@ -625,4 +701,15 @@ func (r *Reader) Stat(ctx context.Context) (*Info, error) {
 		in.Bytes = fi.Size()
 	}
 	return in, nil
+}
+
+// Updated is when the index last changed.
+func (r *Reader) Updated(ctx context.Context) (string, error) {
+	db, err := r.conn()
+	if err != nil {
+		return "", err
+	}
+	var v string
+	err = db.QueryRowContext(ctx, `SELECT coalesce((SELECT v FROM meta WHERE k='updated'), '')`).Scan(&v)
+	return v, err
 }

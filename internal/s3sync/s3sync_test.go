@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/spa5k/agentlog/internal/config"
+	"github.com/spa5k/agentlog/internal/deletions"
 	"github.com/spa5k/agentlog/internal/store"
 )
 
@@ -328,5 +329,38 @@ func TestPullSkipsVanishedObject(t *testing.T) {
 	b := t.TempDir()
 	if st := pull(t, c, b, "b"); st.Downloaded != 2 {
 		t.Errorf("pull: %+v", st)
+	}
+}
+
+func TestSyncDeletionsSharesLists(t *testing.T) {
+	f, cl := setup(t)
+	ctx := context.Background()
+	a, b := t.TempDir(), t.TempDir()
+	sync := func(root, m string) {
+		t.Helper()
+		if err := cl.SyncDeletions(ctx, root, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func(root, m string) string { x, _ := os.ReadFile(deletions.File(root, m)); return string(x) }
+	deletions.AppendRaw(a, "a", []byte("one\n"))
+	sync(a, "a")
+	sync(b, "b")
+	if list(b, "a") != "one\n" {
+		t.Fatalf("b has %q; bucket %v", list(b, "a"), f.objects)
+	}
+	deletions.AppendRaw(a, "a", []byte("two\n"))
+	sync(a, "a")
+	sync(b, "b")
+	if list(b, "a") != "one\ntwo\n" {
+		t.Fatalf("b has %q", list(b, "a"))
+	}
+	// Machine a loses its store and deletes something: nothing is forgotten.
+	a = t.TempDir()
+	deletions.AppendRaw(a, "a", []byte("three\n"))
+	sync(a, "a")
+	sync(b, "b")
+	if got := list(b, "a"); got != "three\none\ntwo\n" {
+		t.Fatalf("after loss b has %q", got)
 	}
 }

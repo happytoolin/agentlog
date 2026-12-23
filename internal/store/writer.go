@@ -13,6 +13,7 @@ import (
 	"time"
 
 	duckdb "github.com/duckdb/duckdb-go/v2"
+	"github.com/spa5k/agentlog/internal/deletions"
 	"github.com/spa5k/agentlog/internal/redact"
 	"github.com/spa5k/agentlog/internal/trace"
 )
@@ -36,6 +37,7 @@ type Writer struct {
 	conn   *sql.Conn
 	app    *duckdb.Appender
 	sizes  map[Partition]int
+	purged deletions.Set
 	total  int
 	seq    int
 	Rows   int64
@@ -44,11 +46,15 @@ type Writer struct {
 }
 
 func NewWriter(root, runID string) (*Writer, error) {
+	del, err := deletions.Load(root)
+	if err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		return nil, err
 	}
-	w := &Writer{root: root, runID: runID, db: db, sizes: map[Partition]int{}}
+	w := &Writer{root: root, runID: runID, db: db, sizes: map[Partition]int{}, purged: del.Due(time.Now())}
 	ctx := context.Background()
 	if w.conn, err = db.Conn(ctx); err != nil {
 		return nil, err
@@ -75,8 +81,12 @@ func (w *Writer) openAppender() error {
 	})
 }
 
-// Add buffers one row for partition p. Secrets in the text and raw line are redacted.
+// Add buffers one row for partition p. Secrets in the text and raw line are redacted. Rows
+// of a session that was deleted for good are dropped.
 func (w *Writer) Add(p Partition, r *trace.Row) error {
+	if _, ok := w.purged[deletions.Key{Agent: r.Agent, Session: r.SessionID}]; ok {
+		return nil
+	}
 	r.Text, r.Raw = redact.String(r.Text), redact.String(r.Raw)
 	vals := append([]driver.Value{p.Month}, toDriver(r.Values())...)
 	if err := w.app.AppendRow(vals...); err != nil {
@@ -218,7 +228,7 @@ func Compact(dirs []string, logf func(string, ...any)) error {
 		if len(parts) < 2 {
 			continue
 		}
-		dups, err := mergeDir(db, d, parts, false)
+		dups, err := mergeDir(db, d, parts, false, nil)
 		if err != nil {
 			return err
 		}
@@ -262,7 +272,7 @@ func Rewrite(dirs []string, logf func(string, ...any)) (int, error) {
 			}
 			reason = fmt.Sprintf("%d rows with secrets", secrets)
 		}
-		dups, err := mergeDir(db, d, parts, true)
+		dups, err := mergeDir(db, d, parts, true, nil)
 		if err != nil {
 			return n, err
 		}
@@ -270,6 +280,50 @@ func Rewrite(dirs []string, logf func(string, ...any)) (int, error) {
 		logf("rewrite: %s %d files -> 1 (%s, %d repeats dropped)", d, len(parts), reason, dups)
 	}
 	return n, nil
+}
+
+// Purge removes the rows of the due sessions from the listed partition folders. Folders
+// without such rows are left alone. It reports how many folders were rewritten.
+func Purge(dirs []string, due deletions.Set, logf func(string, ...any)) (int, error) {
+	ids := due.ByAgent()
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	db, err := compactDB()
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	n := 0
+	for _, d := range dirs {
+		agent := strings.TrimPrefix(filepath.Base(filepath.Dir(filepath.Dir(d))), "agent=")
+		parts, _ := filepath.Glob(filepath.Join(d, "*.parquet"))
+		if len(parts) == 0 || len(ids[agent]) == 0 {
+			continue
+		}
+		var rows int64
+		if err := db.QueryRow(fmt.Sprintf("SELECT count(*) FROM read_parquet([%s], union_by_name=true) WHERE session_id IN (%s)",
+			quotedList(parts), quoteAll(ids[agent]))).Scan(&rows); err != nil {
+			return n, fmt.Errorf("purge %s: %w", d, err)
+		}
+		if rows == 0 {
+			continue
+		}
+		if _, err := mergeDir(db, d, parts, false, ids[agent]); err != nil {
+			return n, err
+		}
+		n++
+		logf("purge: %s %d rows of deleted sessions removed", d, rows)
+	}
+	return n, nil
+}
+
+func quoteAll(ss []string) string {
+	q := make([]string, len(ss))
+	for i, s := range ss {
+		q[i] = Quote(s)
+	}
+	return strings.Join(q, ", ")
 }
 
 // loadCandidates fills temp table cand with the text and raw of the rows of the listed
@@ -311,7 +365,8 @@ func quotedList(parts []string) string {
 // mergeDir writes the rows of parts (all in folder d) to one new compact file without
 // repeats, records the old files as superseded and removes them. With redactRows set the
 // text and raw columns are redacted on the way, and repeats are found on the redacted raw.
-func mergeDir(db *sql.DB, d string, parts []string, redactRows bool) (int64, error) {
+// Rows of the sessions in purge are left out.
+func mergeDir(db *sql.DB, d string, parts []string, redactRows bool, purge []string) (int64, error) {
 	sort.Strings(parts)
 	src := fmt.Sprintf("read_parquet([%s], hive_partitioning=false, union_by_name=true, filename=true, file_row_number=true)",
 		quotedList(parts))
@@ -342,6 +397,9 @@ func mergeDir(db *sql.DB, d string, parts []string, redactRows bool) (int64, err
 	body := fmt.Sprintf("SELECT %s FROM %s r", strings.Join(cols, ", "), src)
 	if dups > 0 {
 		body += " ANTI JOIN dup ON r.filename = dup.fname AND r.file_row_number = dup.rn"
+	}
+	if len(purge) > 0 {
+		body += " WHERE coalesce(r.session_id, '') NOT IN (" + quoteAll(purge) + ")"
 	}
 	now := time.Now().UTC()
 	out := filepath.Join(d, fmt.Sprintf("compact-%s-%06d.parquet", now.Format("20060102T150405"), now.Nanosecond()/1000))

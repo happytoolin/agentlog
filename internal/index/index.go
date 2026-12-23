@@ -73,6 +73,9 @@ func open(path string, readOnly bool) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	if readOnly {
+		db.SetMaxOpenConns(4) // a slow search must not hold up other reads
+	}
 	return db, nil
 }
 

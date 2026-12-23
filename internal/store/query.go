@@ -12,20 +12,43 @@ import (
 	"time"
 
 	duckdb "github.com/duckdb/duckdb-go/v2"
+	"github.com/spa5k/agentlog/internal/deletions"
 )
 
 // Query runs read-only SQL over the store. The view `t` holds every event without the
-// raw source line; `t_raw` adds it. Reading raw scans most of the store's bytes.
+// raw source line; `t_raw` adds it. Reading raw scans most of the store's bytes. Neither
+// shows sessions the user deleted.
 type Query struct {
-	db   *sql.DB
-	root string
+	db    *sql.DB
+	root  string
+	stamp string // of the deletion lists the views were made with
 }
 
-// Open prepares a read-only query session over the store.
-func Open(root string) (*Query, error) {
+// Stale reports whether sessions were deleted or restored since Open.
+func (q *Query) Stale() bool { return q.stamp != deletions.Stamp(q.root) }
+
+// Open prepares a read-only query session over the store, without deleted sessions.
+func Open(root string) (*Query, error) { return open(root, false) }
+
+// OpenAll is Open with the sessions that were deleted but not removed yet.
+func OpenAll(root string) (*Query, error) { return open(root, true) }
+
+func open(root string, all bool) (*Query, error) {
 	g := Glob(root, "")
 	if !HasFiles(g) {
 		return nil, fmt.Errorf("the store %s has no data yet: run `agentlog sync`", root)
+	}
+	stamp := deletions.Stamp(root)
+	del, err := deletions.Load(root)
+	if err != nil {
+		return nil, err
+	}
+	if all {
+		del = nil
+	}
+	hidden := ""
+	for agent, ids := range del.ByAgent() {
+		hidden += fmt.Sprintf(" AND NOT coalesce(agent = %s AND session_id IN (%s), false)", Quote(agent), quoteAll(ids))
 	}
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
@@ -33,7 +56,7 @@ func Open(root string) (*Query, error) {
 	}
 	db.SetMaxOpenConns(1)
 	stmts := append(Limits(QueryLimits),
-		fmt.Sprintf("CREATE VIEW t_raw AS SELECT * FROM read_parquet(%s, hive_partitioning=true, union_by_name=true)", Quote(g)),
+		fmt.Sprintf("CREATE VIEW t_raw AS SELECT * FROM read_parquet(%s, hive_partitioning=true, union_by_name=true) WHERE true%s", Quote(g), hidden),
 		"CREATE VIEW t AS SELECT * EXCLUDE (raw) FROM t_raw",
 		// Queries may only read the store: no other files, no network, no extensions.
 		fmt.Sprintf("SET allowed_directories=[%s]", Quote(filepath.ToSlash(root)+"/")),
@@ -46,7 +69,7 @@ func Open(root string) (*Query, error) {
 			return nil, err
 		}
 	}
-	return &Query{db: db, root: root}, nil
+	return &Query{db: db, root: root, stamp: stamp}, nil
 }
 
 func (q *Query) Close() error { return q.db.Close() }
