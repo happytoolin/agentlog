@@ -21,8 +21,6 @@
   <img src="docs/ui-light.png" alt="agentlog ui: sessions of several agents and machines, with one conversation open">
 </picture>
 
-<div align="center"><sub>All pictures show invented sessions.</sub></div>
-
 Your agent sessions hold the decisions, dead ends and fixes behind your code, and they do not last. Claude Code
 [deletes transcripts after 30 days](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically) by default. A compaction
 replaces a long conversation with a short summary. What is left sits on one machine, in a format of its own for each agent.
@@ -87,9 +85,7 @@ reads which session started which, so helpers are listed under the session that 
 
 - OpenCode, Z Code, T3 Code and Orca use databases. Their sessions are read once they have been unchanged for 10 minutes, because
   agents rewrite rows while they stream.
-- Orca support follows the table layout in Orca's source code and has only been tested with made-up data; please
-  report problems. Chats that Orca runs itself without the agent's own transcript (such as Cursor and Devin) are not covered. Orca does not
-  record which session coordinates a run, so the workers of a top-level coordinator show no parent.
+- Orca support is new and lightly tested. It covers agents that write their own transcript, so not Orca's own Cursor and Devin chats.
 
 One-time imports (`agentlog import [name]`) skip rows that are already stored:
 
@@ -189,9 +185,8 @@ retrievable behind the summary. agentlog brings that to the agents you already u
 
 The same tools reach every other session in the archive, so one agent can continue where another one stopped.
 
-Steps 1 and 2 need the plugin and work in Claude Code, Codex and Factory Droid. In other agents, the MCP tools and skills search the
-archive when the agent calls them. agentlog does not replace the agent's own compaction or build the summary tree of the
-LCM paper; it keeps the originals within reach.
+Steps 1 and 2 come with the plugin for Claude Code, Codex and Factory Droid. Other agents search the archive through the MCP
+tools and skills.
 
 ## Use it from agents
 
@@ -371,6 +366,6 @@ agentlog redact --try --with pii < notes.txt          # print a text as it would
 
 agentlog is [MIT](LICENSE) licensed. The `gitleaks` preset uses the rules of [gitleaks](https://github.com/gitleaks/gitleaks) (MIT).
 
-The agents' names and logos are trademarks of their owners, who are not affiliated with agentlog. The logos come from
+Agent names and logos are trademarks of their owners. The logos come from
 [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT), [pi](https://github.com/earendil-works/pi) (MIT),
 [Factory](https://github.com/Factory-AI/factory), [T3 Code](https://github.com/pingdotgg/t3code) (MIT) and [Orca](https://github.com/stablyai/orca) (MIT).
