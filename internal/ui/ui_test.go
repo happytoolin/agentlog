@@ -229,8 +229,13 @@ func TestDeleteTakesCodexSubagents(t *testing.T) {
 	if got := e.list(""); strings.Contains(got, cc) || !strings.Contains(got, cp) {
 		t.Fatalf("list = %s, want the parent without its helpers", got)
 	}
-	if got := e.list("helpers=1"); !strings.Contains(got, cc) || !strings.Contains(got, cg) {
-		t.Fatalf("list with helpers = %s", got)
+	var tree struct {
+		Sessions       []index.SessionInfo
+		Total, Helpers int
+	}
+	e.get("/api/sessions?helpers=1&agent=codex", &tree)
+	if s := tree.Sessions; tree.Total != 1 || tree.Helpers != 2 || len(s) != 1 || len(s[0].Kids) != 1 || len(s[0].Kids[0].Kids) != 1 || s[0].Kids[0].Kids[0].Session != cg {
+		t.Fatalf("tree = %+v", tree)
 	}
 	var p index.Page
 	e.get("/api/session?agent=codex&machine=m&session="+cp, &p)

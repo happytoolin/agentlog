@@ -2,11 +2,11 @@ import { agentIcon, agentName } from "./icons.js";
 import { insights } from "./insights.js";
 import { menu } from "./menu.js";
 import { reader } from "./reader.js";
-import { $, api, base, clock, dayName, h, icon, keyOf, plural, shortDate, shortModel, store, titleOf } from "./util.js";
+import { $, api, base, clock, dayName, h, icon, isCheck, keyOf, plural, shortDate, shortModel, store, titleOf } from "./util.js";
 
 const PAGE = 100;
 const state = {
-  rows: [], shown: [], total: 0, helpers: false, deleted: false, picked: new Set(), unfolded: new Set(), anchor: -1, listRun: 0, busy: false, insights: false,
+  rows: [], shown: [], total: 0, helpers: store.get("helpers") !== "hide", allKids: new Set(), deleted: false, picked: new Set(), unfolded: new Set(), anchor: -1, listRun: 0, busy: false, insights: false,
 };
 
 // ---- filters
@@ -53,7 +53,6 @@ function address() {
   const p = new URLSearchParams();
   if (query()) p.set("q", query());
   for (const [k, v] of Object.entries(filterValues())) if (v) p.set(k, v);
-  if (state.helpers) p.set("helpers", "1");
   if (state.deleted) p.set("deleted", "1");
   if (state.insights) p.set("view", "insights");
   const s = view.session;
@@ -73,14 +72,13 @@ function readURL() {
   const p = new URLSearchParams(location.search);
   $("q").value = p.get("q") || "";
   for (const [k, f] of Object.entries(filters)) f.set(p.get(k) || "");
-  state.helpers = p.has("helpers");
   if (state.deleted !== p.has("deleted")) setTrash(p.has("deleted"));
   const [agent, machine, ...rest] = (p.get("session") || "").split("/");
   if (p.get("view") === "insights") showInsights(true);
   else if (rest.length) {
     const session = rest.join("/");
     place = p.get("at") || "";
-    openSession(state.rows.find((s) => s.agent === agent && s.machine === machine && s.session === session) || { agent, machine, session }, { at: place, silent: true });
+    openSession(everyRow().find((s) => s.agent === agent && s.machine === machine && s.session === session) || { agent, machine, session }, { at: place, silent: true });
   } else {
     if (state.insights) showInsights(false);
     closeSession(true);
@@ -123,17 +121,31 @@ async function loadList(more = false) {
 // Sessions that another session started are listed under it, not on their own.
 function drawHelperToggle(n) {
   const b = $("helpers");
-  b.hidden = state.deleted || !!query() || !(n || state.helpers);
+  b.hidden = state.deleted || !!query() || !n;
   b.textContent = state.helpers ? "Hide helper sessions" : `Show ${plural(n, "helper session")}`;
 }
-$("helpers").onclick = () => { state.helpers = !state.helpers; writeURL(); loadList(); };
+$("helpers").onclick = () => { state.helpers = !state.helpers; store.set("helpers", state.helpers ? "" : "hide"); loadList(); };
+
+const KIDS = 3; // helper sessions to show under a session before "Show more"
+// everyRow lists the loaded sessions and the helpers under them.
+const everyRow = (rows = state.rows) => rows.flatMap((s) => [s, ...everyRow(s.kids || [])]);
 
 function drawList() {
   const list = $("list"), top = list.scrollTop, plain = !state.deleted && !query(), out = [];
   state.shown = [];
   if (state.deleted) out.push(h("h2", {}, "Recently deleted"));
   else if (query() && state.rows.length) out.push(h("h2", {}, "Best matches"));
-  const add = (s, extra) => { state.shown.push(s); out.push(row(s, state.shown.length - 1, extra)); };
+  const add = (s, extra, depth = 0) => {
+    state.shown.push(s);
+    out.push(row(s, state.shown.length - 1, { ...extra, depth }));
+    const kids = (s.kids || []).toSorted((a, b) => isCheck(a) - isCheck(b)), all = state.allKids.has(keyOf(s));
+    (all ? kids : kids.slice(0, KIDS)).forEach((k) => add(k, { dated: dayName(k.ended) !== dayName(s.ended) }, depth + 1));
+    if (kids.length > KIDS) {
+      const b = h("button", { className: "link more-kids", data: { depth: depth + 1 } }, all ? "Show fewer" : `Show ${kids.length - KIDS} more`);
+      b.onclick = () => { all ? state.allKids.delete(keyOf(s)) : state.allKids.add(keyOf(s)); drawList(); };
+      out.push(b);
+    }
+  };
   if (!plain) state.rows.forEach((s) => add(s, { dated: true }));
   else {
     // Scheduled runs make many sessions with one title: show the last one of each day.
@@ -165,7 +177,7 @@ function marked(snippet) {
   return snippet.split(/(«[^»]*»)/).map((p) => (p[0] === "«" && p.at(-1) === "»" ? h("mark", {}, p.slice(1, -1)) : p));
 }
 
-function row(s, i, { dated, fold, rest = [], child }) {
+function row(s, i, { dated, fold, rest = [], child, depth = 0 }) {
   const left = state.deleted ? Math.max(1, Math.ceil((s.purge - Date.now()) / 864e5)) : 0;
   const info = [s.cwd && base(s.cwd), s.machine, shortModel(s.model), s.helpers ? plural(s.helpers, "helper") : ""];
   const folded = fold && !state.unfolded.has(fold), all = folded ? [s, ...rest] : [s];
@@ -173,9 +185,9 @@ function row(s, i, { dated, fold, rest = [], child }) {
   box.onclick = (e) => { e.stopPropagation(); pick(i, box.checked, e.shiftKey, all); };
   const more = fold ? h("button", { className: "fold", tabIndex: -1, title: folded ? `Show ${rest.length} more with this title` : "Show only the last one" }, folded ? `+${rest.length}` : "−") : null;
   if (more) more.onclick = (e) => { e.stopPropagation(); folded ? state.unfolded.add(fold) : state.unfolded.delete(fold); drawList(); };
-  const el = h("div", { className: "row" + (child ? " child" : "") + (view.session && keyOf(view.session) === keyOf(s) ? " open" : ""), title: titleOf(s), role: "option", data: { key: keyOf(s) } },
+  const el = h("div", { className: "row" + (child ? " child" : "") + (view.session && keyOf(view.session) === keyOf(s) ? " open" : ""), title: titleOf(s), role: "option", data: { key: keyOf(s), ...(depth ? { depth } : {}) } },
     child ? h("span", {}) : agentIcon(s.agent),
-    h("span", { className: "name" }, s.helper ? h("span", { className: "helper", title: "Started by another session" }, "↳ ") : null, titleOf(s)),
+    h("span", { className: "name" }, s.helper && !depth ? h("span", { className: "helper", title: "Started by another session" }, "↳ ") : null, titleOf(s)),
     h("time", {}, more, dated ? shortDate(s.ended) : s.ended ? clock(s.ended) : ""),
     s.snippet ? h("span", { className: "snip" }, marked(s.snippet)) : null,
     h("div", { className: "foot" }, h("span", { className: "info" }, info.filter(Boolean).join(" · ")),
@@ -210,8 +222,8 @@ function drawBulk() {
   $("bulk-restore").hidden = !state.deleted;
   $("bulk-delete").textContent = state.deleted ? "Delete forever" : "Delete";
 }
-const pickedRows = () => state.rows.filter((s) => state.picked.has(keyOf(s)));
-$("bulk-all").onclick = () => { state.rows.forEach((s) => state.picked.add(keyOf(s))); drawList(); };
+const pickedRows = () => everyRow().filter((s) => state.picked.has(keyOf(s)));
+$("bulk-all").onclick = () => { everyRow().forEach((s) => state.picked.add(keyOf(s))); drawList(); };
 $("bulk-cancel").onclick = () => { state.picked.clear(); drawList(); };
 $("bulk-delete").onclick = () => remove(pickedRows());
 $("bulk-restore").onclick = () => restore(pickedRows());
@@ -255,8 +267,9 @@ const openAt = () => (view.session ? state.shown.findIndex((s) => keyOf(s) === k
 function dropRows(rows) {
   const gone = new Set(rows.map(keyOf)), at = openAt(), stays = (s) => !gone.has(keyOf(s));
   const next = state.shown.slice(at + 1).find(stays) || state.shown.slice(0, Math.max(at, 0)).findLast(stays);
-  state.rows = state.rows.filter(stays);
-  state.total -= rows.length;
+  const before = state.rows.length, prune = (list) => list.filter(stays).map((s) => (s.kids ? { ...s, kids: prune(s.kids) } : s));
+  state.rows = prune(state.rows);
+  state.total -= before - state.rows.length;
   state.picked.clear();
   state.anchor = -1;
   if (rows.some((s) => s.helpers)) loadList(); // its helpers went too

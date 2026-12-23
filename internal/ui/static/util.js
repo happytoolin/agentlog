@@ -36,7 +36,10 @@ export function dayName(ms) {
 }
 export const shortModel = (m) => (m || "").replace(/^claude-/, "").replace(/-20\d{6}$/, "").split("/").pop();
 export const tokens = (n) => (n < 1000 ? `${n}` : n < 999500 ? `${Math.round(n / 1000)}k` : `${(n / 1e6).toFixed(1)}M`);
-export const titleOf = (s) => s.title || s.prompt || "Untitled session";
+const sessionTitle = (s) => s.title || s.prompt || "Untitled session";
+// Codex checks risky commands in sessions of their own, which all start with the same text.
+export const isCheck = (s) => s.agent === "codex" && sessionTitle(s).startsWith("The following is the Codex agent history");
+export const titleOf = (s) => (isCheck(s) ? "Approval check" : sessionTitle(s));
 export const keyOf = (s) => `${s.agent}|${s.machine}|${s.session}`;
 export const toolName = (n) => n.replace(/^mcp__/, "").replaceAll("__", " · ");
 

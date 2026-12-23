@@ -31,6 +31,8 @@ type SessionInfo struct {
 	Helpers  int    `json:"helpers,omitempty"` // sessions this one started
 	Helper   bool   `json:"helper,omitempty"`  // started by another session
 	Model    string `json:"model,omitempty"`   // the last one it used
+
+	Kids []SessionInfo `json:"kids,omitempty"` // Browse with helpers: the sessions this one started
 }
 
 const infoCols = `s.agent, s.machine, s.session, coalesce(s.title, ''), coalesce(s.first_prompt, ''), coalesce(s.cwd, ''),
@@ -179,10 +181,31 @@ func (r *Reader) infos(ctx context.Context, where, tail string, args ...any) ([]
 	return out, rows.Err()
 }
 
+// addKids fills in the sessions that the given ones started, newest first, and theirs, to
+// the given depth. where and args are the conditions that a session must meet.
+func (r *Reader) addKids(ctx context.Context, list []SessionInfo, where string, args []any, depth int) error {
+	for i := range list {
+		s := &list[i]
+		if s.Helpers == 0 || depth == 0 {
+			continue
+		}
+		var err error
+		s.Kids, err = r.infos(ctx, where+` AND s.id IN (SELECT sid FROM links WHERE parent = ? AND parent_agent = ?) AND NOT (s.agent = ? AND s.session = ?)`,
+			`ORDER BY s.ended DESC, s.id LIMIT 500`, append(append([]any{}, args...), s.Session, s.Agent, s.Agent, s.Session)...)
+		if err != nil {
+			return err
+		}
+		if err := r.addKids(ctx, s.Kids, where, args, depth-1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Browse lists sessions, newest first, and how many there are. With a query it lists the
 // sessions whose title or id matches, then those with a matching message, best first.
-// Without a query, sessions that another session started are left out unless
-// f.Subagents is set; the last result is how many.
+// Without a query, sessions that another session started are left out, or with f.Subagents
+// go under that session in Kids. The last result is how many of them there are.
 func (r *Reader) Browse(ctx context.Context, query string, f store.Filter, offset, limit int) ([]SessionInfo, int, int, error) {
 	db, err := r.conn()
 	if err != nil {
@@ -219,8 +242,23 @@ func (r *Reader) Browse(ctx context.Context, query string, f store.Filter, offse
 			}
 			helpers -= total
 		}
-		out, err := r.infos(ctx, w, `ORDER BY s.ended DESC, s.id LIMIT ? OFFSET ?`, append(args, limit, offset)...)
-		return out, total, helpers, err
+		if !f.Subagents || !r.hasLinks() {
+			out, err := r.infos(ctx, w, `ORDER BY s.ended DESC, s.id LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+			return out, total, helpers, err
+		}
+		// A helper stands on its own when the filter leaves out the session that started it.
+		top := w + ` AND s.id NOT IN (SELECT l.sid FROM ses s JOIN links l ON l.parent = s.session AND l.parent_agent = s.agent
+			WHERE l.sid <> s.id AND ` + w + `)`
+		targs := append(append([]any{}, args...), args...)
+		all := total
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM ses s WHERE `+top, targs...).Scan(&total); err != nil {
+			return nil, 0, 0, err
+		}
+		out, err := r.infos(ctx, top, `ORDER BY s.ended DESC, s.id LIMIT ? OFFSET ?`, append(targs, limit, offset)...)
+		if err == nil {
+			err = r.addKids(ctx, out, w, args, 3)
+		}
+		return out, total, all - total, err
 	}
 	if offset > 0 { // a search is one page: the best matches
 		return []SessionInfo{}, 0, 0, nil
