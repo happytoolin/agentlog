@@ -51,6 +51,27 @@ func searchFixture(t testing.TB, sessions, events int) *Reader {
 	return reader
 }
 
+// One word that no message has must not hide the messages with the others, and messages with
+// every word stay first.
+func TestPartialMatchesFillThePage(t *testing.T) {
+	r := searchFixture(t, 3, 2)
+	for query, want := range map[string]string{
+		"keyword rareitem":              "thread-0000",
+		"keyword rareitem neverwritten": "thread-0000",
+	} {
+		res, err := r.Search(t.Context(), query, store.Filter{}, Options{Limit: 10, PerSession: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Rows) != 3 || res.Rows[0][3] != want || !strings.Contains(res.Note, "only some of the words") {
+			t.Fatalf("%s: %v %s", query, res.Rows, res.Note)
+		}
+		if res, err = r.Search(t.Context(), query+" neverwritten", store.Filter{}, Options{Limit: 10, Exact: true}); err != nil || len(res.Rows) != 0 {
+			t.Fatal(res, err)
+		}
+	}
+}
+
 func TestDiversifyAndRefresh(t *testing.T) {
 	r := searchFixture(t, 24, 500)
 	res, err := r.Sessions(t.Context(), "common", store.Filter{}, 20, false)

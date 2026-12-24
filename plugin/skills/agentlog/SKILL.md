@@ -19,7 +19,8 @@ agentlog sessions [<words>] [--machine laptop] [--branch main] [--since 2026-01-
 ```
 
 - `search` ranks messages and compaction summaries by relevance, with a mild
-  boost for recent ones. Every word must match (`--any` for any word). Quote a
+  boost for recent ones. Messages with every word come first, then messages
+  with some of them; the note says how many (`--any` ranks both together). Quote a
   phrase: `"rate limit"`. A trailing `*` matches a prefix: `deploy*`.
 - Use distinctive words: names, identifiers, file names, error text. Words like
   `error` or `fix` match thousands of messages.

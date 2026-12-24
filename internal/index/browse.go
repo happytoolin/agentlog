@@ -286,7 +286,7 @@ func (r *Reader) Browse(ctx context.Context, query string, f store.Filter, offse
 	for i, s := range out {
 		seen[s.Agent+"|"+s.Machine+"|"+s.Session] = i
 	}
-	res, err := r.Search(ctx, query, f, Options{Limit: limit, Snippet: 20, PerSession: 1, SkipCounts: true})
+	res, err := r.Search(ctx, query, f, Options{Limit: limit, Snippet: 20, PerSession: 1, SkipCounts: true, Exact: true})
 	if err != nil {
 		return nil, 0, 0, err
 	}

@@ -153,7 +153,8 @@ agents' own title lines. An update that changes the format of the index builds i
 were open during that update: their MCP server is still the old version and cannot search the new index.
 
 On a store of 6.9M events (both of the author's machines), a full build takes about 1 minute. The index is about 1.9 GB.
-Most searches answer in 1–20 ms; a word in 70,000 messages takes about 300 ms. Turn the index off with
+When enough messages have every word, a search answers in 1–20 ms. Otherwise it also looks for messages with some of
+the words, which takes about 200 ms. Common words can take up to a second. Turn the index off with
 `[search] index = false`; search then scans the store (seconds).
 
 The index also links sessions to the session that started them: T3 Code threads, Orca workers, and the subagents of Codex, Cursor,
@@ -201,7 +202,8 @@ context window returns only the referenced hit. Check `health` before relying on
    Rebuild the index with `agentlog index --rebuild` after a failed rewrite once the problem is resolved.
    A disabled index stays on disk until removed. Protect the state directory and review old file permissions.
 4. Use `agentlog health` for the latest sync outcome. The timestamps identify the last successful stage.
-   A failed or interrupted writer can leave the index unavailable until a successful sync or rebuild.
+   Search keeps working during a sync and after an interrupted one, up to the `indexed` time of the results. Only
+   redaction and replaced store files make the index unavailable until the next successful sync or rebuild.
    Exit 3 means a partial backup or degraded health. Exit 1 means an operational error. Exit 2 indicates usage errors.
 
 Keep the same machine ID and store location after the first sync. The state directory records the archive ID,

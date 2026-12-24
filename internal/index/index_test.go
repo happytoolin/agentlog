@@ -63,9 +63,11 @@ func TestMatchExpr(t *testing.T) {
 		`"rate limit" error`: `"rate limit" AND "error"`,
 		`llmtraces.py`:       `"llmtraces.py"`,
 		`deploy*`:            `"deploy"*`,
+		`how did we fix it?`: `"fix"`,
+		`who was it`:         `"who" AND "was" AND "it"`,
 		`say "hi`:            `"say" AND "hi"`,
 		`a"b`:                `"a""b"`,
-		`OR NOT AND`:         `"OR" AND "NOT" AND "AND"`,
+		`OR NOT NEAR`:        `"NOT" AND "NEAR"`,
 		`foo_bar NEAR(x y)`:  `"foo_bar" AND "NEAR(x" AND "y)"`,
 	}
 	for in, want := range cases {
@@ -74,7 +76,7 @@ func TestMatchExpr(t *testing.T) {
 			t.Errorf("MatchExpr(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	if got, _ := MatchExpr("a b", true); got != `"a" OR "b"` {
+	if got, _ := MatchExpr("x y", true); got != `"x" OR "y"` {
 		t.Errorf("any: %q", got)
 	}
 	if _, err := MatchExpr("  * ", false); err == nil {
@@ -93,5 +95,12 @@ func TestCapPerSession(t *testing.T) {
 	out := capPerSession(hs, 2)
 	if len(out) != 3 || out[0].hits != 4 || out[2].sess != "b" {
 		t.Errorf("capPerSession = %+v", out)
+	}
+}
+
+func TestMessagesWithoutATimeAreNotNew(t *testing.T) {
+	const day = 86400000
+	if now := int64(1000 * day); score(1, KindMessage, 0, now, "") >= score(1, KindMessage, now-30*day, now, "") {
+		t.Error("a message without a time ranks above one of last month")
 	}
 }

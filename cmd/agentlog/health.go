@@ -25,10 +25,7 @@ func beginWrite(c *config.Config) error {
 	if err := store.FinishMerges(store.OwnDirs(c.StoreDir(), c.Machine)); err != nil {
 		return err
 	}
-	if err := newLines(); err != nil {
-		return err
-	}
-	return index.MarkDirty(config.StateDir())
+	return newLines()
 }
 
 func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }

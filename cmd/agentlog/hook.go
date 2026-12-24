@@ -12,6 +12,7 @@ import (
 
 	"github.com/happytoolin/agentlog/internal/config"
 	"github.com/happytoolin/agentlog/internal/index"
+	"github.com/happytoolin/agentlog/internal/schedule"
 	"github.com/happytoolin/agentlog/internal/state"
 )
 
@@ -79,6 +80,10 @@ func startSync(gap time.Duration) {
 	}
 	exe, err := os.Executable()
 	if err != nil || os.MkdirAll(filepath.Join(dir, "logs"), 0o700) != nil || os.WriteFile(mark, nil, 0o600) != nil {
+		return
+	}
+	// If the job runs already, starting it does nothing. With the note it goes again.
+	if os.WriteFile(againNote(), nil, 0o600) == nil && schedule.Start(dir) {
 		return
 	}
 	log, err := os.OpenFile(filepath.Join(dir, "logs", "hook.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
