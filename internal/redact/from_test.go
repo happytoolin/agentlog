@@ -19,7 +19,7 @@ func whole(s string) string {
 
 // pieces are what the patterns start with, what can stand before and in them, and near misses.
 var pieces = []string{"sk-ant-", "sk-", "sk-proj-", "SK-", "ghp_", "gho_", "github_pat_", "AKIA", "akia", "ASIA", "AIza", "xoxb-1", "xoxp-", "sk_live_", "rk_live_", "k_live_",
-	"npm_", "hf_", "eyJ", "eyJhbGciOi", ".eyJ", ".", "aws_secret_access_key", "AWS_SECRET_ACCESS_KEY=", "secretAccessKey", "Secret_Access_Key", `\":\"`, "Authorization: Bearer ", `"authorization":"bearer `,
+	"npm_", "hf_", "eyJ", "eyJhbGciOi", ".eyJ", ".", "aws_secret_access_key", "AWS_SECRET_ACCESS_KEY=", "secretAccessKey", "Secret_Access_Key", "ſecret_access_key=", "ſecretAccessKey:", "awſ_ſecret_access_key=", `\":\"`, "Authorization: Bearer ", `"authorization":"bearer `,
 	"AUTHORIZATION=", "Bearer ", " ", "\n", `\n`, `\t`, `\\n`, `\`, `"`, "'", ":", "=", "-", "_", "/", "+", "é", "\xff", "漢", "[REDACTED:jwt]",
 	"-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"}
 

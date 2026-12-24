@@ -65,8 +65,9 @@ var Builtin = []Rule{
 	{Name: "openai", Pattern: `sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|[A-Za-z0-9]{32,}\b)`, Word: true, Hints: []string{"sk-"}, From: []int{3}},
 	{Name: "github", Pattern: `(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})`, Word: true, Hints: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}, From: []int{4, 11}},
 	{Name: "aws", Pattern: `(?:AKIA|ASIA)[0-9A-Z]{16}\b`, Word: true, Hints: []string{"AKIA", "ASIA"}, From: []int{4}},
+	// The case-insensitive s also matches ſ, which is one byte longer.
 	{Name: "aws-secret", Pattern: `((?i:aws_secret_access_key|secret_access_key|secretaccesskey)\\?["']?\s*[:=]\s*\\?["']?)[A-Za-z0-9/+]{40}\b`, Keep: true,
-		Hints: []string{"ecret_access_key", "ECRET_ACCESS_KEY", "ecretAccessKey"}, From: []int{17, 15}},
+		Hints: []string{"ecret_access_key", "ECRET_ACCESS_KEY", "ecretAccessKey"}, From: []int{17, 15, 18, 16}},
 	// Exactly 39 characters: "AIza" also occurs by chance in longer base64 data.
 	{Name: "google", Pattern: `AIza[0-9A-Za-z_-]{34}(?:[0-9A-Za-z_]\b|-\B)`, Word: true, Hints: []string{"AIza"}, From: []int{4}},
 	{Name: "slack", Pattern: `xox[abposr]-[0-9][A-Za-z0-9-]{9,}`, Word: true, Hints: []string{"xox"}, From: []int{3}},
