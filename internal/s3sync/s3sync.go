@@ -136,7 +136,8 @@ func (c *Client) list(ctx context.Context) (map[string]Object, map[string]int64,
 // merge whose new file is missing: versions up to 0.0.3 wrote the list first. Some of the files
 // may have been replaced before that, and by the list alone nobody can tell which. live leaves
 // these files out too, and returns them apart: what is there locally must stay as it is until the
-// owner has merged again.
+// owner has merged again. A single file with the last name in the list is clear, because that name
+// came with the unfinished merge: no other file replaced it.
 func (c *Client) live(ctx context.Context, files map[string]Object, lists map[string]int64) (rest, unclear map[string]Object, err error) {
 	read := map[string][]byte{}
 	for range 5 {
@@ -164,9 +165,10 @@ func (c *Client) live(ctx context.Context, files map[string]Object, lists map[st
 		unclear := map[string]Object{}
 		named := false // whether a list has files of this listing
 		for d, b := range read {
-			names := map[string]bool{}
+			names, last := map[string]bool{}, ""
 			for _, n := range strings.Fields(string(b)) {
-				names[d+"/"+n] = true
+				last = d + "/" + n
+				names[last] = true
 			}
 			var in []string
 			for _, k := range folder[d] {
@@ -175,6 +177,9 @@ func (c *Client) live(ctx context.Context, files map[string]Object, lists map[st
 				}
 			}
 			named = named || len(in) > 0
+			if len(folder[d]) == 1 && folder[d][0] == last {
+				continue
+			}
 			old = append(old, in...)
 			if len(in) > 0 && len(in) == len(folder[d]) {
 				for _, k := range in {
