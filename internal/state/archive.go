@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // The state belongs to a specific machine and archive. An unavailable mount must
@@ -129,11 +130,22 @@ type Health struct {
 	Skipped int    `json:"skipped"`
 }
 
+// ReadHealth returns the health that the last sync saved. The outcome is "interrupted" if that
+// sync was killed, and "stale" if there was none for a day.
 func ReadHealth(dir string) Health {
 	b, err := os.ReadFile(filepath.Join(dir, "health.json"))
 	var h Health
 	if err != nil || json.Unmarshal(b, &h) != nil {
 		return Health{Outcome: "unknown"}
+	}
+	if h.Outcome == "running" {
+		if l, err := Acquire(dir); err == nil {
+			l.Release()
+			h.Outcome = "interrupted"
+		}
+	}
+	if at, err := time.Parse(time.RFC3339, h.Attempt); h.Outcome == "ok" && err == nil && time.Since(at) > 24*time.Hour {
+		h.Outcome = "stale"
 	}
 	return h
 }

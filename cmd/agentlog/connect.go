@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -249,13 +250,10 @@ Agents: %s (default: every one found)
 	if err != nil {
 		return err
 	}
-	return planConnect(ctx, config.Home(), schedule.StablePath(exe), only, *yes, *dry)
+	return connect(ctx, config.Home(), schedule.StablePath(exe), only, *yes, *dry)
 }
 
-func connect(ctx context.Context, home, exe string, only []string, yes bool) error {
-	return planConnect(ctx, home, exe, only, yes, false)
-}
-func planConnect(ctx context.Context, home, exe string, only []string, yes, dry bool) error {
+func connect(ctx context.Context, home, exe string, only []string, yes, dry bool) error {
 	var steps []connectStep
 	for _, a := range agentTargets {
 		if slices.Contains(only, a.ID) || len(only) == 0 && a.found(home) {
@@ -291,6 +289,7 @@ func planConnect(ctx context.Context, home, exe string, only []string, yes, dry 
 		return nil
 	}
 	if work && !yes {
+		signal.Reset(os.Interrupt) // Ctrl-C ends the program at the question
 		fmt.Print("\nConnect these agents? [Y/n] ")
 		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 		answer := strings.ToLower(strings.TrimSpace(line))

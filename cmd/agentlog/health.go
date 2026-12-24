@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/happytoolin/agentlog/internal/config"
@@ -22,6 +23,7 @@ func beginWrite(c *config.Config) error {
 	if err := state.Bind(config.StateDir(), c.StoreDir(), c.Machine); err != nil {
 		return err
 	}
+	store.RemoveTemp(c.StoreDir())
 	if err := store.FinishMerges(store.OwnDirs(c.StoreDir(), c.Machine)); err != nil {
 		return err
 	}
@@ -48,10 +50,14 @@ func cmdHealth() error {
 	})
 }
 
-func runSync(ctx context.Context, c *config.Config, quiet bool) (ret error) {
+// runSync is one sync. The backup comes first: new lines are stored before anything waits for the
+// network, and uploaded before finished months are merged, which can take minutes. If a step fails,
+// the others still run, except that nothing is uploaded that may hold what purge or redaction
+// remove. A sync that is killed leaves its step in the health file.
+func runSync(ctx context.Context, c *config.Config, quiet bool) error {
 	dir := config.StateDir()
 	h := state.ReadHealth(dir)
-	h.Attempt, h.Outcome, h.Stage, h.Skipped = nowUTC(), "running", "archive", 0
+	h.Attempt, h.Outcome, h.Skipped = nowUTC(), "running", 0
 	if !c.S3.Enabled {
 		h.Cloud = ""
 	}
@@ -61,87 +67,68 @@ func runSync(ctx context.Context, c *config.Config, quiet bool) (ret error) {
 	if c.SearchIndexDisabled() {
 		h.Indexed = ""
 	}
-	if err := h.Save(dir); err != nil {
-		return err
-	}
-	defer func() {
-		h.Outcome = "failed"
-		if ret == nil {
-			h.Outcome = "ok"
-			h.Stage = ""
-		} else if errors.Is(ret, errPartial) {
-			h.Outcome = "partial"
-		}
-		ret = errors.Join(ret, h.Save(dir))
-	}()
-	if err := beginWrite(c); err != nil {
-		return err
-	}
 	var errs []error
-	var failed string
-	record := func(stage string, err error) {
-		if err != nil {
-			if failed == "" {
-				failed = stage
-			}
-			errs = append(errs, err)
+	var failed []string
+	outcome := "ok"
+	step := func(name string, done *string, fn func() error) bool {
+		h.Stage = name
+		err := h.Save(dir)
+		if err == nil {
+			err = fn()
 		}
-	}
-	h.Stage = "deletions"
-	delErr := syncDeletions(ctx, c)
-	record(h.Stage, delErr)
-	h.Stage = "ingest"
-	if err := ingestSources(c, quiet, &h); err != nil {
+		if err == nil {
+			if done != nil {
+				*done = nowUTC()
+			}
+			return true
+		}
+		errs, failed = append(errs, err), append(failed, name)
 		if !errors.Is(err, errPartial) {
-			return errors.Join(append(errs, err)...)
+			outcome = "failed"
+		} else if outcome == "ok" {
+			outcome = "partial"
 		}
-		record(h.Stage, err)
-	} else {
-		h.Ingest = nowUTC()
+		return false
 	}
-	h.Stage = "purge"
-	if err := doPurge(c); err != nil {
-		return errors.Join(append(errs, err)...)
+	rewrote := 0
+	index := func() bool {
+		return c.SearchIndexDisabled() || step("index", &h.Indexed, func() error {
+			defer func() { rewrote = 0 }()
+			return doIndex(ctx, c, rewrote > 0, quiet)
+		})
 	}
-	h.Stage = "redaction"
-	rewrote, err := doRedact(c, false, false, quiet)
-	if err != nil {
-		return errors.Join(append(errs, err)...)
-	}
-	record("compaction", doCompact(c, nil, true))
-	if c.S3.Enabled && delErr == nil {
-		if err := doS3(ctx, c, true, true, quiet); err != nil {
-			if errors.Is(err, errRestoreRewrite) {
-				h.Stage = "redaction"
-				return err
+	if step("start", nil, func() error { return beginWrite(c) }) {
+		step("ingest", &h.Ingest, func() error { return ingestSources(c, quiet, &h) })
+		shared := step("deletions", nil, func() error { return syncDeletions(ctx, c) })
+		clean := step("purge", nil, func() error { return doPurge(c) }) &&
+			step("redaction", nil, func() (err error) { rewrote, err = doRedact(c, false, false, quiet); return err })
+		indexed := index()
+		if c.S3.Enabled && shared && clean {
+			clean = step("cloud", &h.Cloud, func() error { return doS3(ctx, c, true, c.S3.Pull, quiet) }) || !errors.Is(errs[len(errs)-1], errRestoreRewrite)
+		}
+		if clean {
+			step("compaction", nil, func() error { return doCompact(c, nil, true) })
+			if len(c.Local.CopyTo) > 0 {
+				step("mirrors", &h.Mirrors, func() error { return mirror(c, quiet) })
 			}
-			record("cloud", fmt.Errorf("s3: %w", err))
-		} else {
-			h.Cloud = nowUTC()
+		}
+		if indexed {
+			index() // what pull and compaction changed
 		}
 	}
-	copiesOK := true
+	h.Outcome, h.Stage = outcome, strings.Join(failed, ", ")
+	return errors.Join(append(errs, h.Save(dir))...)
+}
+
+func mirror(c *config.Config, quiet bool) error {
+	var errs []error
 	for _, dst := range c.Local.CopyTo {
 		n, rm, err := localcopy.Mirror(c.StoreDir(), config.Expand(dst), c.Machine)
 		if err != nil {
-			copiesOK = false
-			record("mirror", fmt.Errorf("local copy to %s: %w", dst, err))
-			continue
-		}
-		if !quiet || n+rm > 0 {
+			errs = append(errs, fmt.Errorf("local copy to %s: %w", dst, err))
+		} else if !quiet || n+rm > 0 {
 			fmt.Printf("%s local copy %s: %d copied, %d removed\n", stamp(), dst, n, rm)
 		}
 	}
-	if copiesOK && len(c.Local.CopyTo) > 0 {
-		h.Mirrors = nowUTC()
-	}
-	if !c.SearchIndexDisabled() {
-		if err := doIndex(ctx, c, rewrote > 0, quiet); err != nil {
-			record("index", err)
-		} else {
-			h.Indexed = nowUTC()
-		}
-	}
-	h.Stage = failed
 	return errors.Join(errs...)
 }

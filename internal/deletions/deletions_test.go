@@ -26,11 +26,12 @@ func TestLoadMergesMachines(t *testing.T) {
 	if err := AppendRaw(root, "a", []byte(`{"agent":"claude","sess`)); err != nil { // cut off by a crash
 		t.Fatal(err)
 	}
+	add("a", Entry{Key: k("after the cut-off line"), At: now, Purge: now.Add(h)})
 	s, err := Load(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for id, want := range map[string]bool{"kept-deleted": true, "restored-on-b": false, "too-late": true, "again": true} {
+	for id, want := range map[string]bool{"kept-deleted": true, "restored-on-b": false, "too-late": true, "again": true, "after the cut-off line": true} {
 		if _, got := s[k(id)]; got != want {
 			t.Errorf("%s deleted = %v, want %v", id, got, want)
 		}

@@ -54,7 +54,7 @@ async function loadHealth() {
   const button = $("health"), status = $("sync-state");
   try {
     const { sync, ready, privacy: p } = await api("health");
-    const degraded = ["partial", "failed"].includes(sync.outcome);
+    const degraded = ["partial", "failed", "interrupted", "stale"].includes(sync.outcome);
     const label = degraded ? "Needs attention" : sync.outcome === "running" ? "Sync started" :
       !ready ? "Index out of date" : sync.outcome === "ok" ? "Last sync OK" : "No sync record";
     status.textContent = label;

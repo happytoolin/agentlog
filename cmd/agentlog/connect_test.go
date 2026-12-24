@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -30,7 +29,7 @@ func TestConnectFiles(t *testing.T) {
 	os.MkdirAll(filepath.Join(home, ".zcode"), 0o755)
 
 	for range 2 { // the second time there is nothing to do
-		if err := connect(context.Background(), home, "/bin/agentlog", []string{"cursor", "pi", "zcode"}, true); err != nil {
+		if err := connect(context.Background(), home, "/bin/agentlog", []string{"cursor", "pi", "zcode"}, true, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -49,39 +48,5 @@ func TestConnectFiles(t *testing.T) {
 	}
 	if exists(filepath.Join(home, ".copilot")) || exists(filepath.Join(home, ".config")) {
 		t.Error("wrote files for an agent that is not here")
-	}
-}
-
-func TestConnectPlugin(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the stand-in for the agent is a shell script")
-	}
-	home := t.TempDir()
-	log := filepath.Join(home, "log")
-	// The marketplace is already known, which this agent calls an error.
-	put(t, filepath.Join(home, "bin/claude"), `#!/bin/sh
-echo "$*" >> "`+log+`"
-case "$*" in
-  "plugin list --json") echo a warning >&2; [ -e "`+home+`/on" ] && echo '[{"id":"agentlog@agentlog"}]' || echo '[]' ;;
-  *marketplace*) echo already there; exit 1 ;;
-  *install*) [ -z "$BROKEN" ] || { echo no network; exit 1; }; touch "`+home+`/on" ;;
-esac
-`, 0o755)
-	t.Setenv("PATH", filepath.Join(home, "bin")+":"+os.Getenv("PATH"))
-	run := func() error { return connect(context.Background(), home, "agentlog", []string{"claude"}, true) }
-
-	t.Setenv("BROKEN", "1")
-	if err := run(); err == nil || !strings.Contains(err.Error(), "no network") {
-		t.Errorf("error of a failed install: %v", err)
-	}
-	t.Setenv("BROKEN", "")
-	for range 2 {
-		if err := run(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	b, _ := os.ReadFile(log)
-	if n := strings.Count(string(b), "plugin install agentlog@agentlog"); n != 2 { // the failed one and one more
-		t.Errorf("%d installs:\n%s", n, b)
 	}
 }

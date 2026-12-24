@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Filter narrows the built-in queries. Empty fields are ignored.
@@ -14,7 +16,7 @@ type Filter struct {
 	Project      string `json:"project,omitempty" jsonschema:"substring of the working folder (cwd)"`
 	Branch       string `json:"branch,omitempty" jsonschema:"exact git branch"`
 	Since        string `json:"since,omitempty" jsonschema:"earliest time: YYYY-MM-DD, RFC3339, or a duration such as 7d or 12h"`
-	Until        string `json:"until,omitempty" jsonschema:"latest time: YYYY-MM-DD or RFC3339"`
+	Until        string `json:"until,omitempty" jsonschema:"latest time: YYYY-MM-DD (that whole day) or RFC3339"`
 	Subagents    bool   `json:"include_subagents,omitempty" jsonschema:"include subagents and automatic sessions such as Codex approval reviews"`
 }
 
@@ -40,18 +42,18 @@ func (f Filter) where() (string, error) {
 		c = append(c, "git_branch = "+Quote(f.Branch))
 	}
 	if f.Since != "" {
-		t, err := timeExpr(f.Since)
+		t, err := ParseTime(f.Since, false)
 		if err != nil {
 			return "", err
 		}
-		c = append(c, "ts >= "+t)
+		c = append(c, "ts >= make_timestamptz("+strconv.FormatInt(t.UnixMicro(), 10)+")")
 	}
 	if f.Until != "" {
-		t, err := timeExpr(f.Until)
+		t, err := ParseTime(f.Until, true)
 		if err != nil {
 			return "", err
 		}
-		c = append(c, "ts <= "+t)
+		c = append(c, "ts <= make_timestamptz("+strconv.FormatInt(t.UnixMicro(), 10)+")")
 	}
 	if !f.Subagents {
 		c = append(c, "NOT coalesce(is_subagent, false)")
@@ -62,19 +64,30 @@ func (f Filter) where() (string, error) {
 	return strings.Join(c, " AND "), nil
 }
 
-func timeExpr(s string) (string, error) {
+// ParseTime reads a time of a filter: a duration back from now, or a time in UTC, as all results
+// are. A date without a time means the start of that day, or its end for the end of a range.
+func ParseTime(s string, end bool) (time.Time, error) {
 	s = strings.TrimSpace(s)
 	if n := len(s); n > 1 {
-		unit := map[byte]string{'d': "day", 'h': "hour", 'm': "minute", 'w': "week"}[s[n-1]]
-		var v int
-		if _, err := fmt.Sscanf(s[:n-1], "%d", &v); err == nil && unit != "" {
-			return fmt.Sprintf("now() - INTERVAL %d %s", v, unit), nil
+		if v, err := strconv.Atoi(s[:n-1]); err == nil {
+			unit := map[byte]time.Duration{'d': 24 * time.Hour, 'h': time.Hour, 'm': time.Minute, 'w': 7 * 24 * time.Hour}[s[n-1]]
+			if unit > 0 {
+				return time.Now().Add(-time.Duration(v) * unit), nil
+			}
 		}
 	}
-	if len(s) < 10 || strings.ContainsAny(s, "'\\;") {
-		return "", fmt.Errorf("time %q: use YYYY-MM-DD, RFC3339, or a duration such as 7d", s)
+	if t, err := time.Parse(time.DateOnly, s); err == nil {
+		if end {
+			t = t.Add(24*time.Hour - time.Millisecond)
+		}
+		return t, nil
 	}
-	return Quote(s) + "::TIMESTAMPTZ", nil
+	for _, l := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006-01-02 15:04"} {
+		if t, err := time.Parse(l, s); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("time %q: use YYYY-MM-DD, RFC3339, or a duration such as 7d", s)
 }
 
 // ScanOptions describes the options supported without the index.

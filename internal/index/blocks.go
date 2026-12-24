@@ -111,7 +111,7 @@ type blockWriter struct {
 // packers is how many blocks are compressed at once.
 const packers = 4
 
-func newBlockWriter(db *sql.DB) (*blockWriter, error) {
+func newBlockWriter(db *sql.Tx) (*blockWriter, error) {
 	b := &blockWriter{done: make(chan packed, packers)}
 	err := db.QueryRow("SELECT coalesce(max(id), 0) + 1 FROM blocks").Scan(&b.next)
 	return b, err

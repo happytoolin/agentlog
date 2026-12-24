@@ -4,6 +4,7 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ type Report struct {
 	Complete      int       // files whose every line is stored
 	Active        int       // files written to in the last hour (may be ahead of the store)
 	Missing       []Problem // files with lines that are not stored
+	Unreadable    []error   // files and folders that could not be checked
 	Duplicated    []Problem // files with a line stored more than once
 	Deleted       int       // files with lines of sessions the user deleted
 	Gone          int       // stored files that no longer exist on disk (kept in the store)
@@ -74,12 +76,7 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 	seen := map[string]bool{}
 	roots, errs := ingest.Roots(c)
 	files, issues := sources.Discover(roots, c.Sources)
-	if len(errs) > 0 {
-		return nil, errs[0]
-	}
-	if len(issues) > 0 {
-		return nil, issues[0]
-	}
+	rep.Unreadable = append(errs, issues...)
 	for _, f := range files {
 		k := f.Key()
 		if seen[k] {
@@ -88,7 +85,8 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 		seen[k] = true
 		n, mod, err := countLines(f.Path)
 		if err != nil {
-			return nil, err
+			rep.Unreadable = append(rep.Unreadable, fmt.Errorf("%s: %w", f.Path, err))
+			continue
 		}
 		s := have[k]
 		if s.distinct < n && len(del) > 0 {
@@ -130,7 +128,7 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 	sort.Slice(rep.Missing, func(i, j int) bool {
 		return rep.Missing[i].Disk-rep.Missing[i].Store > rep.Missing[j].Disk-rep.Missing[j].Store
 	})
-	if !c.SearchIndexDisabled() && index.Exists(config.StateDir()) {
+	if !c.SearchIndexDisabled() && index.Ready(config.StateDir()) {
 		r := index.NewReader(config.StateDir(), c.StoreDir())
 		defer r.Close()
 		if in, err := r.Stat(ctx); err == nil {
@@ -214,6 +212,9 @@ func (r *Report) Markdown(maxList int) string {
 	}
 	list("missing lines (run agentlog sync; if it stays, report it)", r.Missing, "on disk", "stored")
 	list("stored more than once", r.Duplicated, "lines", "rows")
+	if len(r.Unreadable) > 0 {
+		fmt.Fprintf(&b, "\ncannot be read, so not backed up:\n  %v\n", strings.ReplaceAll(errors.Join(r.Unreadable...).Error(), "\n", "\n  "))
+	}
 	if r.IndexDisabled {
 		b.WriteString("\nsearch index: disabled in config\n")
 	} else if r.Index == nil {

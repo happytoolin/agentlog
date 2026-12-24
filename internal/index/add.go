@@ -54,11 +54,7 @@ func (w *writer) addFiles(ctx context.Context, root string, files []file) error 
 
 // addFile indexes the events of one store file, which read hands to its argument.
 func (w *writer) addFile(f file, read func(add func(*stored) error) error) error {
-	tx, err := w.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	tx := w.tx
 	res, err := tx.Exec("INSERT INTO files(path, size, mtime) VALUES(?,?,?)", f.rel, f.size, f.mtime)
 	if err != nil {
 		return err
@@ -203,8 +199,5 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 			return err
 		}
 	}
-	if err := w.blocks.flush(true); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return w.blocks.flush(true)
 }

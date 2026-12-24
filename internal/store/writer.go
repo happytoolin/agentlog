@@ -239,6 +239,18 @@ func OwnDirs(root, machine string) []string {
 // IsOwn reports whether partition machine m is written by this machine.
 func IsOwn(m, machine string) bool { return m == machine || strings.HasPrefix(m, machine+".") }
 
+// WorthMerging is false for a folder that has only a few small files next to its large one.
+// Merging a finished month uploads all of it again, and every other machine downloads it, so a
+// late line must not cause that.
+func WorthMerging(dir string) bool {
+	files, _ := filepath.Glob(filepath.Join(dir, "*.parquet"))
+	var largest int64
+	for _, f := range files {
+		largest = max(largest, sizeOf([]string{f}))
+	}
+	return len(files) > 50 || (sizeOf(files)-largest)*10 > largest
+}
+
 // Compact merges each listed partition folder that holds more than one file into one file,
 // dropping exact repeats (the same source line stored twice). It streams: duplicates are
 // found from small columns (source, line, a hash of raw), and the rows are copied in file

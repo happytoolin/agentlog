@@ -2,7 +2,6 @@ package index
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +12,7 @@ import (
 
 // A skewed query matches thousands of consecutive events from one session
 // before the next session appears. A useful page must still reach other sessions.
-func searchFixture(t testing.TB, sessions, events int) *Reader {
+func searchFixture(t *testing.T, sessions, events int) *Reader {
 	t.Helper()
 	root, dir := t.TempDir(), t.TempDir()
 	w, err := store.NewWriter(root, "ranking")
@@ -90,27 +89,5 @@ func TestDiversifyAndRefresh(t *testing.T) {
 	}
 	if _, err := r.Session(t.Context(), "thread-0000", 0, -1, 200, false); err == nil {
 		t.Fatal("accepted negative page size")
-	}
-}
-
-func BenchmarkArchiveSearch(b *testing.B) {
-	sessions := 100
-	if os.Getenv("AGENTLOG_BENCH_LARGE") == "1" {
-		sessions = 2000
-	}
-	r := searchFixture(b, sessions, 500)
-	for _, q := range []string{"rareitem", "common", "common-skip-counts"} {
-		b.Run(q, func(b *testing.B) {
-			skip := q == "common-skip-counts"
-			if skip {
-				q = "common"
-			}
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := r.Search(b.Context(), q, store.Filter{}, Options{SkipCounts: skip, Limit: 15, PerSession: 3, Snippet: 24}); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
 	}
 }

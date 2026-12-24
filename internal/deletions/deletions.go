@@ -122,6 +122,13 @@ func AppendRaw(root, machine string, lines []byte) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
+	old, err := os.ReadFile(p)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if len(old) > 0 && old[len(old)-1] != '\n' {
+		lines = append([]byte{'\n'}, lines...) // the last write was cut off
+	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err

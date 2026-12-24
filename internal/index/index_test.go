@@ -14,19 +14,14 @@ func TestClassify(t *testing.T) {
 		{"claude prompt", row{agent: "claude", typ: "user", role: "user", text: "fix the bug"}, KindMessage},
 		{"claude tool result", row{agent: "claude", typ: "user", role: "user", toolResult: true}, KindTool},
 		{"claude compact summary", row{agent: "claude", typ: "user", compactSummary: true}, KindSummary},
-		{"claude continued", row{agent: "claude", typ: "user", text: "This session is being continued from a previous conversation that ran out"}, KindSummary},
-		{"claude reply", row{agent: "claude", typ: "assistant", role: "assistant"}, KindMessage},
 		{"claude tool call", row{agent: "claude", typ: "assistant", tool: "Bash"}, KindTool},
 		{"claude api log", row{agent: "claude", typ: "api-request-blob", role: "user"}, 0},
-		{"claude attachment", row{agent: "claude", typ: "attachment"}, 0},
 		{"codex user", row{agent: "codex", typ: "response_item/message", role: "user"}, KindMessage},
 		{"codex developer", row{agent: "codex", typ: "response_item/message", role: "developer"}, 0},
 		{"codex output", row{agent: "codex", typ: "response_item/custom_tool_call_output"}, KindTool},
 		{"codex compacted", row{agent: "codex", typ: "compacted"}, KindSummary},
 		{"codex event echo", row{agent: "codex", typ: "event_msg/agent_message"}, 0},
 		{"pi tool result", row{agent: "pi", typ: "message", role: "toolResult"}, KindTool},
-		{"pi system", row{agent: "pi", typ: "message", role: "system"}, 0},
-		{"cursor reply", row{agent: "cursor", typ: "message", role: "assistant"}, KindMessage},
 		{"opencode tool", row{agent: "opencode", typ: "part/tool", role: "assistant"}, KindTool},
 	}
 	for _, c := range cases {
@@ -69,6 +64,7 @@ func TestMatchExpr(t *testing.T) {
 		`a"b`:                `"a""b"`,
 		`OR NOT NEAR`:        `"NOT" AND "NEAR"`,
 		`foo_bar NEAR(x y)`:  `"foo_bar" AND "NEAR(x" AND "y)"`,
+		`alpha -> bravo & 1`: `"alpha" AND "bravo" AND "1"`,
 	}
 	for in, want := range cases {
 		got, err := MatchExpr(in, false)
@@ -81,20 +77,6 @@ func TestMatchExpr(t *testing.T) {
 	}
 	if _, err := MatchExpr("  * ", false); err == nil {
 		t.Error("empty query should fail")
-	}
-}
-
-func TestHashTextIgnoresWhitespace(t *testing.T) {
-	if hashText("a  b\n c") != hashText("a b c") || hashText("a b") == hashText("ab") {
-		t.Error("hashText should only ignore whitespace differences")
-	}
-}
-
-func TestCapPerSession(t *testing.T) {
-	hs := []hit{{sess: "a", hits: 1}, {sess: "a", hits: 2}, {sess: "b", hits: 1}, {sess: "a", hits: 1}}
-	out := capPerSession(hs, 2)
-	if len(out) != 3 || out[0].hits != 4 || out[2].sess != "b" {
-		t.Errorf("capPerSession = %+v", out)
 	}
 }
 

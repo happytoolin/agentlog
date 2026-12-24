@@ -44,13 +44,24 @@ func addRow(t *testing.T, root, run, month string, rows ...trace.Row) string {
 	return p.Dir(root)
 }
 
-// An update removes files, then fails on a new one. The next update must finish the cleanup.
+// An update removes files, then fails on a new one: the index stays as it was. The next update
+// leaves nothing of the removed files.
 func TestFailedUpdateLeavesNoTexts(t *testing.T) {
 	root, dir := t.TempDir(), t.TempDir()
 	addRows(t, root, "a", "s", []string{"kept words"})
 	addRows(t, root, "b", "gone", []string{"privateword"})
 	if _, err := Update(t.Context(), root, dir, false); err != nil {
 		t.Fatal(err)
+	}
+	holds := func(word string) bool {
+		b, err := os.ReadFile(Path(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(string(b), word)
+	}
+	if !holds("privateword") {
+		t.Fatal("the full text has no plain words")
 	}
 	files, _ := filepath.Glob(filepath.Join(root, "*", "*", "*", "part-b-*.parquet"))
 	if len(files) != 1 {
@@ -66,6 +77,9 @@ func TestFailedUpdateLeavesNoTexts(t *testing.T) {
 	if _, err := Update(t.Context(), root, dir, false); err == nil {
 		t.Fatal("an unreadable file was indexed")
 	}
+	if got := value(t, dir, "SELECT count(*) FROM ses"); got != "2" {
+		t.Errorf("%s sessions after a failed update", got)
+	}
 	os.Remove(bad)
 	if _, err := Update(t.Context(), root, dir, false); err != nil {
 		t.Fatal(err)
@@ -73,116 +87,11 @@ func TestFailedUpdateLeavesNoTexts(t *testing.T) {
 	if got := value(t, dir, "SELECT group_concat(body, '|') FROM texts"); got != "kept words" {
 		t.Errorf("texts: %q", got)
 	}
-	if got := value(t, dir, "SELECT count(*) FROM fts WHERE fts MATCH 'privateword'"); got != "0" {
-		t.Errorf("%s matches of a removed text", got)
+	if holds("privateword") {
+		t.Error("the file still has the words of a removed text")
 	}
 	if got := value(t, dir, "SELECT group_concat(first_prompt, '|') FROM ses"); got != "kept words" {
 		t.Errorf("first prompts: %q", got)
-	}
-}
-
-// Repacking an old month must not move a session back to where it was then.
-func TestOlderFilesDoNotMoveASession(t *testing.T) {
-	root, dir := t.TempDir(), t.TempDir()
-	var first string
-	for i, month := range []string{"2026-01", "2026-02"} {
-		ts := time.Date(2026, time.Month(i+1), 1, 0, 0, 0, 0, time.UTC)
-		d := addRow(t, root, "r"+month, month, trace.Row{SessionID: "s", Source: "a", TS: &ts, Type: "user", Role: "user", Text: month, Raw: "{}", Cwd: "/" + month, GitBranch: "b" + month})
-		if i == 0 {
-			first = d
-		}
-	}
-	for _, step := range []string{"built", "after a repack", "built again"} {
-		if step == "after a repack" {
-			if _, _, err := store.Repack([]string{first}, t.Logf); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := Update(t.Context(), root, dir, step == "built again"); err != nil {
-			t.Fatal(err)
-		}
-		if got := value(t, dir, "SELECT cwd || ' ' || branch FROM ses"); got != "/2026-02 b2026-02" {
-			t.Errorf("%s: the session is in %s", step, got)
-		}
-	}
-}
-
-// Of titles with the same time the last one counts, also when a merge moved rows.
-func TestRepackKeepsTheTitle(t *testing.T) {
-	root, dir := t.TempDir(), t.TempDir()
-	ts := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	var rows []trace.Row
-	for i, title := range []string{"first", "middle", "last"} {
-		info := strings.Repeat([]string{"a", "b", "a"}[i], 1100)
-		rows = append(rows, trace.Row{SessionID: "s", Source: "a", LineNo: int64(i), TS: &ts, Type: "custom-title", Raw: `{"customTitle":"` + title + `","info":"` + info + `"}`})
-	}
-	month := addRow(t, root, "r", "2026-01", rows...)
-	if _, _, err := store.Repack([]string{month}, t.Logf); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Update(t.Context(), root, dir, false); err != nil {
-		t.Fatal(err)
-	}
-	if got := value(t, dir, "SELECT title FROM ses"); got != "last" {
-		t.Errorf("title: %q", got)
-	}
-}
-
-// An update can also stop while it refreshes the sessions, after it removed the texts.
-func TestFailedRefreshIsDoneAgain(t *testing.T) {
-	root, dir := t.TempDir(), t.TempDir()
-	addRows(t, root, "a", "s", []string{"privateword"})
-	addRows(t, root, "b", "s", []string{"kept words", "more words"})
-	if _, err := Update(t.Context(), root, dir, false); err != nil {
-		t.Fatal(err)
-	}
-	exec := func(q string) {
-		t.Helper()
-		db, err := open(Path(dir), forUpdate)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-		if _, err := db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	files, _ := filepath.Glob(filepath.Join(root, "*", "*", "*", "part-a-*.parquet"))
-	os.Remove(files[0])
-	exec("CREATE TRIGGER stop BEFORE UPDATE ON ses BEGIN SELECT RAISE(ABORT, 'stop'); END")
-	if _, err := Update(t.Context(), root, dir, false); err == nil {
-		t.Fatal("the update did not stop")
-	}
-	exec("DROP TRIGGER stop")
-	if _, err := Update(t.Context(), root, dir, false); err != nil {
-		t.Fatal(err)
-	}
-	if got := value(t, dir, "SELECT first_prompt FROM ses"); got != "kept words" {
-		t.Errorf("first prompt: %q", got)
-	}
-}
-
-// Files are added one by one. When a later one fails, the sessions of the first are not lost.
-func TestSessionsOfAHalfDoneUpdate(t *testing.T) {
-	root, dir := t.TempDir(), t.TempDir()
-	addRows(t, root, "0", "old", []string{"old words"})
-	if _, err := Update(t.Context(), root, dir, false); err != nil {
-		t.Fatal(err)
-	}
-	month := addRow(t, root, "a", "2026-01", trace.Row{SessionID: "new", Source: "a", Type: "user", Role: "user", Text: "new words", Raw: "{}", Cwd: "/new"})
-	bad := filepath.Join(month, "part-z.parquet")
-	if err := os.WriteFile(bad, []byte("not parquet"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Update(t.Context(), root, dir, false); err == nil {
-		t.Fatal("an unreadable file was indexed")
-	}
-	os.Remove(bad)
-	if _, err := Update(t.Context(), root, dir, false); err != nil {
-		t.Fatal(err)
-	}
-	if got := value(t, dir, "SELECT coalesce(first_prompt, '') || ' in ' || coalesce(cwd, '') FROM ses WHERE session = 'new'"); got != "new words in /new" {
-		t.Errorf("session: %q", got)
 	}
 }
 

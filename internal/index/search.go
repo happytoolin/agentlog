@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/happytoolin/agentlog/internal/deletions"
 	"github.com/happytoolin/agentlog/internal/store"
@@ -82,12 +82,9 @@ func sessionRows(ctx context.Context, db *sql.DB, set deletions.Set) (string, er
 func (r *Reader) conn() (*sql.DB, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !Ready(filepath.Dir(r.path)) {
-		return nil, ErrNotReady
-	}
 	fi, err := os.Stat(r.path)
 	if err != nil {
-		return nil, fmt.Errorf("no search index yet: run `agentlog sync` or `agentlog index`")
+		return nil, ErrNotReady
 	}
 	if r.db != nil && os.SameFile(fi, r.fi) {
 		return r.db, nil
@@ -163,8 +160,8 @@ func matchTerms(q string) []string {
 		stop := stopWords[strings.ToLower(strings.TrimRight(t, "?!.,"))]
 		prefix := strings.HasSuffix(t, "*") && len(t) > 1
 		t = strings.TrimSuffix(t, "*")
-		if strings.TrimSpace(t) == "" {
-			continue
+		if !strings.ContainsFunc(t, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) {
+			continue // the index has no punctuation, so this would match nothing
 		}
 		p := `"` + strings.ReplaceAll(t, `"`, `""`) + `"`
 		if prefix {
@@ -237,18 +234,18 @@ func filterSQL(f store.Filter, sessions bool) (string, []any, error) {
 		tsCol, endCol = "s.ended", "s.started"
 	}
 	if f.Since != "" {
-		ms, err := parseTime(f.Since)
+		since, err := store.ParseTime(f.Since, false)
 		if err != nil {
 			return "", nil, err
 		}
-		add(tsCol+" >= ?", ms)
+		add(tsCol+" >= ?", since.UnixMilli())
 	}
 	if f.Until != "" {
-		ms, err := parseTime(f.Until)
+		until, err := store.ParseTime(f.Until, true)
 		if err != nil {
 			return "", nil, err
 		}
-		add(endCol+" <= ?", ms)
+		add(endCol+" <= ?", until.UnixMilli())
 	}
 	if !f.Subagents {
 		if sessions {
@@ -261,24 +258,6 @@ func filterSQL(f store.Filter, sessions bool) (string, []any, error) {
 		return "1", nil, nil
 	}
 	return strings.Join(c, " AND "), args, nil
-}
-
-func parseTime(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	if n := len(s); n > 1 {
-		if v, err := strconv.Atoi(s[:n-1]); err == nil {
-			unit := map[byte]time.Duration{'d': 24 * time.Hour, 'h': time.Hour, 'm': time.Minute, 'w': 7 * 24 * time.Hour}[s[n-1]]
-			if unit > 0 {
-				return time.Now().Add(-time.Duration(v) * unit).UnixMilli(), nil
-			}
-		}
-	}
-	for _, l := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02 15:04", "2006-01-02"} {
-		if t, err := time.Parse(l, s); err == nil {
-			return t.UnixMilli(), nil
-		}
-	}
-	return 0, fmt.Errorf("time %q: use YYYY-MM-DD, RFC3339, or a duration such as 7d", s)
 }
 
 type hit struct {
@@ -620,6 +599,9 @@ func expandSession(ctx context.Context, db *sql.DB, id string) (string, error) {
 	for rows.Next() {
 		var s string
 		rows.Scan(&s)
+		if s == id {
+			return id, nil
+		}
 		ids = append(ids, s)
 	}
 	switch len(ids) {
@@ -731,6 +713,9 @@ func (r *Reader) events(ctx context.Context, db *sql.DB, q string, args ...any) 
 const eventCols = `d.ts, d.kind, coalesce(d.role, ''), coalesce(d.tool, ''), p.path, d.line, d.text_id, x.body
 	FROM docs d JOIN texts x ON x.id = d.text_id JOIN srcs p ON p.id = d.src`
 
+// noSubagents leaves out what subagents wrote under the id of the session that started them.
+const noSubagents = "d.sub <= (SELECT sub FROM ses WHERE id = d.sid)"
+
 // Context returns the messages around one event (ref is source#line from search): before
 // and after count real messages, skipping tool calls and repeated lines.
 func (r *Reader) Context(ctx context.Context, session, refStr string, before, after, maxChars int, tools bool) (*store.Result, error) {
@@ -755,13 +740,19 @@ func (r *Reader) Context(ctx context.Context, session, refStr string, before, af
 	}
 	source := refStr[:i]
 	var ts, src int64
-	if err := db.QueryRowContext(ctx, `SELECT d.ts, d.src FROM docs d JOIN srcs p ON p.id = d.src
-		WHERE d.sid IN (SELECT id FROM ses WHERE session = ?) AND p.path = ? AND d.line = ?`, session, source, line).Scan(&ts, &src); err != nil {
+	var main bool
+	if err := db.QueryRowContext(ctx, `SELECT d.ts, d.src, d.sub <= s.sub FROM docs d JOIN srcs p ON p.id = d.src JOIN ses s ON s.id = d.sid
+		WHERE s.session = ? AND p.path = ? AND d.line = ?`, session, source, line).Scan(&ts, &src, &main); err != nil {
 		return nil, fmt.Errorf("event %s not found in session %s", refStr, session)
 	}
 	kinds := "d.kind IN (1, 2)"
 	if tools {
 		kinds = "1"
+	}
+	if main {
+		kinds += " AND " + noSubagents
+	} else { // the conversation of the subagent
+		kinds += fmt.Sprintf(" AND d.src = %d", src)
 	}
 	const inSession = `d.sid IN (SELECT id FROM ses WHERE session = ?)`
 	prev, err := r.events(ctx, db, `SELECT `+eventCols+` WHERE `+inSession+` AND `+kinds+` AND (d.ts, d.src, d.line) < (?, ?, ?)
@@ -842,8 +833,8 @@ func (r *Reader) Session(ctx context.Context, session string, offset, limit, max
 	if tools {
 		kinds = "1"
 	}
-	es, err := r.events(ctx, db, `SELECT `+eventCols+` WHERE d.sid IN (SELECT id FROM ses WHERE session = ?) AND `+kinds+`
-		ORDER BY d.ts, d.src, d.line LIMIT ? OFFSET ?`, session, limit+1, offset)
+	es, err := r.events(ctx, db, `SELECT `+eventCols+` WHERE d.sid IN (SELECT id FROM ses WHERE session = ?) AND `+kinds+` AND `+noSubagents+`
+		GROUP BY d.ts, d.src, d.line, d.text_id ORDER BY d.ts, d.src, d.line LIMIT ? OFFSET ?`, session, limit+1, offset)
 	if err != nil {
 		return nil, err
 	}

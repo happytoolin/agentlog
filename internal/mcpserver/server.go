@@ -170,7 +170,7 @@ func (s *server) query() (*store.Query, error) {
 	return q, nil
 }
 
-// reset drops the store connection after an error, so the next call opens a fresh one.
+// reset drops the store connection, so the next call opens a fresh one.
 func (s *server) reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -186,8 +186,8 @@ func (s *server) withQuery(fn func(*store.Query) (*store.Result, error)) (*mcp.C
 		return s.result(nil, err)
 	}
 	r, err := fn(q)
-	if err != nil && !strings.Contains(err.Error(), "only SELECT") {
-		s.reset()
+	if err != nil && strings.Contains(err.Error(), "invalidated") {
+		s.reset() // DuckDB refuses everything after a fatal error. Other queries may use it otherwise.
 	}
 	return s.result(r, err)
 }

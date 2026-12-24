@@ -28,7 +28,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "14" // 14: the folder and branch of a session per store file
+const version = "15" // 15: the full text overwrites deleted words, and texts differ by their whitespace too
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -86,8 +86,9 @@ CREATE INDEX IF NOT EXISTS bodies_block ON bodies(block);
 // Path is the index file inside the state folder.
 func Path(stateDir string) string { return filepath.Join(stateDir, "index.db") }
 
-// Exists reports whether an index has been built.
-func Exists(stateDir string) bool {
+// Ready reports whether there is an index. Each update is one transaction, so an index is always
+// complete up to the time that it gives in its results.
+func Ready(stateDir string) bool {
 	_, err := os.Stat(Path(stateDir))
 	return err == nil
 }
@@ -181,7 +182,7 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		return nil, err
 	}
 	p := Path(stateDir)
-	if !rebuild && Exists(stateDir) {
+	if !rebuild && Ready(stateDir) {
 		if db, err := open(p, forUpdate); err == nil {
 			var v string
 			db.QueryRow("SELECT v FROM meta WHERE k='version'").Scan(&v)
@@ -192,11 +193,11 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		}
 	}
 	final := p
-	if rebuild || !Exists(stateDir) {
+	removeDB(p + ".new") // what a killed run left
+	if rebuild || !Ready(stateDir) {
 		// Build a fresh index next to the old one and swap it in at the end, so readers keep
 		// a complete index while the new one is built.
 		p += ".new"
-		removeDB(p)
 		st.Rebuilt = true
 	}
 	m := forUpdate
@@ -208,22 +209,27 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		return nil, err
 	}
 	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
 	setup := []string{schema, indexes}
 	if st.Rebuilt {
 		setup = []string{schema, bulkFTS}
 	}
 	for _, q := range setup {
-		if _, err := db.Exec(q); err != nil {
+		if _, err := tx.Exec(q); err != nil {
 			return nil, fmt.Errorf("index schema: %w", err)
 		}
 	}
-	if _, err := db.Exec("INSERT OR REPLACE INTO meta VALUES('version', ?)", version); err != nil {
+	if _, err := tx.Exec("INSERT OR REPLACE INTO meta VALUES('version', ?)", version); err != nil {
 		return nil, err
 	}
 
 	have := map[string]file{}
 	ids := map[string]int64{}
-	rows, err := db.Query("SELECT id, path, size, mtime FROM files")
+	rows, err := tx.Query("SELECT id, path, size, mtime FROM files")
 	if err != nil {
 		return nil, err
 	}
@@ -259,41 +265,19 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 			drop = append(drop, id)
 		}
 	}
-	// An update that stopped halfway has removed or added files, but not refreshed the sessions
-	// in them or removed their texts. Which these were is not known any more, so look at all.
-	var unfinished bool
-	if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM meta WHERE k = 'unfinished')").Scan(&unfinished); err != nil {
-		return nil, err
-	}
-	if len(drop)+len(add) > 0 {
-		if _, err := db.Exec("INSERT OR REPLACE INTO meta VALUES('unfinished', '1')"); err != nil {
-			return nil, err
-		}
-	}
-	if len(drop) > 0 && !st.Rebuilt {
-		// Until their replacements are in, the events of these files are missing.
-		if err := MarkDirty(stateDir); err != nil {
-			return nil, err
-		}
-	}
 	touched := map[int64]bool{}
-	if unfinished {
-		if err := allSessions(db, touched); err != nil {
-			return nil, err
-		}
-	}
-	if err := touchedBy(db, drop, touched); err != nil {
+	if err := touchedBy(tx, drop, touched); err != nil {
 		return nil, err
 	}
-	if err := dropFiles(db, drop); err != nil {
+	if err := dropFiles(tx, drop); err != nil {
 		return nil, err
 	}
 	st.Removed = len(drop)
 
-	w := &writer{db: db, texts: map[int64]int64{}, sids: map[sessionKey]int64{}, srcs: map[string]int64{}, models: map[string]int64{},
+	w := &writer{tx: tx, texts: map[int64]int64{}, sids: map[sessionKey]int64{}, srcs: map[string]int64{}, models: map[string]int64{},
 		touched: touched}
 	if len(add) > 0 {
-		if w.blocks, err = newBlockWriter(db); err != nil {
+		if w.blocks, err = newBlockWriter(tx); err != nil {
 			return nil, err
 		}
 		if err := w.addFiles(ctx, root, add); err != nil {
@@ -303,12 +287,15 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		st.Added = len(add)
 	}
 	if st.Rebuilt {
-		if _, err := db.Exec(indexes); err != nil {
+		if _, err := tx.Exec(indexes); err != nil {
 			return nil, fmt.Errorf("index schema: %w", err)
 		}
 	}
-	if st.Removed > 0 || unfinished {
-		if err := dropOrphans(db); err != nil {
+	if st.Removed > 0 {
+		if err := dropTexts(tx); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM srcs WHERE id NOT IN (SELECT src FROM docs WHERE src IS NOT NULL UNION SELECT src FROM usage WHERE src IS NOT NULL)`); err != nil {
 			return nil, err
 		}
 	}
@@ -316,11 +303,14 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		return nil, err
 	}
 	if st.Rebuilt {
-		if _, err := db.Exec(finishFTS); err != nil {
+		if _, err := tx.Exec(finishFTS); err != nil {
 			return nil, fmt.Errorf("index full text: %w", err)
 		}
 	}
-	if _, err := db.Exec("INSERT OR REPLACE INTO meta VALUES('updated', ?)", time.Now().UTC().Format(time.RFC3339)); err != nil {
+	if _, err := tx.Exec("INSERT OR REPLACE INTO meta VALUES('updated', ?)", time.Now().UTC().Format(time.RFC3339)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	if st.Removed+st.Added > 0 || st.Rebuilt {
@@ -347,16 +337,17 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		os.Chmod(final+s, 0o600)
 	}
 	st.Took = time.Since(start)
-	return st, MarkReady(stateDir)
+	return st, nil
 }
 
 // Building writes the full text in large pieces and merges them once at the end, instead of
 // again and again on the way. finishFTS sets the defaults again, because the file keeps them.
+// With secure-delete, the words of a deleted text do not stay in the file.
 const (
 	bulkFTS = `INSERT INTO fts(fts, rank) VALUES('automerge', 0), ('crisismerge', 1999), ('hashsize', 67108864)`
 
 	finishFTS = `INSERT INTO fts(fts) VALUES('optimize');
-		INSERT INTO fts(fts, rank) VALUES('automerge', 4), ('crisismerge', 16), ('hashsize', 1048576)`
+		INSERT INTO fts(fts, rank) VALUES('automerge', 4), ('crisismerge', 16), ('hashsize', 1048576), ('secure-delete', 1)`
 )
 
 func syncFile(p string) error {
@@ -382,7 +373,7 @@ func containsFile(add []file, rel string) bool {
 	return i < len(add) && add[i].rel == rel
 }
 
-func touchedBy(db *sql.DB, files []int64, out map[int64]bool) error {
+func touchedBy(db *sql.Tx, files []int64, out map[int64]bool) error {
 	for _, id := range files {
 		rows, err := db.Query(`SELECT DISTINCT sid FROM docs WHERE file = ? UNION SELECT DISTINCT sid FROM titles WHERE file = ?
 			UNION SELECT DISTINCT sid FROM links WHERE file = ? UNION SELECT DISTINCT sid FROM places WHERE file = ?
@@ -400,33 +391,9 @@ func touchedBy(db *sql.DB, files []int64, out map[int64]bool) error {
 	return nil
 }
 
-func allSessions(db *sql.DB, out map[int64]bool) error {
-	rows, err := db.Query("SELECT id FROM ses")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var sid int64
-		if err := rows.Scan(&sid); err != nil {
-			return err
-		}
-		out[sid] = true
-	}
-	return rows.Err()
-}
-
 // dropFiles removes what came from these files, except their texts: files that replace them
-// often hold the same ones. dropOrphans removes the rest later.
-func dropFiles(db *sql.DB, ids []int64) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+// often hold the same ones. dropTexts removes the rest later.
+func dropFiles(tx *sql.Tx, ids []int64) error {
 	for _, id := range ids {
 		for _, q := range []string{"DELETE FROM docs WHERE file=?", "DELETE FROM titles WHERE file=?", "DELETE FROM links WHERE file=?", "DELETE FROM places WHERE file=?", "DELETE FROM usage WHERE file=?", "DELETE FROM files WHERE id=?"} {
 			if _, err := tx.Exec(q, id); err != nil {
@@ -434,20 +401,7 @@ func dropFiles(db *sql.DB, ids []int64) error {
 			}
 		}
 	}
-	return tx.Commit()
-}
-
-// dropOrphans removes texts that no doc points to any more.
-func dropOrphans(db *sql.DB) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := dropTexts(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return nil
 }
 
 type sessionKey struct{ agent, machine, session string }
@@ -463,7 +417,7 @@ type place struct {
 }
 
 type writer struct {
-	db            *sql.DB
+	tx            *sql.Tx
 	texts         map[int64]int64 // text hash -> id
 	sids          map[sessionKey]int64
 	srcs          map[string]int64
@@ -536,11 +490,7 @@ func nameID(tx *sql.Tx, known map[string]int64, table, col, name string) (int64,
 // drops sessions that have nothing left. After that the update is finished. Of values with the
 // same time, or none, the one from the last file counts, whenever that file was indexed.
 func (w *writer) refreshSessions() error {
-	tx, err := w.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	tx := w.tx
 	upd, err := tx.Prepare(`UPDATE ses SET
 		started = (SELECT min(ts) FROM docs WHERE sid = ?1 AND ts > 0),
 		ended = (SELECT max(ts) FROM docs WHERE sid = ?1),
@@ -563,46 +513,19 @@ func (w *writer) refreshSessions() error {
 			return fmt.Errorf("sessions: %w", err)
 		}
 	}
-	if _, err := tx.Exec(`DELETE FROM ses WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.sid = ses.id)
+	_, err = tx.Exec(`DELETE FROM ses WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM titles WHERE titles.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM links WHERE links.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM places WHERE places.sid = ses.id)
-		AND NOT EXISTS (SELECT 1 FROM usage WHERE usage.sid = ses.id)`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec("DELETE FROM meta WHERE k = 'unfinished'"); err != nil {
-		return err
-	}
-	return tx.Commit()
+		AND NOT EXISTS (SELECT 1 FROM usage WHERE usage.sid = ses.id)`)
+	return err
 }
 
-// hashText identifies a text by its words, so whitespace-only differences share one entry.
+// hashText identifies a text.
 func hashText(s string) int64 {
 	h := fnv.New64a()
-	for i, f := range strings.Fields(s) {
-		if i > 0 {
-			h.Write([]byte{' '})
-		}
-		h.Write([]byte(f))
-	}
+	h.Write([]byte(s))
 	return int64(h.Sum64())
 }
 
-// ErrNotReady is returned while events are missing from the index or while it can hold text
-// that the store no longer has.
-var ErrNotReady = errors.New("the search index is not available: wait for the running sync, or run `agentlog sync`")
-
-// MarkDirty makes the index unavailable until an Update is complete. A sync that only adds
-// lines does not need it: the index is then complete up to the time it gives in its results.
-func MarkDirty(dir string) error { return os.WriteFile(filepath.Join(dir, "index.dirty"), nil, 0600) }
-func MarkReady(dir string) error {
-	err := os.Remove(filepath.Join(dir, "index.dirty"))
-	if os.IsNotExist(err) {
-		return nil
-	}
-	return err
-}
-func Ready(dir string) bool {
-	_, err := os.Stat(filepath.Join(dir, "index.dirty"))
-	return os.IsNotExist(err) && Exists(dir)
-}
+var ErrNotReady = errors.New("no search index yet: run `agentlog sync` or `agentlog index`")

@@ -96,7 +96,7 @@ func setKeys(ctx context.Context, c *config.Config, current, file bool) error {
 	c.S3.AccessKeyID, c.S3.SecretAccessKey, c.S3.KeyCommand = "", "", ""
 	where := "the " + config.KeychainName()
 	if file {
-		c.S3.Keychain, c.S3.EnvFile = false, "~/.config/agentlog/s3.env"
+		c.S3.Keychain, c.S3.EnvFile = false, filepath.Join(config.Dir(), "s3.env")
 		where = config.Expand(c.S3.EnvFile)
 		err = writeKeyFile(where, k)
 	} else if c.S3.Keychain, c.S3.EnvFile = true, ""; true {

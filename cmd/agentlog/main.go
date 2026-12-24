@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -220,10 +221,6 @@ func withConfig(fn func(*config.Config) error) error {
 
 func locked(fn func() error) error {
 	l, err := state.Acquire(config.StateDir())
-	if errors.Is(err, state.ErrLocked) {
-		fmt.Fprintln(os.Stderr, "agentlog: another run is active; exiting")
-		return nil
-	}
 	if err != nil {
 		return err
 	}
@@ -249,19 +246,20 @@ func syncLocked(fn func() error) error {
 			return nil
 		}
 	}
+	var ret error
 	for err == nil {
 		os.Remove(again)
-		err = fn()
+		ret = fn()
 		l.Release()
-		if _, e := os.Stat(again); err != nil || e != nil {
-			return err
+		if _, err := os.Stat(again); err != nil {
+			return ret
 		}
 		l, err = state.Acquire(config.StateDir())
 	}
 	if errors.Is(err, state.ErrLocked) {
-		return nil // a newer run took over
+		return ret // a newer run took over
 	}
-	return err
+	return errors.Join(ret, err)
 }
 
 func logf(quiet bool) func(string, ...any) {
@@ -342,10 +340,13 @@ func ownMonths(c *config.Config, months []string, onlyFinished bool) []string {
 	var sel []string
 	for _, d := range store.OwnDirs(c.StoreDir(), c.Machine) {
 		m := strings.TrimPrefix(filepath.Base(d), "month=")
-		if len(months) > 0 && !contains(months, m) {
+		if len(months) > 0 && !slices.Contains(months, m) {
 			continue
 		}
 		if onlyFinished && m == cur {
+			continue
+		}
+		if onlyFinished && !store.WorthMerging(d) {
 			continue
 		}
 		sel = append(sel, d)
@@ -353,47 +354,15 @@ func ownMonths(c *config.Config, months []string, onlyFinished bool) []string {
 	return sel
 }
 
-func contains(xs []string, x string) bool {
-	for _, y := range xs {
-		if y == x {
-			return true
-		}
-	}
-	return false
-}
-
-// restoreMarker exists while the store can hold restored files that are not checked yet.
-func restoreMarker() string { return filepath.Join(config.StateDir(), "restore.pending") }
-
 // beforeRestore runs before pull brings back files of this machine. They may have been backed up
 // before a rules change or a purge, so both have to look at the store again.
 func beforeRestore() error {
-	if err := os.MkdirAll(config.StateDir(), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(restoreMarker(), nil, 0o600); err != nil {
-		return err
-	}
 	for _, m := range []string{redactMarker(), purgeMarker()} {
 		if err := os.Remove(m); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
 	return nil
-}
-
-// finishRestore purges and redacts the store if files were restored since it last did.
-func finishRestore(c *config.Config, quiet bool) error {
-	if _, err := os.Stat(restoreMarker()); os.IsNotExist(err) {
-		return nil
-	}
-	if err := doPurge(c); err != nil {
-		return fmt.Errorf("%w: %w", errRestoreRewrite, err)
-	}
-	if _, err := doRedact(c, true, false, quiet); err != nil {
-		return fmt.Errorf("%w: %w", errRestoreRewrite, err)
-	}
-	return os.Remove(restoreMarker())
 }
 
 func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
@@ -407,9 +376,6 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 	if err != nil {
 		return err
 	}
-	if err := finishRestore(c, quiet); err != nil { // of a run that was interrupted
-		return err
-	}
 	cl.BeforeRestore = beforeRestore
 	var errs []error
 	if push {
@@ -421,7 +387,7 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 			fmt.Printf("%s push: %d files uploaded (%.1f MiB), %d moved to trash\n", stamp(), st.Uploaded, float64(st.Bytes)/(1<<20), st.Deleted)
 		}
 	}
-	if pull && c.S3.Pull {
+	if pull {
 		st, err := cl.Pull(ctx, c.StoreDir(), c.Machine)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("pull: %w", err))
@@ -433,10 +399,14 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 			fmt.Printf("%s pull: %d folders left as they are, because replacing files in them was not finished\n", stamp(), st.Unclear)
 		}
 		if st.Restored > 0 {
-			if err := finishRestore(c, quiet); err != nil {
-				return err
-			}
 			fmt.Printf("%s pull: restored %d of this machine's files that were missing from the local store\n", stamp(), st.Restored)
+		}
+		// Restored files can be older than the last purge or redaction. Without any, this returns at once.
+		if err := doPurge(c); err != nil {
+			return fmt.Errorf("%w: %w", errRestoreRewrite, err)
+		}
+		if _, err := doRedact(c, false, false, quiet); err != nil {
+			return fmt.Errorf("%w: %w", errRestoreRewrite, err)
 		}
 	}
 	return errors.Join(errs...)
@@ -572,7 +542,7 @@ func cmdInit(ctx context.Context, args []string) error {
 		return fmt.Errorf("--machine is required, for example --machine %s", suggestMachine(h))
 	}
 	if c.Machine != "" && (*machine != c.Machine || config.Expand(*storeDir) != c.StoreDir()) {
-		if _, err := os.Stat(filepath.Join(config.StateDir(), "state.json")); err == nil || index.Exists(config.StateDir()) || store.HasFiles(store.Glob(c.StoreDir(), "")) {
+		if _, err := os.Stat(filepath.Join(config.StateDir(), "state.json")); err == nil || index.Ready(config.StateDir()) || store.HasFiles(store.Glob(c.StoreDir(), "")) {
 			return errors.New("cannot change a populated archive's store or machine in place. Restore the original settings or use a new AGENTLOG_HOME and AGENTLOG_STATE")
 		}
 	}
@@ -788,7 +758,7 @@ func parseInterspersed(fs *flag.FlagSet, args []string) []string {
 
 // reader returns the search index reader, or nil when no index has been built.
 func reader() *index.Reader {
-	if !index.Exists(config.StateDir()) {
+	if !index.Ready(config.StateDir()) {
 		return nil
 	}
 	c, err := config.Load()
@@ -926,7 +896,7 @@ func cmdDoctor(ctx context.Context, args []string) error {
 			}
 			fmt.Println("All configured copies match.")
 		}
-		if len(rep.Missing)+len(rep.Duplicated)+rep.IndexStale > 0 || (!c.SearchIndexDisabled() && rep.Index == nil) {
+		if len(rep.Missing)+len(rep.Unreadable)+len(rep.Duplicated)+rep.IndexStale > 0 || (!c.SearchIndexDisabled() && rep.Index == nil) {
 			return errPartial
 		}
 		return nil

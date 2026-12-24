@@ -62,6 +62,11 @@ func TestScopeAndPaging(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for i := range 2 { // what a subagent wrote has the id of the session too
+		if err := w.Add(store.Partition{Agent: "claude", Machine: "m", Month: "2026-01"}, &trace.Row{Agent: "claude", Machine: "m", Type: "user", Role: "user", SessionID: "session-1", IsSubagent: true, Text: "helper", Source: "sub", LineNo: int64(i), Raw: "{}"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := w.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -78,10 +83,13 @@ func TestScopeAndPaging(t *testing.T) {
 	if r.NextOffset == nil || *r.NextOffset != 1 {
 		t.Fatal(r)
 	}
-	if err := index.MarkDirty(dir); err != nil {
-		t.Fatal(err)
+	if r = call(t, c, "session", map[string]any{"session_id": "session-1"}); len(r.Rows) != 6 {
+		t.Fatal("not only the messages of the session itself", r.Rows)
 	}
-	r = call(t, c, "search", map[string]any{"query": "visible"})
+	if r = call(t, c, "context", map[string]any{"session_id": "session-1", "ref": "sub#1"}); len(r.Rows) != 1 && len(r.Rows) != 2 || r.Rows[0][3] != "helper" {
+		t.Fatal("not the messages of the subagent", r.Rows)
+	}
+	r = call(t, client(t, root, dir, Options{NoIndex: true}), "search", map[string]any{"query": "visible"})
 	if r.Backend != "parquet" || len(r.Rows) != 3 {
 		t.Fatal(r)
 	}

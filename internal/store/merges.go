@@ -203,6 +203,15 @@ func FinishMerges(dirs []string) error {
 	return nil
 }
 
+// RemoveTemp removes the files that a killed run was still writing. Only the holder of the lock
+// may call it.
+func RemoveTemp(root string) {
+	files, _ := filepath.Glob(filepath.Join(root, "agent=*", "machine=*", "month=*", "*.tmp"))
+	for _, f := range files {
+		os.Remove(f)
+	}
+}
+
 // dropMerged lists the files as superseded and removes them.
 func dropMerged(dir string, names []string) error {
 	if len(names) == 0 {

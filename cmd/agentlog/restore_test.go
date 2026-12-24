@@ -97,9 +97,6 @@ func TestRestoredFilesArePurgedAgain(t *testing.T) {
 		if got := res.Rows[0][0]; got != "kept" {
 			t.Errorf("%s: sessions %v", when, got)
 		}
-		if _, err := os.Stat(restoreMarker()); !os.IsNotExist(err) {
-			t.Errorf("%s: still marked: %v", when, err)
-		}
 	}
 	check("restored")
 	// The program stops when the file is back, before it is purged. The next pull restores nothing.

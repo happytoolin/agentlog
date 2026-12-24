@@ -338,7 +338,7 @@ func (s *server) event(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, badRequest{err}
 	}
-	q, err := store.Open(s.Root)
+	q, err := store.OpenAll(s.Root) // the page can be of a deleted session
 	if err != nil {
 		return nil, err
 	}

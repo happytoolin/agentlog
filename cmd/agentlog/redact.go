@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 
 	"github.com/happytoolin/agentlog/internal/config"
-	"github.com/happytoolin/agentlog/internal/index"
 	"github.com/happytoolin/agentlog/internal/redact"
 	"github.com/happytoolin/agentlog/internal/s3sync"
 	"github.com/happytoolin/agentlog/internal/slim"
@@ -33,21 +33,10 @@ func rewriteMark() string {
 	return m
 }
 
-// newLines runs before lines are written. If the last rewrite made lines smaller by other settings,
-// its mark must not stay: these lines are not covered by it if the settings change back.
+// newLines runs before lines are written. A mark made with other settings must not stay: it would
+// cover these lines if the settings change back.
 func newLines() error {
-	b, err := os.ReadFile(redactMarker())
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	was := ""
-	if parts := strings.SplitN(strings.TrimSpace(string(b)), ":", 3); len(parts) == 3 {
-		was = parts[2]
-	}
-	if was == slim.Active().Mark() {
+	if b, err := os.ReadFile(redactMarker()); err != nil || strings.TrimSpace(string(b)) == rewriteMark() {
 		return nil
 	}
 	return os.Remove(redactMarker())
@@ -65,10 +54,6 @@ func doRedact(c *config.Config, force, filters, quiet bool) (int, error) {
 	}
 	if !quiet {
 		fmt.Printf("%s redact: checking this machine's store files against the current rules\n", stamp())
-	}
-	// The index must not serve text that the store is about to lose.
-	if err := index.MarkDirty(config.StateDir()); err != nil {
-		return 0, err
 	}
 	n, err := store.Rewrite(store.OwnDirs(c.StoreDir(), c.Machine), filters, func(f string, a ...any) {
 		fmt.Printf(stamp()+" "+f+"\n", a...)
@@ -207,6 +192,7 @@ every machine of the bucket and is never emptied on its own.
 			return nil
 		}
 		if !*yes {
+			signal.Reset(os.Interrupt) // Ctrl-C ends the program at the question
 			fmt.Print("Delete these files from the bucket for good? Type yes: ")
 			var answer string
 			fmt.Scanln(&answer)

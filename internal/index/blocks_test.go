@@ -65,7 +65,7 @@ func TestDroppedTextsLeaveTheirBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, s := range mixed {
-		if res, err := db.Exec("UPDATE bodies SET block = 9999, at = ? WHERE hash = ?", at[i], hashText(s)); err != nil {
+		if res, err := db.Exec("UPDATE bodies SET block = 9999, at = ? WHERE hash = ?", at[i], hashText(strings.TrimSpace(s))); err != nil {
 			t.Fatal(err)
 		} else if n, _ := res.RowsAffected(); n != 1 {
 			t.Fatalf("text %d is not in the index", i)
