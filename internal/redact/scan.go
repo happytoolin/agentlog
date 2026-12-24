@@ -3,6 +3,7 @@ package redact
 import (
 	"bytes"
 	"encoding/json"
+	"regexp"
 	"regexp/syntax"
 	"strings"
 	"unicode/utf8"
@@ -205,6 +206,8 @@ func (c *compiled) matchesFrom(s string, at []int) [][]int {
 	return out
 }
 
+var escapeBefore = regexp.MustCompile(`(?:\\u[0-9A-Fa-f]{4}|(?:\x1b|\\u001[bB])\[[0-9;]*[mK])$`)
+
 // wordBefore returns where the match of wordStart that ends at i starts, or -1.
 func wordBefore(s string, i int) int {
 	if i == 0 {
@@ -217,6 +220,9 @@ func wordBefore(s string, i int) int {
 	case b == '_' || b == '-' || '0' <= b && b <= '9' || 'A' <= b && b <= 'Z' || 'a' <= b && b <= 'z':
 		if i > 1 && s[i-2] == '\\' && strings.IndexByte("nrtbf", b) >= 0 {
 			return i - 2
+		}
+		if m := escapeBefore.FindStringIndex(s[max(0, i-20):i]); m != nil {
+			return max(0, i-20) + m[0]
 		}
 		return -1
 	}

@@ -50,10 +50,10 @@ type Rule struct {
 	check func(match, secret string) bool
 }
 
-// wordStart matches the start of text, a character that cannot be part of a token, or a
-// JSON escape (\n, \t ...). "-" counts as part of one: base64url data (encrypted reasoning,
+// wordStart matches the start of text, a character that cannot be part of a token, a JSON
+// escape (\n, \u003e ...), or the colour code that programs such as grep put before a match. "-" counts as part of one: base64url data (encrypted reasoning,
 // signatures) is long enough to contain "-hf_" or "-sk-" by chance.
-const wordStart = `(^|[^A-Za-z0-9_-]|\\[nrtbf])`
+const wordStart = `(^|[^A-Za-z0-9_-]|\\[nrtbf]|\\u[0-9A-Fa-f]{4}|(?:\x1b|\\u001[bB])\[[0-9;]*[mK])`
 
 // Builtin are the rules applied by default. Each needs a fixed prefix or structure, so
 // ordinary text and code rarely match.
@@ -65,10 +65,8 @@ var Builtin = []Rule{
 	{Name: "openai", Pattern: `sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|[A-Za-z0-9]{32,}\b)`, Word: true, Hints: []string{"sk-"}, From: []int{3}},
 	{Name: "github", Pattern: `(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})`, Word: true, Hints: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}, From: []int{4, 11}},
 	{Name: "aws", Pattern: `(?:AKIA|ASIA)[0-9A-Z]{16}\b`, Word: true, Hints: []string{"AKIA", "ASIA"}, From: []int{4}},
-	// The case-insensitive s and k also match ſ and the Kelvin sign, which are longer, so the
-	// hints have neither.
-	{Name: "aws-secret", Pattern: `((?i:aws_secret_access_key|secret_access_key|secretaccesskey)\\?["']?\s*[:=]\s*\\?["']?)[A-Za-z0-9/+]{40}\b`, Keep: true,
-		Hints: []string{"ecret_acce", "ecretacce"}, From: []int{11, 10, 12}},
+	{Name: "aws-secret", Pattern: `((?i:aws_secret_access_key|secret_access_key|secretaccesskey)\\*["']?\s*[:=]\s*\\*["']?)[A-Za-z0-9/+]{40}\b`, Keep: true,
+		Hints: []string{"ecret_acce", "ecretacce"}, From: []int{11, 10}},
 	// Exactly 39 characters: "AIza" also occurs by chance in longer base64 data.
 	{Name: "google", Pattern: `AIza[0-9A-Za-z_-]{34}(?:[0-9A-Za-z_]\b|-\B)`, Word: true, Hints: []string{"AIza"}, From: []int{4}},
 	{Name: "slack", Pattern: `xox[abposr]-[0-9][A-Za-z0-9-]{9,}`, Word: true, Hints: []string{"xox"}, From: []int{3}},
@@ -76,7 +74,7 @@ var Builtin = []Rule{
 	{Name: "npm", Pattern: `npm_[A-Za-z0-9]{36}\b`, Word: true, Hints: []string{"npm_"}, From: []int{4}},
 	{Name: "huggingface", Pattern: `hf_[A-Za-z0-9]{34,}`, Word: true, Hints: []string{"hf_"}, From: []int{3}},
 	{Name: "jwt", Pattern: `eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, Word: true, Hints: []string{"eyJ"}, From: []int{3}},
-	{Name: "bearer", Pattern: `((?i:authorization)\\?["']?\s*[:=]\s*\\?["']?(?i:bearer)\s+)[A-Za-z0-9._~+/=-]{20,}`, Keep: true,
+	{Name: "bearer", Pattern: `((?i:authorization)\\*["']?\s*[:=]\s*\\*["']?(?i:bearer)\s+)[A-Za-z0-9._~+/=-]{20,}`, Keep: true,
 		Hints: []string{"uthorization", "UTHORIZATION"}, From: []int{13}},
 }
 

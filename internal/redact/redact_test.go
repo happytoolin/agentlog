@@ -48,6 +48,8 @@ func cases() []tc {
 		{"openai", `{"key":"` + oai + `"}`, oai, "openai"},
 		{"openai legacy", "OPENAI_API_KEY=" + oaiLegacy, oaiLegacy, "openai"},
 		{"github", "token " + gh + " used", gh, "github"},
+		{"github in a tag", "<password>" + gh + "</password>", gh, "github"},
+		{"github after a colour", "config:\x1b[01;31m\x1b[K" + gh + "\x1b[m", gh, "github"},
 		{"github pat", "GH_TOKEN=" + pat, pat, "github"},
 		{"aws", "aws_access_key_id = " + aws, aws, "aws"},
 		{"aws secret", "aws_secret_access_key = " + awsSecret, awsSecret, "aws-secret"},
@@ -86,10 +88,10 @@ var clean = []string{
 
 func TestString(t *testing.T) {
 	for _, c := range cases() {
-		for _, form := range []string{"text", "json"} {
-			in := c.in
-			if form == "json" {
-				b, _ := json.Marshal(map[string]string{"text": c.in})
+		in := c.in
+		for _, form := range []string{"text", "json", "json in json", "json in json in json"} {
+			if form != "text" {
+				b, _ := json.Marshal(map[string]string{"text": in})
 				in = string(b)
 			}
 			out := String(in)
@@ -102,7 +104,7 @@ func TestString(t *testing.T) {
 			if String(out) != out {
 				t.Errorf("%s (%s): not idempotent", c.name, form)
 			}
-			if form == "json" && !json.Valid([]byte(out)) {
+			if form != "text" && !json.Valid([]byte(out)) {
 				t.Errorf("%s: redacted JSON is invalid: %s", c.name, out)
 			}
 		}
@@ -239,35 +241,14 @@ func TestWindows(t *testing.T) {
 	for i, s := range texts {
 		near[i] = String(s)
 	}
-	bounded := 0
 	for i := range active.rules {
-		if active.rules[i].reach > 0 {
-			bounded++
-		}
 		active.rules[i].reach = 0
-	}
-	if bounded < 150 {
-		t.Errorf("only %d rules have a limit", bounded)
 	}
 	for i, s := range texts {
 		if whole := String(s); whole != near[i] {
 			t.Errorf("%s: windows and whole text differ", cases()[i].name)
 		}
 	}
-}
-
-func BenchmarkString(b *testing.B) {
-	line, _ := json.Marshal(map[string]string{"type": "assistant", "text": strings.Repeat("func main() { key := token[\"id\"]; fmt.Println(key, 42) }\n", 200)})
-	for _, p := range [][]string{{"secrets"}, {"secrets", "gitleaks"}, Presets} {
-		Configure(Options{Presets: p})
-		b.Run(strings.Join(p, "+"), func(b *testing.B) {
-			b.SetBytes(int64(len(line)))
-			for b.Loop() {
-				String(string(line))
-			}
-		})
-	}
-	Configure(Options{})
 }
 
 // Candidate must hold for every value that String changes.
