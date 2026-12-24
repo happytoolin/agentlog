@@ -79,7 +79,13 @@ with an error; it never falls back to another one.
 <store>/agent=<agent>/machine=<machine>/month=<YYYY-MM>/part-*.parquet | compact-*.parquet
 ```
 
-- `sync` merges the part files of each finished month into one compact file.
+- `sync` merges the part files of each finished month into one compact file. Agents store the same screenshots and tool output many
+  times (in subagents, forks and compactions), so this file has each row that repeats a large string right after the row it repeats,
+  where zstd finds it. Use `ORDER BY` when you read the files yourself and need the order of a session. Rows of Cursor stay in
+  order, because they have no times to sort by.
+- `agentlog compact --repack [YYYY-MM...]` rewrites merged files of older versions in this way. It only touches this machine's
+  folders, so run it on each machine. The next `push` uploads the new files and moves the old ones to `.trash/` in the bucket, which
+  takes more space there until you run `agentlog trash empty`. It needs free disk space for a second copy of the largest month or two.
 - `push` uploads this machine's folders. It removes a remote file only when compaction or redaction replaced it (listed in
   the folder's `.superseded` file), and moves it to `.trash/<date>/` in the bucket first. A file that is only missing
   locally is kept, and `pull` restores it while the original archive identity remains available. `agentlog trash` lists the trash; `agentlog trash empty` deletes it.
@@ -114,9 +120,11 @@ and can be deleted or rebuilt at any time (`agentlog index --rebuild`). It store
 - the model of each reply, and the tokens in the context after each model call;
 - the first 1,500 characters of each tool call and its output.
 
-Identical texts are stored once. Session titles come from the agents' own title lines.
+Identical texts are stored once, in compressed blocks, so other SQLite programs cannot read them. Session titles come from the
+agents' own title lines. An update that changes the format of the index builds it again on the next sync. Restart agents that
+were open during that update: their MCP server is still the old version and cannot search the new index.
 
-On a store of 6.7M events (both of the author's machines), a full build takes about 3 minutes. The index is about 3.8 GB.
+On a store of 6.9M events (both of the author's machines), a full build takes about 1 minute. The index is about 2.2 GB.
 Most searches answer in 1–20 ms; a word in 70,000 messages takes about 300 ms. Turn the index off with
 `[search] index = false`; search then scans the store (seconds).
 

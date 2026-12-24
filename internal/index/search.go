@@ -95,7 +95,7 @@ func (r *Reader) conn() (*sql.DB, error) {
 	if r.db != nil {
 		r.db.Close()
 	}
-	db, err := open(r.path, true)
+	db, err := open(r.path, forReading)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +295,9 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 		w += " AND s.session = ?"
 		args = append(args, id)
 	}
-	from := fmt.Sprintf(`FROM fts JOIN docs d ON d.text_id = fts.rowid JOIN ses s ON s.id = d.sid JOIN srcs p ON p.id = d.src
+	// CROSS JOIN makes SQLite start with the matches. It could also start with the events that
+	// the filters select and look for the words in each, which can take half a minute.
+	from := fmt.Sprintf(`FROM fts CROSS JOIN docs d ON d.text_id = fts.rowid JOIN ses s ON s.id = d.sid
 		WHERE fts MATCH ? AND %s AND %s`, kinds, w)
 	qargs := append([]any{match}, args...)
 	// Rank only the best candidates in Go; a common word can match millions of events.
@@ -308,13 +310,18 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 	if o.Sort == "recent" {
 		order = "d.ts DESC"
 	}
-	q := `SELECT d.id, d.text_id, d.kind, s.agent, s.machine, s.session, d.ts, coalesce(d.role, ''), coalesce(d.tool, ''),
-		p.path, d.line, coalesce(s.title, ''), bm25(fts) ` + from + ` ORDER BY ` + order + ` LIMIT ` + strconv.Itoa(candidates)
+	// Look up the rest of the candidates only: a common word has many more matches.
+	q := `WITH best AS MATERIALIZED (SELECT d.id, bm25(fts) AS score ` + from + ` ORDER BY ` + order + ` LIMIT ` + strconv.Itoa(candidates) + `)
+		SELECT d.id, d.text_id, d.kind, s.agent, s.machine, s.session, d.ts, coalesce(d.role, ''), coalesce(d.tool, ''),
+		p.path, d.line, coalesce(s.title, ''), best.score FROM best CROSS JOIN docs d ON d.id = best.id JOIN ses s ON s.id = d.sid JOIN srcs p ON p.id = d.src`
 	var total, sessionCount int
-	if !o.SkipCounts {
-		if err := db.QueryRowContext(ctx, `SELECT count(*), count(DISTINCT d.sid) `+from, qargs...).Scan(&total, &sessionCount); err != nil {
-			return nil, fmt.Errorf("search: %w", err)
-		}
+	counted := make(chan error, 1)
+	if o.SkipCounts {
+		counted <- nil
+	} else {
+		go func() { // while the candidates are ranked
+			counted <- db.QueryRowContext(ctx, `SELECT count(*), count(DISTINCT d.sid) `+from, qargs...).Scan(&total, &sessionCount)
+		}()
 	}
 	var scanned int
 	load := func(q string) ([]hit, error) {
@@ -350,6 +357,9 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 		return all, nil
 	}
 	all, err := load(q)
+	if e := <-counted; e != nil && err == nil {
+		err = fmt.Errorf("search: %w", e)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -389,6 +399,12 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 	}
 	res := &store.Result{Columns: []string{"when", "agent", "machine", "session_id", "title", "session_hits", "role", "ref", "snippet"}, Rows: [][]any{}}
 	tok := max(8, min(64, o.Snippet))
+	// FTS5 looks up a row at a time, and for a prefix it collects all words that start with it
+	// every time. The + makes it go through the matches once.
+	rowid := "rowid"
+	if strings.Contains(match, `"*`) {
+		rowid = "+rowid"
+	}
 	snippets := map[int64]string{}
 	for i := 0; i < len(all); i += 200 {
 		batch := all[i:min(i+200, len(all))]
@@ -396,7 +412,7 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 		for _, h := range batch {
 			params = append(params, h.text)
 		}
-		rows, err := db.QueryContext(ctx, "SELECT rowid,snippet(fts,0,'«','»',' … ',?) FROM fts WHERE fts MATCH ? AND rowid IN ("+strings.Repeat("?,", len(batch)-1)+"?)", params...)
+		rows, err := db.QueryContext(ctx, "SELECT rowid,snippet(fts,0,'«','»',' … ',?) FROM fts WHERE fts MATCH ? AND "+rowid+" IN ("+strings.Repeat("?,", len(batch)-1)+"?)", params...)
 		if err != nil {
 			return nil, err
 		}

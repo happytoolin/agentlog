@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -21,40 +22,31 @@ import (
 	_ "github.com/duckdb/duckdb-go/v2"
 	_ "modernc.org/sqlite"
 
-	"github.com/happytoolin/agentlog/internal/extract"
 	"github.com/happytoolin/agentlog/internal/store"
-	"github.com/tidwall/gjson"
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "10" // 10: thinking and tool calls apart from the messages that hold them
+const version = "12" // 12: larger text blocks (512 KiB)
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, size INTEGER, mtime INTEGER);
-CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY, hash INTEGER UNIQUE NOT NULL, body TEXT NOT NULL);
+-- A text is len bytes of a block, from at on. See blocks.go.
+CREATE TABLE IF NOT EXISTS bodies(id INTEGER PRIMARY KEY, hash INTEGER UNIQUE NOT NULL, block INTEGER NOT NULL, at INTEGER NOT NULL, len INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS blocks(id INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE VIEW IF NOT EXISTS texts AS SELECT id, piece((SELECT data FROM blocks WHERE blocks.id = bodies.block), at, len) AS body FROM bodies;
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, content='texts', content_rowid='id',
 	tokenize="unicode61 remove_diacritics 2");
 CREATE TABLE IF NOT EXISTS ses(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, machine TEXT NOT NULL, session TEXT NOT NULL,
 	sub INTEGER DEFAULT 0, cwd TEXT, branch TEXT, started INTEGER, ended INTEGER, events INTEGER, title TEXT, first_prompt TEXT,
 	model INTEGER, exact INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(agent, machine, session));
-CREATE INDEX IF NOT EXISTS ses_session ON ses(session);
-CREATE INDEX IF NOT EXISTS ses_ended ON ses(ended);
 CREATE TABLE IF NOT EXISTS srcs(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, file INTEGER NOT NULL, text_id INTEGER NOT NULL,
 	kind INTEGER NOT NULL, sid INTEGER NOT NULL, ts INTEGER, role TEXT, tool TEXT, src INTEGER, line INTEGER, sub INTEGER NOT NULL DEFAULT 0,
 	model INTEGER);
-CREATE INDEX IF NOT EXISTS docs_text ON docs(text_id);
-CREATE INDEX IF NOT EXISTS docs_sid ON docs(sid, ts, src, line);
-CREATE INDEX IF NOT EXISTS docs_file ON docs(file);
 CREATE TABLE IF NOT EXISTS titles(file INTEGER NOT NULL, sid INTEGER NOT NULL, title TEXT, prio INTEGER, ts INTEGER);
-CREATE INDEX IF NOT EXISTS titles_sid ON titles(sid);
-CREATE INDEX IF NOT EXISTS titles_file ON titles(file);
 CREATE TABLE IF NOT EXISTS links(file INTEGER NOT NULL, sid INTEGER NOT NULL, parent_agent TEXT NOT NULL, parent TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS links_sid ON links(sid);
-CREATE INDEX IF NOT EXISTS links_parent ON links(parent, parent_agent);
-CREATE INDEX IF NOT EXISTS links_file ON links(file);
 CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
 -- Model calls. used is how many tokens the context held afterwards (0 if the line does not say),
 -- size is the size of the context if the agent says so. call identifies the call, because agents
@@ -63,10 +55,26 @@ CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT N
 CREATE TABLE IF NOT EXISTS usage(file INTEGER NOT NULL, sid INTEGER NOT NULL, ts INTEGER, src INTEGER, line INTEGER,
 	sub INTEGER NOT NULL, used INTEGER NOT NULL, size INTEGER, call INTEGER, running INTEGER NOT NULL DEFAULT 0,
 	model INTEGER, input INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0);
+`
+
+// indexes are made after the tables are filled when the index is built, which is faster and
+// packs them tightly.
+const indexes = `
+CREATE INDEX IF NOT EXISTS ses_session ON ses(session);
+CREATE INDEX IF NOT EXISTS ses_ended ON ses(ended);
+CREATE INDEX IF NOT EXISTS docs_text ON docs(text_id);
+CREATE INDEX IF NOT EXISTS docs_sid ON docs(sid, ts, src, line);
+CREATE INDEX IF NOT EXISTS docs_file ON docs(file);
+CREATE INDEX IF NOT EXISTS titles_sid ON titles(sid);
+CREATE INDEX IF NOT EXISTS titles_file ON titles(file);
+CREATE INDEX IF NOT EXISTS links_sid ON links(sid);
+CREATE INDEX IF NOT EXISTS links_parent ON links(parent, parent_agent);
+CREATE INDEX IF NOT EXISTS links_file ON links(file);
 CREATE INDEX IF NOT EXISTS usage_sid ON usage(sid, ts, src, line);
 CREATE INDEX IF NOT EXISTS usage_file ON usage(file);
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
 CREATE INDEX IF NOT EXISTS docs_ts ON docs(ts);
+CREATE INDEX IF NOT EXISTS bodies_block ON bodies(block);
 `
 
 // Path is the index file inside the state folder.
@@ -78,20 +86,37 @@ func Exists(stateDir string) bool {
 	return err == nil
 }
 
-func open(path string, readOnly bool) (*sql.DB, error) {
+// How a database is opened.
+type mode int
+
+const (
+	forReading mode = iota
+	forUpdate
+	forBuild // of a new file that is thrown away when anything goes wrong
+)
+
+func open(path string, m mode) (*sql.DB, error) {
 	dsn := "file:" + filepath.ToSlash(path) + "?_pragma=busy_timeout(10000)"
-	if readOnly {
-		dsn += "&mode=ro"
-	} else {
-		// secure_delete overwrites deleted text, so text of replaced files does not linger.
+	// secure_delete overwrites deleted text, so text of replaced files does not linger.
+	switch m {
+	case forReading:
+		// The default cache is 2 MB, so most reads were system calls. Mapped pages are shared
+		// by all processes that read the index, such as an MCP server per agent session.
+		dsn += "&mode=ro&_pragma=cache_size(-16000)"
+		if runtime.GOOS != "windows" { // there a mapped file cannot be replaced
+			dsn += "&_pragma=mmap_size(2147418112)" // the most that SQLite takes
+		}
+	case forUpdate:
 		dsn += "&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-100000)&_pragma=secure_delete(ON)"
+	case forBuild:
+		dsn += "&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)&_pragma=cache_size(-200000)&_pragma=secure_delete(ON)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if readOnly {
+	if m == forReading {
 		db.SetMaxOpenConns(4) // a slow search must not hold up other reads
 	}
 	return db, nil
@@ -151,7 +176,7 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 	}
 	p := Path(stateDir)
 	if !rebuild && Exists(stateDir) {
-		if db, err := open(p, false); err == nil {
+		if db, err := open(p, forUpdate); err == nil {
 			var v string
 			db.QueryRow("SELECT v FROM meta WHERE k='version'").Scan(&v)
 			db.Close()
@@ -168,13 +193,23 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		removeDB(p)
 		st.Rebuilt = true
 	}
-	db, err := open(p, false)
+	m := forUpdate
+	if st.Rebuilt {
+		m = forBuild
+	}
+	db, err := open(p, m)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
-	if _, err := db.Exec(schema); err != nil {
-		return nil, fmt.Errorf("index schema: %w", err)
+	setup := []string{schema, indexes}
+	if st.Rebuilt {
+		setup = []string{schema, bulkFTS}
+	}
+	for _, q := range setup {
+		if _, err := db.Exec(q); err != nil {
+			return nil, fmt.Errorf("index schema: %w", err)
+		}
 	}
 	if _, err := db.Exec("INSERT OR REPLACE INTO meta VALUES('version', ?)", version); err != nil {
 		return nil, err
@@ -230,29 +265,19 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 	w := &writer{db: db, texts: map[int64]int64{}, sids: map[sessionKey]int64{}, srcs: map[string]int64{}, models: map[string]int64{},
 		place: map[int64]place{}, touched: touched}
 	if len(add) > 0 {
-		duck, err := sql.Open("duckdb", "")
-		if err != nil {
+		if w.blocks, err = newBlockWriter(db); err != nil {
 			return nil, err
 		}
-		defer duck.Close()
-		duck.SetMaxOpenConns(1)
-		// Indexing runs in the background job: keep its memory and CPU use modest.
-		for _, q := range append(store.Limits(store.IndexLimits), "SET preserve_insertion_order=false") {
-			if _, err := duck.Exec(q); err != nil {
-				return nil, err
-			}
-		}
-		// One file at a time: raw lines can be large and DuckDB holds a whole row group.
-		for _, f := range add {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if err := w.addFile(ctx, duck, root, f); err != nil {
-				return nil, fmt.Errorf("%s: %w", f.rel, err)
-			}
+		if err := w.addFiles(ctx, root, add); err != nil {
+			return nil, err
 		}
 		st.Docs, st.Texts = w.nDocs, w.nTexts
 		st.Added = len(add)
+	}
+	if st.Rebuilt {
+		if _, err := db.Exec(indexes); err != nil {
+			return nil, fmt.Errorf("index schema: %w", err)
+		}
 	}
 	if st.Removed > 0 {
 		if err := dropOrphans(db); err != nil {
@@ -263,7 +288,9 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		return nil, err
 	}
 	if st.Rebuilt {
-		db.Exec("INSERT INTO fts(fts) VALUES('optimize')")
+		if _, err := db.Exec(finishFTS); err != nil {
+			return nil, fmt.Errorf("index full text: %w", err)
+		}
 	}
 	if _, err := db.Exec("INSERT OR REPLACE INTO meta VALUES('updated', ?)", time.Now().UTC().Format(time.RFC3339)); err != nil {
 		return nil, err
@@ -272,7 +299,13 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	}
 	if st.Rebuilt {
+		if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+			return nil, err
+		}
 		if err := db.Close(); err != nil {
+			return nil, err
+		}
+		if err := syncFile(p); err != nil { // it was written without waiting for the disk
 			return nil, err
 		}
 		removeDB(final)
@@ -287,6 +320,27 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 	}
 	st.Took = time.Since(start)
 	return st, nil
+}
+
+// Building writes the full text in large pieces and merges them once at the end, instead of
+// again and again on the way. finishFTS sets the defaults again, because the file keeps them.
+const (
+	bulkFTS = `INSERT INTO fts(fts, rank) VALUES('automerge', 0), ('crisismerge', 1999), ('hashsize', 67108864)`
+
+	finishFTS = `INSERT INTO fts(fts) VALUES('optimize');
+		INSERT INTO fts(fts, rank) VALUES('automerge', 4), ('crisismerge', 16), ('hashsize', 1048576)`
+)
+
+func syncFile(p string) error {
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	return err
 }
 
 func removeDB(p string) {
@@ -343,11 +397,7 @@ func dropOrphans(db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO fts(fts, rowid, body) SELECT 'delete', id, body FROM texts
-		WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.text_id = texts.id)`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM texts WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.text_id = texts.id)`); err != nil {
+	if err := dropTexts(tx); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -358,10 +408,11 @@ type sessionKey struct{ agent, machine, session string }
 // maxTextCache bounds the text-hash cache of one update (about 40 bytes per entry).
 const maxTextCache = 500_000
 
-// place is the latest folder and branch seen for a session during this update.
+// place is the latest folder and branch of a session in this update. Each has its own time,
+// because the rows of a store file are not in the order of time.
 type place struct {
-	ts          int64
-	cwd, branch string
+	cwd, branch     string
+	cwdTS, branchTS int64
 }
 
 type writer struct {
@@ -372,6 +423,7 @@ type writer struct {
 	models        map[string]int64
 	place         map[int64]place
 	touched       map[int64]bool
+	blocks        *blockWriter
 	nDocs, nTexts int
 }
 
@@ -432,229 +484,6 @@ func nameID(tx *sql.Tx, known map[string]int64, table, col, name string) (int64,
 	}
 	known[name] = id
 	return id, nil
-}
-
-func (w *writer) addFile(ctx context.Context, duck *sql.DB, root string, f file) error {
-	tx, err := w.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	res, err := tx.Exec("INSERT INTO files(path, size, mtime) VALUES(?,?,?)", f.rel, f.size, f.mtime)
-	if err != nil {
-		return err
-	}
-	fid, _ := res.LastInsertId()
-	abs := filepath.ToSlash(filepath.Join(root, filepath.FromSlash(f.rel)))
-	// Some stored lines are not valid JSON (cut off or damaged transcripts): a condition that
-	// reads raw must sit inside a CASE on type, because DuckDB evaluates both sides of an AND.
-	q := fmt.Sprintf(`SELECT agent, machine, coalesce(session_id, ''), coalesce(is_subagent, false),
-		coalesce(epoch_ms(ts), 0), coalesce(type, ''), coalesce(role, ''), coalesce(tool, ''), coalesce(cwd, ''),
-		coalesce(git_branch, ''), coalesce(text, ''), coalesce(source, ''), coalesce(line_no, 0),
-		CASE WHEN agent = 'claude' AND type = 'user' THEN contains(raw, '"type":"tool_result"') ELSE false END,
-		CASE WHEN agent = 'claude' AND type = 'user' THEN contains(raw, '"isCompactSummary":true') ELSE false END,
-		CASE WHEN type IN (%[2]s) THEN coalesce(raw->>'$.customTitle', raw->>'$.aiTitle', raw->>'$.agentName',
-			raw->>'$.name', raw->>'$.payload.thread_name', raw->>'$.title') END,
-		CASE WHEN agent = 'claude' AND type IN ('user', 'assistant') THEN (raw->'$.message.content')::VARCHAR
-			WHEN agent = 'codex' AND type = 'response_item/message' THEN (raw->'$.payload.content')::VARCHAR
-			WHEN agent = 'codex' AND type = 'response_item/reasoning' THEN to_json([raw->'$.payload.summary', raw->'$.payload.content'])::VARCHAR
-			WHEN agent IN ('pi', 'cursor', 'droid') AND type = 'message' AND role = 'assistant' THEN (raw->'$.message.content')::VARCHAR
-			WHEN agent = 'pi' AND type = 'compaction' THEN (raw->'$.summary')::VARCHAR END,
-		CASE WHEN type IN ('t3/thread', 'orca/worker') THEN CASE raw->>'$.relationship' WHEN 'subagent' THEN raw->>'$.parent.agent' END ELSE agent END,
-		CASE type WHEN 't3/thread' THEN raw->>'$.parent.session' WHEN 'orca/worker' THEN raw->>'$.parent.session'
-			WHEN 'db/session' THEN raw->>'$.parent_id'
-			WHEN 'session_meta' THEN CASE raw->>'$.payload.id' WHEN session_id THEN raw->>'$.payload.parent_thread_id' END END,
-		coalesce(model, ''),
-		coalesce(CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.last_token_usage.total_tokens' AS BIGINT)
-			WHEN input_tokens IS NULL OR agent = 'codex' THEN 0
-			ELSE coalesce(TRY_CAST(raw->>'$.message.usage.totalTokens' AS BIGINT), TRY_CAST(raw->>'$.data.tokens.total' AS BIGINT),
-				input_tokens + coalesce(output_tokens, 0) + coalesce(cache_read_tokens, 0)
-				+ coalesce(TRY_CAST(raw->>'$.message.usage.cache_creation_input_tokens' AS BIGINT), TRY_CAST(raw->>'$.data.tokens.cache.write' AS BIGINT), 0)) END, 0),
-		CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.model_context_window' AS BIGINT) END,
-		CASE WHEN type = 'event_msg/token_count' THEN (raw->'$.payload.info.total_token_usage')::VARCHAR
-			WHEN input_tokens IS NULL THEN NULL
-			WHEN agent = 'claude' THEN raw->>'$.message.id'
-			WHEN agent = 'codex' THEN raw->>'$.payload.response_id'
-			WHEN agent = 'pi' THEN ts::VARCHAR || (raw->>'$.id')
-			ELSE raw->>'$.id' END,
-		coalesce(CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.last_token_usage.input_tokens' AS BIGINT)
-			ELSE input_tokens + CASE agent WHEN 'claude' THEN coalesce(TRY_CAST(raw->>'$.message.usage.cache_creation_input_tokens' AS BIGINT), 0)
-				WHEN 'pi' THEN coalesce(TRY_CAST(raw->>'$.message.usage.cacheWrite' AS BIGINT), 0) ELSE 0 END END, 0),
-		coalesce(CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.last_token_usage.cached_input_tokens' AS BIGINT) ELSE cache_read_tokens END, 0),
-		coalesce(CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.last_token_usage.output_tokens' AS BIGINT)
-			WHEN agent = 'opencode' THEN output_tokens + coalesce(TRY_CAST(raw->>'$.data.tokens.reasoning' AS BIGINT), 0) ELSE output_tokens END, 0)
-		FROM read_parquet(%[1]s, hive_partitioning = true, union_by_name = true)
-		WHERE text IS NOT NULL OR input_tokens IS NOT NULL OR type IN (%[2]s, 'session_meta', 'event_msg/token_count')`, store.Quote(abs), titleList)
-	rows, err := duck.QueryContext(ctx, q)
-	if err != nil {
-		return fmt.Errorf("read store file: %w", err)
-	}
-	defer rows.Close()
-
-	findText, err := tx.Prepare("SELECT id FROM texts WHERE hash = ?")
-	if err != nil {
-		return err
-	}
-	insText, err := tx.Prepare("INSERT INTO texts(hash, body) VALUES(?, ?)")
-	if err != nil {
-		return err
-	}
-	insFTS, err := tx.Prepare("INSERT INTO fts(rowid, body) VALUES(?, ?)")
-	if err != nil {
-		return err
-	}
-	insDoc, err := tx.Prepare(`INSERT INTO docs(file, text_id, kind, sid, ts, role, tool, src, line, sub, model) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
-	if err != nil {
-		return err
-	}
-	insTitle, err := tx.Prepare("INSERT INTO titles(file, sid, title, prio, ts) VALUES(?,?,?,?,?)")
-	if err != nil {
-		return err
-	}
-	insLink, err := tx.Prepare("INSERT INTO links(file, sid, parent_agent, parent) VALUES(?,?,?,?)")
-	if err != nil {
-		return err
-	}
-	insUsage, err := tx.Prepare("INSERT INTO usage(file, sid, ts, src, line, sub, used, size, call, running, model, input, cached, output) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-	if err != nil {
-		return err
-	}
-	linked := map[string]bool{}
-	for rows.Next() {
-		var agent, machine, session, typ, role, tool, cwd, branch, text, source, model string
-		var sub, toolResult, compact bool
-		var ts, line, used, input, cached, output int64
-		var size sql.NullInt64
-		var title, content, parentAgent, parent, call sql.NullString
-		if err := rows.Scan(&agent, &machine, &session, &sub, &ts, &typ, &role, &tool, &cwd, &branch,
-			&text, &source, &line, &toolResult, &compact, &title, &content, &parentAgent, &parent,
-			&model, &used, &size, &call, &input, &cached, &output); err != nil {
-			return err
-		}
-		type item struct {
-			kind             int
-			role, tool, text string
-		}
-		var items []item
-		if content.Valid && role == "assistant" {
-			// One line can hold thinking, an answer and tool calls: index each on its own.
-			thinking, message, names, calls := extract.Split(gjson.Parse(content.String))
-			items = append(items, item{KindMessage, RoleThinking, "", thinking}, item{KindMessage, role, "", message})
-			for i, c := range calls {
-				items = append(items, item{KindTool, role, names[i], c})
-			}
-		} else if content.Valid {
-			// Claude and Codex messages: index only the content. Stored text can also hold
-			// strings from message metadata (usage tiers, turn ids, phases).
-			var parts []string
-			extract.CollectText(gjson.Parse(content.String), &parts, 0)
-			text = strings.Join(parts, "\n")
-		}
-		sid, err := w.sid(tx, sessionKey{agent, machine, session})
-		if err != nil {
-			return err
-		}
-		w.touched[sid] = true
-		if pl := w.place[sid]; ts >= pl.ts || pl.cwd == "" {
-			if cwd != "" {
-				pl.cwd = cwd
-			}
-			if branch != "" {
-				pl.branch = branch
-			}
-			pl.ts = max(pl.ts, ts)
-			w.place[sid] = pl
-		}
-		if agent == "cursor" { // …/<parent>/subagents/<session>.jsonl
-			if dir, _, ok := strings.Cut(source, "/subagents/"); ok {
-				parent.String = dir[strings.LastIndexByte(dir, '/')+1:]
-			}
-		}
-		link := fmt.Sprint(sid, "|", parentAgent.String, "|", parent.String)
-		if parent.String != "" && parent.String != session && parentAgent.String != "" && !linked[link] {
-			linked[link] = true
-			if _, err := insLink.Exec(fid, sid, parentAgent.String, parent.String); err != nil {
-				return err
-			}
-		}
-		srcID, err := w.src(tx, source)
-		if err != nil {
-			return err
-		}
-		modelID, err := w.model(tx, model)
-		if err != nil {
-			return err
-		}
-		if used > 0 || input+cached+output > 0 {
-			if agent == "codex" || agent == "zcode" {
-				input = max(0, input-cached) // their input counts the cached part too
-			}
-			if call.String == "" {
-				call.String = fmt.Sprint(source, "#", line)
-			}
-			h := fnv.New64a()
-			h.Write([]byte(agent + "|" + call.String))
-			if _, err := insUsage.Exec(fid, sid, ts, srcID, line, sub, used, size, int64(h.Sum64()), typ == "event_msg/token_count",
-				modelID, input, cached, output); err != nil {
-				return err
-			}
-		}
-		if prio, ok := titleTypes[typ]; ok {
-			if t := strings.TrimSpace(title.String); t != "" {
-				if _, err := insTitle.Exec(fid, sid, cutBytes(t, 300), prio, ts); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		kind := classify(row{agent: agent, typ: typ, role: role, tool: tool, text: text, toolResult: toolResult, compactSummary: compact})
-		if kind == 0 {
-			continue
-		}
-		if items == nil {
-			if strings.HasSuffix(typ, "/reasoning") {
-				role = RoleThinking
-			}
-			items = []item{{kind, role, tool, text}}
-		}
-		for _, it := range items {
-			b := body(it.kind, it.text)
-			if b == "" {
-				continue
-			}
-			h := hashText(b)
-			tid, ok := w.texts[h]
-			if !ok {
-				err := findText.QueryRow(h).Scan(&tid)
-				if err == sql.ErrNoRows {
-					res, err := insText.Exec(h, b)
-					if err != nil {
-						return err
-					}
-					tid, _ = res.LastInsertId()
-					if _, err := insFTS.Exec(tid, b); err != nil {
-						return err
-					}
-					w.nTexts++
-				} else if err != nil {
-					return err
-				}
-				if len(w.texts) >= maxTextCache {
-					// The UNIQUE(hash) lookup finds older texts; the cache only saves lookups.
-					clear(w.texts)
-				}
-				w.texts[h] = tid
-			}
-			if _, err := insDoc.Exec(fid, tid, it.kind, sid, ts, it.role, it.tool, srcID, line, sub, modelID); err != nil {
-				return err
-			}
-			w.nDocs++
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
 
 // refreshSessions recomputes the summary columns of every session this update touched and
