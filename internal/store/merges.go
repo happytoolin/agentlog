@@ -49,43 +49,72 @@ func merges(dir string) (map[string][]string, error) {
 // shorter, because push sees by its size whether the bucket has it.
 const takenBack = "-"
 
-func listed(dir string) []string {
-	b, _ := os.ReadFile(filepath.Join(dir, SupersededFile))
-	return strings.Fields(string(b))
+func listed(dir string) ([]string, error) {
+	b, err := os.ReadFile(filepath.Join(dir, SupersededFile))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	return strings.Fields(string(b)), nil
+}
+
+// exists is false only if the file is certainly not there.
+func exists(file string) (bool, error) {
+	_, err := os.Stat(file)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // Superseded knows which files of the store at root have their rows in another file.
 type Superseded struct {
 	root  string
 	also  func(rel string) bool
-	cache map[string]map[string]bool
+	cache map[string]replaced
+}
+
+// replaced are the files of a folder whose rows are in another file, or why that is not known.
+type replaced struct {
+	names map[string]bool
+	err   error
 }
 
 // NewSuperseded looks at the lists in the store at root. A new file counts if it is there, or if
 // also reports it, which says what another place has (nil for none).
 func NewSuperseded(root string, also func(rel string) bool) *Superseded {
-	return &Superseded{root: root, also: also, cache: map[string]map[string]bool{}}
+	return &Superseded{root: root, also: also, cache: map[string]replaced{}}
 }
 
 // Has reports whether the rows of the store file at rel (agent=…/machine=…/month=…/name.parquet,
 // with forward slashes) are in a file that replaced it. It is false for the last copy of rows,
-// also when the list names it: the new file can get lost before it is anywhere else.
+// also when the list names it: the new file can get lost before it is anywhere else. It is false
+// too when that cannot be found out.
 func (s *Superseded) Has(rel string) bool {
 	i := strings.LastIndexByte(rel, '/')
-	return i >= 0 && s.names(rel[:i])[rel[i+1:]]
+	return i >= 0 && s.look(rel[:i]).names[rel[i+1:]]
 }
 
-func (s *Superseded) names(dir string) map[string]bool {
-	if m, ok := s.cache[dir]; ok {
-		return m
+func (s *Superseded) look(dir string) replaced {
+	r, ok := s.cache[dir]
+	if !ok {
+		if r.names, r.err = s.names(dir); r.err != nil {
+			r.names = nil
+		}
+		s.cache[dir] = r
 	}
+	return r
+}
+
+func (s *Superseded) names(dir string) (map[string]bool, error) {
 	folder := filepath.Join(s.root, filepath.FromSlash(dir))
 	by, err := merges(folder)
-	if err != nil { // it may say that a file is the last copy
-		s.cache[dir] = map[string]bool{}
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	list := listed(folder)
+	list, err := listed(folder)
+	if err != nil {
+		return nil, err
+	}
 	inList := map[string]bool{}
 	for _, n := range list {
 		inList[n] = true
@@ -93,7 +122,11 @@ func (s *Superseded) names(dir string) map[string]bool {
 	var kept func(name string, depth int) bool
 	kept = func(name string, depth int) bool { // whether a file with the rows of this one exists
 		for _, n := range by[name] {
-			if _, err := os.Stat(filepath.Join(folder, n)); err == nil || s.also != nil && s.also(dir+"/"+n) {
+			here, e := exists(filepath.Join(folder, n))
+			if e != nil {
+				err = e
+			}
+			if here || s.also != nil && s.also(dir+"/"+n) {
 				return true
 			}
 			if depth < 1000 && kept(n, depth+1) {
@@ -109,18 +142,25 @@ func (s *Superseded) names(dir string) map[string]bool {
 			m[n] = true
 		}
 	}
-	s.cache[dir] = m
-	return m
+	return m, err
 }
 
 // Correct takes back the names of files that are the last copy of their rows from the list of a
-// folder, because other machines go by the list alone.
+// folder, because other machines go by the list alone. If it is not certain which these are, it
+// returns an error: a name that is taken back by mistake brings an old file back to them.
 func (s *Superseded) Correct(dir string) error {
 	folder := filepath.Join(s.root, filepath.FromSlash(dir))
-	list, m := listed(folder), s.names(dir)
+	r := s.look(dir)
+	if r.err != nil {
+		return r.err
+	}
+	list, err := listed(folder)
+	if err != nil {
+		return err
+	}
 	changed := false
 	for i, name := range list {
-		if !m[name] && !strings.HasPrefix(name, takenBack) {
+		if !r.names[name] && !strings.HasPrefix(name, takenBack) {
 			list[i], changed = takenBack+name, true
 		}
 	}
@@ -140,8 +180,8 @@ func (s *Superseded) Correct(dir string) error {
 func FinishMerges(dirs []string) error {
 	for _, d := range dirs {
 		there := func(name string) bool {
-			_, err := os.Stat(filepath.Join(d, name))
-			return err == nil
+			ok, _ := exists(filepath.Join(d, name))
+			return ok
 		}
 		all, err := merges(d)
 		if err != nil {

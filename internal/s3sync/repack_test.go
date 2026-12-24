@@ -205,3 +205,22 @@ func TestUnclearListBringsNothingBack(t *testing.T) {
 		t.Errorf("after the merge: %q", files(t, b))
 	}
 }
+
+// The same, when the older file is the only one left in the bucket.
+func TestUnclearListWithOneFile(t *testing.T) {
+	f, c := setup(t)
+	f.objects["p/"+dirA+"part-1.parquet"] = "with a secret"
+	f.objects["p/"+dirA+store.SupersededFile] = "part-1.parquet\ncompact-1.parquet\n"
+	b, fresh, owner := t.TempDir(), t.TempDir(), t.TempDir()
+	write(t, b, dirA+"compact-1.parquet", "redacted")
+	if st := pull(t, c, b, "b"); files(t, b) != dirA+"compact-1.parquet" || st.Unclear != 1 {
+		t.Errorf("have %q, %+v", files(t, b), st)
+	}
+	if st := pull(t, c, fresh, "c"); files(t, fresh) != "" || st.Unclear != 1 {
+		t.Errorf("a new machine has %q, %+v", files(t, fresh), st)
+	}
+	// Its owner lost the store. This may be the last copy, and it is purged and redacted again.
+	if st := pull(t, c, owner, "a"); files(t, owner) != dirA+"part-1.parquet" || st.Restored != 1 {
+		t.Errorf("the owner has %q, %+v", files(t, owner), st)
+	}
+}
