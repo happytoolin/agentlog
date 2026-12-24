@@ -113,7 +113,7 @@ they are, but in the archive this cannot be undone after `agentlog trash empty`.
   It becomes `[REMOVED:encrypted <length> <hash>]`. Readable summaries stay. A session cannot be resumed from the archive without
   it. Only the fields in which these agents keep it are touched, not a `signature` in the output of a tool.
 - `drop_request_logs`: Claude Code logs its API requests (`api-request*`, `call-started`, `data-flow-*`), which repeat the
-  conversation, along with system prompts and tool definitions. Their rows stay, with only the type, size and hash of the line.
+  conversation, along with system prompts and tool definitions. Their rows stay, with only the type of the line.
 - `webp_images`: PNG and JPEG images become WebP with quality 75 at their full size, in data URLs and in objects with one image
   and its media type. An image stays as it is if WebP is not smaller, if it is animated or rotated by its Exif data, or if it
   cannot be read. Each result is decoded again and compared with the original. Color profiles are not kept. The line gets

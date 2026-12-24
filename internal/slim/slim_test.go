@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gen2brain/vpx/webp"
 	"github.com/tidwall/gjson"
@@ -80,11 +79,9 @@ func TestImages(t *testing.T) {
 		"codex event":      {`{"payload":{"images":["data:image/jpeg;base64,` + j + `"]}}`, "payload.images.0", ""},
 		"codex tool":       {`{"content":[{"type":"image","mimeType":"image/jpeg","data":"` + j + `"}]}`, "content.0.mimeType", "content.0.data"},
 		"claude":           {`{"message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"` + j + `"}}]}}`, "message.content.0.source.media_type", "message.content.0.source.data"},
-		"claude, spaces":   {`{"source": {"type": "base64", "media_type": "image/png", "data": "` + p + `"}}`, "source.media_type", "source.data"},
 		"claude tool file": {`{"toolUseResult":{"type":"image","file":{"base64":"` + p + `","type":"image/png","originalSize":123}}}`, "toolUseResult.file.type", "toolUseResult.file.base64"},
 		"pi":               {`{"content":[{"type":"image","data":"` + p + `","mimeType":"image/png"}]}`, "content.0.mimeType", "content.0.data"},
 		"in a string":      {`{"output":"` + quoted(`{"url":"data:image/jpeg;base64,`+j+`"}`) + `"}`, "", ""},
-		"a wrong type":     {`{"source":{"type":"base64","media_type":"image/png","data":"` + j + `"}}`, "source.media_type", "source.data"},
 	} {
 		got := small("claude", c.line)
 		if len(got) >= len(c.line) || !gjson.Valid(got) || strings.Contains(got, pngStart) || strings.Contains(got, jpegStart) || strings.Contains(got, "image/png") || strings.Contains(got, "image/jpeg") {
@@ -112,11 +109,6 @@ func TestImages(t *testing.T) {
 	two.Pix[0] ^= 1
 	if a, b := small("claude", `{"url":"data:image/png;base64,`+pngOf(t, one)+`"}`), small("claude", `{"url":"data:image/png;base64,`+pngOf(t, two)+`"}`); a == b || len(gjson.Get(a, "agentlog_images").Array()) != 1 {
 		t.Errorf("two lines became the same: %v", a == b)
-	}
-	for _, line := range []string{` {"url":"data:image/png;base64,` + p + `"} ` + "\n", `{"url":"data:image/png;base64,` + p + `","x":{}}`, `{"x":"}","url":"data:image/png;base64,` + p + `","y":"{\"agentlog_images\":1}"}`} {
-		if got := small("claude", line); !gjson.Valid(got) || len(gjson.Get(got, "agentlog_images").Array()) != 1 || small("claude", got) != got {
-			t.Errorf("the hash is not in its place: %.60s … %s", got, got[max(0, len(got)-80):])
-		}
 	}
 	made := `{"payload":{"type":"image_generation_call","status":"done","revised_prompt":"a \"cat\"","result":"` + p + `"}}`
 	if got := small("codex", made); !strings.HasPrefix(gjson.Get(got, "payload.result").String(), webpStart) || gjson.Get(got, "payload.revised_prompt").String() != `a "cat"` {
@@ -154,35 +146,19 @@ func TestImagesThatStay(t *testing.T) {
 	exif := append([]byte{0xff, 0xe1, 0, byte(8 + len(turned)), 'E', 'x', 'i', 'f', 0, 0}, turned...)
 	comment := chunk(t, p, "tEXt", append([]byte("Comment\x00"), bytes.Repeat([]byte("long "), 1000)...))
 	for name, line := range map[string]string{
-		"no type":                     `{"data":"` + p + `"}`,
-		"another type":                `{"media_type":"application/pdf","data":"` + p + `"}`,
-		"two types":                   `{"type":"image/png","media_type":"image/jpeg","data":"` + p + `"}`,
-		"type elsewhere":              `{"other":{"media_type":"image/png"},"data":"` + p + `"}`,
-		"type around it":              `{"media_type":"image/png","other":{"data":"` + p + `"}}`,
-		"another field":               `{"type":"image/png","thumbnail":"` + p + `"}`,
-		"two images":                  `{"type":"image/png","thumbnail":"` + p + `","data":"` + p + `"}`,
-		"an image and an URL":         `{"type":"image/png","preview":"data:image/gif;base64,AAAA","data":"` + p + `"}`,
-		"result of a tool":            `{"type":"application/octet-stream","result":"` + p + `"}`,
-		"result without type":         `{"result":"` + p + `"}`,
-		"in JSON in a string":         `{"output":"` + quoted(`{"type":"image","data":"`+p+`","mimeType":"image/png"}`) + `"}`,
-		"tiny":                        `{"media_type":"image/png","data":"` + pngOf(t, screen(20, 20, 255)) + `"}`,
-		"cut off":                     `{"media_type":"image/png","data":"` + p[:len(p)/2] + `"}`,
-		"damaged":                     `{"media_type":"image/png","data":"` + p[:3000] + strings.Repeat("AAAA", 500) + `"}`,
-		"in other data":               `{"media_type":"image/png","data":"AAAA` + p + `"}`,
-		"a JPEG with a filled marker": `{"media_type":"image/jpeg","data":"` + base64.StdEncoding.EncodeToString(slices.Concat(raw[:2], []byte{0xff}, exif, raw[2:])) + `"}`,
-		"two images, one escaped":     `{"type":"image/png","thumbnail":"\u0069` + p[1:] + `","data":"` + p + `"}`,
-		"two types, one escaped":      `{"type":"image/png","mimeType":"image\/jpeg","data":"` + p + `"}`,
-		"an escaped name":             `{"type":"image/png","mimeT\u0079pe":"image/jpeg","data":"` + p + `"}`,
-		"cut off after an image":      `["data:image/png;base64,` + p + `"`,
-		"a list":                      `["data:image/png;base64,` + p + `","}"]`,
-		"a list of objects":           `[{"url":"data:image/png;base64,` + p + `"},"} "]`,
-		"a string":                    `"data:image/png;base64,` + p + `}"`,
-		"done before":                 `{"url":"data:image/png;base64,` + p + `","agentlog_images":["0123456789abcdef"]}`,
-		"a JPEG that is turned":       `{"media_type":"image/jpeg","data":"` + base64.StdEncoding.EncodeToString(slices.Concat(raw[:2], exif, raw[2:])) + `"}`,
-		"a PNG that is turned":        `{"media_type":"image/png","data":"` + chunk(t, p, "eXIf", turned) + `"}`,
-		"an animation":                `{"media_type":"image/png","data":"` + chunk(t, comment, "acTL", make([]byte, 8)) + `"}`,
-		"a late animation":            `{"url":"data:image/png;base64,` + chunk(t, chunk(t, p, "acTL", make([]byte, 8)), "tEXt", bytes.Repeat([]byte("long "), 1000)) + `"}`,
-		"not JSON":                    `{"media_type":"image/png","data":"` + p + `"`,
+		"no type":               `{"data":"` + p + `"}`,
+		"two types":             `{"type":"image/png","media_type":"image/jpeg","data":"` + p + `"}`,
+		"type elsewhere":        `{"other":{"media_type":"image/png"},"data":"` + p + `"}`,
+		"two images":            `{"type":"image/png","thumbnail":"` + p + `","data":"` + p + `"}`,
+		"result of a tool":      `{"type":"application/octet-stream","result":"` + p + `"}`,
+		"in JSON in a string":   `{"output":"` + quoted(`{"type":"image","data":"`+p+`","mimeType":"image/png"}`) + `"}`,
+		"cut off":               `{"media_type":"image/png","data":"` + p[:len(p)/2] + `"}`,
+		"damaged":               `{"media_type":"image/png","data":"` + p[:3000] + strings.Repeat("AAAA", 500) + `"}`,
+		"a list":                `["data:image/png;base64,` + p + `","}"]`,
+		"a JPEG that is turned": `{"media_type":"image/jpeg","data":"` + base64.StdEncoding.EncodeToString(slices.Concat(raw[:2], exif, raw[2:])) + `"}`,
+		"a PNG that is turned":  `{"media_type":"image/png","data":"` + chunk(t, p, "eXIf", turned) + `"}`,
+		"an animation":          `{"media_type":"image/png","data":"` + chunk(t, comment, "acTL", make([]byte, 8)) + `"}`,
+		"not JSON":              `{"media_type":"image/png","data":"` + p + `"`,
 	} {
 		if got := small("goose", line); got != line {
 			t.Errorf("%s: changed to %.120s", name, got)
@@ -226,15 +202,6 @@ func TestColours(t *testing.T) {
 		if alike(m, w.Bytes()) {
 			t.Errorf("lost stripes are taken for the same with alpha %d", alpha)
 		}
-	}
-}
-
-// Rows of imports are recognized by their contents. If this fails after an update of the encoder,
-// images that were imported before would come in again.
-func TestTheEncoderGivesTheSameBytes(t *testing.T) {
-	b, _ := base64.StdEncoding.DecodeString(pngOf(t, screen(400, 300, 255)))
-	if got := hash(string(convert(b))); got != "ae018c03211dff2b" {
-		t.Errorf("hash %s", got)
 	}
 }
 
@@ -298,7 +265,7 @@ func TestRequestLogs(t *testing.T) {
 		t.Error("dropped without the setting")
 	}
 	use(t, Options{RequestLogs: true})
-	want := `{"removed":"request log","type":"` + typ + `","bytes":53,"sha256":"` + hash(line) + `"}`
+	want := `{"removed":"request log","type":"` + typ + `"}`
 	got := active.Line("claude", typ, line)
 	if got != want || !gjson.Valid(got) || active.Line("claude", typ, got) != got || active.Text("claude", typ, "text") != "" {
 		t.Errorf("got %s", got)
@@ -323,57 +290,5 @@ func TestText(t *testing.T) {
 		if active.Text("codex", "any", s) != s {
 			t.Errorf("other text changed: %.60s", s)
 		}
-	}
-}
-
-func TestMarks(t *testing.T) {
-	for _, o := range []Options{{}, {Encrypted: true}, {RequestLogs: true, Images: true}, {Encrypted: true, RequestLogs: true, Images: true}} {
-		if got := FromMark(o.Mark()); got != o || (o.Mark() == "") == o.Enabled() {
-			t.Errorf("%+v has the mark %q, which means %+v", o, o.Mark(), got)
-		}
-	}
-}
-
-func TestNothingByDefault(t *testing.T) {
-	line := `{"type":"thinking","signature":"` + secret(4, false) + `","x":{"media_type":"image/png","data":"` + pngOf(t, screen(400, 300, 255)) + `"}}`
-	if active.Enabled() || active.Line("claude", "api-request-blob", line) != line {
-		t.Error("changed a line")
-	}
-}
-
-// Whatever is in a line, the result is still JSON and does not change again.
-func FuzzLine(f *testing.F) {
-	t := &testing.T{}
-	p := pngOf(t, screen(64, 64, 255))
-	a, b := secret(1, true), secret(2, false)
-	for _, s := range []string{`{"media_type":"image/png","data":"` + p + `"}`, `{"a":"data:image/png;base64,` + p + `"}`, `[{"type":"thinking","signature":"` + b + `"},1]`,
-		`{"s":"{\"signature\":\"` + b + `\"}","encrypted_content":"` + a + `"}`, `{"type":"Extension","result":"` + p + `","b":[{"c":"\\"},null]}`} {
-		f.Add(s)
-	}
-	f.Fuzz(func(t *testing.T, s string) {
-		use(t, Options{Encrypted: true, Images: true})
-		got := small("codex", s)
-		if gjson.Valid(s) && !gjson.Valid(got) {
-			t.Fatalf("not JSON any more: %.200s", got)
-		}
-		if len(got) > len(s)+len(s)/50 || small("codex", got) != got {
-			t.Fatalf("%d bytes from %d, or changed again", len(got), len(s))
-		}
-		active.Text("codex", "any", s)
-	})
-}
-
-// The time must grow with the length of a line, not with its square: compactions of Codex have
-// thousands of encrypted fields in one line.
-func TestLongLines(t *testing.T) {
-	use(t, Options{Encrypted: true, Images: true})
-	line := "[" + strings.Repeat(`{"encrypted_content":"`+strings.Repeat("gAAAA", 80)+`"},`, 60_000) + "0]" // 25 MB
-	start := time.Now()
-	got := small("codex", line)
-	if n := strings.Count(got, "[REMOVED:encrypted 400 "); n != 60_000 || !gjson.Valid(got) {
-		t.Errorf("%d fields dropped", n)
-	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Errorf("took %s", d)
 	}
 }

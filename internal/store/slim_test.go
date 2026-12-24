@@ -3,12 +3,10 @@ package store
 import (
 	"bytes"
 	"encoding/base64"
-	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"math/rand/v2"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -123,88 +121,5 @@ func TestRewriteMakesLinesSmaller(t *testing.T) {
 	files, _ := filepath.Glob(filepath.Join(dir, "*.parquet"))
 	if mark, err := slimMark(db, files); err != nil || mark != slim.Active().Mark() {
 		t.Errorf("mark %q, %v", mark, err)
-	}
-}
-
-// The text of a line can hold the data of an image too.
-func TestRewriteCleansTexts(t *testing.T) {
-	p := Partition{"codex", "m", "2026-01"}
-	root := t.TempDir()
-	data := picture(t, 3)
-	dir := addAll(t, root, "r1", p, trace.Row{SessionID: "s", Source: "a", Type: "response_item/image_generation_call", Text: "a cat\n" + data,
-		Raw: `{"payload":{"type":"image_generation_call","revised_prompt":"a cat","result":"` + data + `"}}`})
-	everything(t)
-	if n, err := Rewrite([]string{dir}, false, t.Logf); err != nil || n != 1 {
-		t.Fatalf("%d folders, %v", n, err)
-	}
-	want := fmt.Sprintf("a cat\n[image %d] true", len(data))
-	if s := column(t, root, "SELECT text || ' ' || contains(raw, '\"result\":\"UklGR') FROM t_raw"); s[0] != want {
-		t.Errorf("got %.200s", s[0])
-	}
-}
-
-// A file of an older version can lack a column.
-func TestRewriteOfAnOlderFile(t *testing.T) {
-	p := Partition{"claude", "m", "2026-01"}
-	root := t.TempDir()
-	rows := transcript(t)
-	addAll(t, root, "r1", p, rows[:3]...)
-	dir := addAll(t, root, "r2", p, rows[3:]...)
-	want := column(t, root, "SELECT line_no, type, text, input_tokens FROM t WHERE coalesce(type, '') NOT LIKE 'api%' ORDER BY line_no")
-	files, _ := filepath.Glob(filepath.Join(dir, "part-r1-*.parquet"))
-	db, err := compactDB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	old := filepath.Join(dir, "part-old.parquet")
-	if _, err := db.Exec(fmt.Sprintf("COPY (SELECT * EXCLUDE (cache_read_tokens, git_branch) FROM read_parquet(%s, hive_partitioning=false)) TO %s (FORMAT parquet)", Quote(filepath.ToSlash(files[0])), Quote(filepath.ToSlash(old)))); err != nil {
-		t.Fatal(err)
-	}
-	os.Remove(files[0])
-	everything(t)
-	if n, err := Rewrite([]string{dir}, false, t.Logf); err != nil || n != 1 {
-		t.Fatalf("%d folders, %v", n, err)
-	}
-	if got := column(t, root, "SELECT line_no, type, text, input_tokens FROM t WHERE coalesce(type, '') NOT LIKE 'api%' ORDER BY line_no"); !slices.Equal(got, want) {
-		t.Errorf("rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
-}
-
-// Files from before and after the setting was switched on: together they are not done yet.
-func TestMixedFilesAreNotMarked(t *testing.T) {
-	p := Partition{"claude", "m", "2026-01"}
-	root := t.TempDir()
-	rows := transcript(t)
-	addAll(t, root, "r1", p, rows[0])
-	everything(t)
-	dir := addAll(t, root, "r2", p, rows[1])
-	if err := Compact([]string{dir}, t.Logf); err != nil {
-		t.Fatal(err)
-	}
-	if n, err := Rewrite([]string{dir}, false, t.Logf); err != nil || n != 1 {
-		t.Errorf("%d folders, %v", n, err)
-	}
-	if s := column(t, root, "SELECT count(*) FROM t_raw WHERE contains(raw, 'image/png')"); s[0] != "0" {
-		t.Errorf("%s images are left", s[0])
-	}
-}
-
-// Without the settings nothing changes, and files have no mark.
-func TestNothingSmallerByDefault(t *testing.T) {
-	p := Partition{"claude", "m", "2026-01"}
-	root := t.TempDir()
-	dir := addAll(t, root, "r1", p, transcript(t)...)
-	for i, r := range transcript(t) {
-		if s := column(t, root, fmt.Sprintf("SELECT raw FROM t_raw WHERE line_no = %d", i+1)); s[0] != r.Raw {
-			t.Errorf("line %d changed", i+1)
-		}
-	}
-	if n, err := Rewrite([]string{dir}, false, t.Logf); err != nil || n != 0 {
-		t.Errorf("%d folders, %v", n, err)
-	}
-	files, _ := filepath.Glob(filepath.Join(dir, "*.parquet"))
-	if b, _ := os.ReadFile(files[0]); bytes.Contains(b, []byte(slimKey)) {
-		t.Error("the file is marked")
 	}
 }

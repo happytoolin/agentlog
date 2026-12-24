@@ -53,8 +53,9 @@ func imageData(s string) iter.Seq2[int, int] {
 				return
 			}
 			to := from + len(start)
-			if from > 0 && base64Char[s[from-1]] {
-				i = to // in the middle of other data
+			// Not in the middle of other data. The next byte of a JPEG file is a marker, from 0xc0 on.
+			if from > 0 && base64Char[s[from-1]] || start == jpegStart && !strings.ContainsRune("wxyz0123456789+/", rune(s[min(to, len(s)-1)])) {
+				i = to
 				continue
 			}
 			for to < len(s) && base64Char[s[to]] {
@@ -315,8 +316,7 @@ func moves(b []byte) bool {
 	}
 	// Decoders read JPEG files whose segments are not quite in order, so look for the data itself.
 	const exif = "Exif\x00\x00"
-	head := b[:min(len(b), 1<<18)]
-	for {
+	for head := b; ; {
 		i := bytes.Index(head, []byte(exif))
 		if i < 0 {
 			return false

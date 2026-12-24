@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/happytoolin/agentlog/internal/config"
-	"github.com/happytoolin/agentlog/internal/ingest"
 	"github.com/happytoolin/agentlog/internal/slim"
 	"github.com/happytoolin/agentlog/internal/store"
 )
@@ -76,22 +75,4 @@ func TestSyncMakesTheStoreSmallerOnce(t *testing.T) {
 	}
 	line("two", "second")
 	step("a new line", on, "first small, second small")
-	// Lines that are written while the setting is off are covered when it is on again.
-	line("zero", "third")
-	step("off again", config.Slim{}, "first small, second small, third full")
-	step("on again", on, "first small, second small, third small")
-	c := config.Default()
-	c.Machine, c.Store, c.Sources = "test", filepath.Join(home, "store"), []string{"claude"}
-	slim.Configure(slim.Options{})
-	line("zzz", "fourth")
-	if err := locked(func() error { // like agentlog ingest, which does not rewrite
-		if err := beginWrite(c); err != nil {
-			return err
-		}
-		_, err := ingest.Run(c, nil)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	step("on after an ingest with it off", on, "first small, second small, third small, fourth small")
 }

@@ -93,15 +93,12 @@ func (o Options) Dropped(agent, typ string) bool {
 	return o.RequestLogs && agent == "claude" && slices.Contains(requestLogs, typ)
 }
 
-const removedLine = `{"removed":"request log",`
+const removedLine = `{"removed":"request log","type":`
 
 // Line returns the smaller form of a raw line.
 func (o Options) Line(agent, typ, raw string) string {
 	if o.Dropped(agent, typ) {
-		if strings.HasPrefix(raw, removedLine) {
-			return raw
-		}
-		return fmt.Sprintf(removedLine+`"type":%q,"bytes":%d,"sha256":"%s"}`, typ, len(raw), hash(raw))
+		return fmt.Sprintf(removedLine+"%q}", typ)
 	}
 	sealed, images := o.Encrypted && hasSealed(raw), o.Images && hasImage(raw) && canList(raw)
 	if !sealed && !images || !gjson.Valid(raw) {
@@ -136,7 +133,7 @@ const imagesField = `"agentlog_images":`
 // lines of transcripts are, and does not have them yet.
 func canList(raw string) bool {
 	s := strings.TrimSpace(raw)
-	return strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") && !strings.Contains(s, `,`+imagesField)
+	return strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") && !gjson.Get(s, "agentlog_images").Exists()
 }
 
 // Text returns the smaller form of the text of a line. The image is in the line itself, and its
@@ -219,7 +216,7 @@ func (e *edits) sealed(s, agent string, fields []field) {
 		ok := false
 		switch f.name {
 		case "encrypted_content": // Codex
-			ok = token.MatchString(v)
+			ok = random(v) && token.MatchString(v)
 		case "signature": // Claude Code, and agents that use its format
 			ok = typ == "thinking" && random(v) && blob.MatchString(v)
 		case "data":
