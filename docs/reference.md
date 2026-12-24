@@ -94,10 +94,13 @@ with an error; it never falls back to another one.
   `agentlog compact` merges them.
 - `push` uploads this machine's folders. It removes a remote file only when compaction or redaction replaced it (listed in
   the folder's `.superseded` file) and the file with its rows still exists. It moves the old file to `.trash/<date>/` in the
-  bucket first. A file that is only missing
-  locally is kept, and `pull` restores it while the original archive identity remains available, then redacts and purges it again. `agentlog trash` lists the trash; `agentlog trash empty` deletes it.
+  bucket first. A file that is only missing locally is kept, and `pull` restores it while the original archive identity remains
+  available, then redacts and purges it again. A file that has another size than its copy in the bucket is damaged on one side:
+  `push` reports it and overwrites nothing. `agentlog trash` lists the trash; `agentlog trash empty` deletes it.
 - `pull` downloads the folders of the other machines. `push` uploads each folder's `.superseded` file after the new files, and
-  `pull` ignores the files it names, so pulling while another machine replaces files does not leave both copies.
+  `pull` ignores the files it names. It removes a local copy only when that list names it and the new file is here, so emptying or
+  changing the bucket never removes what you have.
+- `sync` stores new lines first, then uploads them, and merges finished months last. A step that fails does not stop the others.
 
 Each machine writes only its own `machine=<name>` folders, so machines never conflict.
 
