@@ -428,7 +428,7 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 			fmt.Printf("%s pull: %d files downloaded (%.1f MiB), %d removed\n", stamp(), st.Downloaded, float64(st.Bytes)/(1<<20), st.Deleted)
 		}
 		if st.Unclear > 0 {
-			fmt.Printf("%s pull: %d folders left as they are, because another machine has not finished replacing files in them\n", stamp(), st.Unclear)
+			fmt.Printf("%s pull: %d folders left as they are, because replacing files in them was not finished\n", stamp(), st.Unclear)
 		}
 		if st.Restored > 0 {
 			if err := finishRestore(c, quiet); err != nil {
