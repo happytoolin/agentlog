@@ -82,6 +82,8 @@ func syncDeletions(ctx context.Context, c *config.Config) error {
 	return nil
 }
 
+func purgeMarker() string { return filepath.Join(config.StateDir(), "purge.done") }
+
 // doPurge removes the rows of sessions whose restore time is over from this machine's
 // store files. It scans the store only when the set of such sessions changed: ingest
 // stores no new rows for them.
@@ -94,7 +96,7 @@ func doPurge(c *config.Config) error {
 	if len(due) == 0 {
 		return nil
 	}
-	marker := filepath.Join(config.StateDir(), "purge.done")
+	marker := purgeMarker()
 	if b, err := os.ReadFile(marker); err == nil && strings.TrimSpace(string(b)) == due.Fingerprint() {
 		return nil
 	}

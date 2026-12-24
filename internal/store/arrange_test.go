@@ -106,7 +106,7 @@ func TestRepackPutsRepeatsTogether(t *testing.T) {
 		t.Errorf("repacked a second time: %d bytes, %v", b, err)
 	}
 	sup, err := os.ReadFile(filepath.Join(dir, SupersededFile))
-	if err != nil || strings.Count(string(sup), "\n") != 2 {
+	if err != nil || strings.Count(string(sup), "\n") != 1 {
 		t.Errorf("superseded files: %q, %v", sup, err)
 	}
 }

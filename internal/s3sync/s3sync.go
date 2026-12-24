@@ -43,6 +43,9 @@ type Client struct {
 	s3     *s3.Client
 	bucket string
 	prefix string
+	// BeforeRestore, if set, runs before Pull brings back files of this machine. These can be
+	// older than the last redaction or purge.
+	BeforeRestore func() error
 }
 
 func New(ctx context.Context, c *config.Config) (*Client, error) {
@@ -129,53 +132,63 @@ func (c *Client) list(ctx context.Context) (map[string]Object, map[string]int64,
 // live returns the files without those that a newer file has replaced, by the bucket's
 // .superseded lists. Only folders with more than one file can hold any.
 func (c *Client) live(ctx context.Context, files map[string]Object, lists map[string]int64) (map[string]Object, error) {
-	count := map[string]int{}
-	for k := range files {
-		count[path.Dir(k)]++
-	}
-	var dirs []string
-	for d, n := range count {
-		if _, ok := lists[d]; ok && n > 1 {
-			dirs = append(dirs, d)
-		}
-	}
 	read := map[string][]byte{}
-	var mu sync.Mutex
-	if err := parallel(ctx, dirs, 8, func(d string) error {
-		b, err := c.readList(ctx, d)
-		mu.Lock()
-		defer mu.Unlock()
-		read[d] = b
-		return err
-	}); err != nil {
-		return nil, err
-	}
-	listed := false
-	for d, b := range read {
-		for n := range store.Replaced(b, func(string) bool { return true }) {
-			_, ok := files[d+"/"+n]
-			listed = listed || ok
+	for range 5 {
+		folder := map[string][]string{}
+		for k := range files {
+			folder[path.Dir(k)] = append(folder[path.Dir(k)], k)
+		}
+		var dirs []string // whose list is new, or has grown since it was read
+		for d, ks := range folder {
+			if size, ok := lists[d]; ok && len(ks) > 1 && (read[d] == nil || int64(len(read[d])) != size) {
+				dirs = append(dirs, d)
+			}
+		}
+		var mu sync.Mutex
+		if err := parallel(ctx, dirs, 8, func(d string) error {
+			b, err := c.readList(ctx, d)
+			mu.Lock()
+			defer mu.Unlock()
+			read[d] = append([]byte{}, b...)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		var old []string
+		named := false // whether a list has files of this listing
+		for d, b := range read {
+			names := map[string]bool{}
+			for _, n := range strings.Fields(string(b)) {
+				names[d+"/"+n] = true
+			}
+			var in []string
+			for _, k := range folder[d] {
+				if names[k] {
+					in = append(in, k)
+				}
+			}
+			// Older versions wrote the list before the new file, which may never have come. A
+			// merge takes all files of its folder, so then no other file is there.
+			named = named || len(in) > 0
+			if len(in) < len(folder[d]) {
+				old = append(old, in...)
+			}
+		}
+		if len(dirs) == 0 || !named {
+			for _, k := range old {
+				delete(files, k)
+			}
+			return files, nil
+		}
+		// A list is uploaded after the files that replace its entries, so a listing made after
+		// reading it has them; the first listing may not. If a list has changed by then, there
+		// was another merge, and its files are in this listing too: read that list again.
+		var err error
+		if files, lists, err = c.list(ctx); err != nil {
+			return nil, err
 		}
 	}
-	if !listed {
-		return files, nil
-	}
-	// A list is uploaded after the files that replace its entries, so a listing made
-	// after reading it has them; the first listing may not.
-	files, _, err := c.list(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var old []string
-	for d, b := range read {
-		for n := range store.Replaced(b, func(n string) bool { _, ok := files[d+"/"+n]; return ok }) {
-			old = append(old, d+"/"+n)
-		}
-	}
-	for _, k := range old {
-		delete(files, k)
-	}
-	return files, nil
+	return nil, errors.New("another machine keeps replacing files in the bucket. Retry sync")
 }
 
 func (c *Client) readList(ctx context.Context, dir string) ([]byte, error) {
@@ -242,6 +255,7 @@ func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) 
 	if err != nil {
 		return Stats{}, err
 	}
+	sup := store.NewSuperseded(root, func(k string) bool { _, ok := remote[k]; return ok })
 	var st Stats
 	var todo []string
 	left := map[string]int{} // uploads left per folder
@@ -251,6 +265,11 @@ func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) 
 		if r, ok := remote[k]; !ok || r.Size != size {
 			todo = append(todo, k)
 			left[path.Dir(k)]++
+		}
+	}
+	for d := range dirs {
+		if err := sup.Correct(d); err != nil {
+			return st, err
 		}
 	}
 	// Folder by folder, so that each .superseded list follows its new files closely.
@@ -302,7 +321,6 @@ func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) 
 	}
 	// Remote files of this machine that compaction merged into another file. Files that are
 	// only missing locally (a lost, moved or unmounted store) are kept: pull restores them.
-	sup := store.NewSuperseded(root)
 	trash := c.prefix + ".trash/" + time.Now().UTC().Format("2006-01-02") + "/"
 	for k := range remote {
 		if _, ok := local[k]; ok || !store.IsOwn(machineOf(k), machine) || !sup.Has(k) {
@@ -370,7 +388,7 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 	if err != nil {
 		return Stats{}, err
 	}
-	sup := store.NewSuperseded(root)
+	sup := store.NewSuperseded(root, func(k string) bool { _, ok := remote[k]; return ok })
 	var st Stats
 	var todo []string
 	for k, r := range remote {
@@ -385,6 +403,11 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 		}
 		if size, ok := local[k]; !ok || size != r.Size {
 			todo = append(todo, k)
+		}
+	}
+	if st.Restored > 0 && c.BeforeRestore != nil {
+		if err := c.BeforeRestore(); err != nil {
+			return Stats{}, err
 		}
 	}
 	err = parallel(ctx, todo, 8, func(k string) error {

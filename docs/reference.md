@@ -87,14 +87,14 @@ with an error; it never falls back to another one.
   folders, so run it on each machine. The next `push` uploads the new files and moves the old ones to `.trash/` in the bucket, which
   takes more space there until you run `agentlog trash empty`. It needs free disk space for a second copy of the largest month or two.
 - A merge drops a row only if the same session has the same source line twice. It stops, and leaves the files as they are, when
-  a newer version of agentlog wrote them with columns that it does not know.
+  a newer version of agentlog wrote them with columns that it does not know. The folder's `.merges` file, which stays on this
+  machine, says which files each new one is made of. With it, the next run finishes a merge that was interrupted.
 - `push` uploads this machine's folders. It removes a remote file only when compaction or redaction replaced it (listed in
-  the folder's `.superseded` file, before the name of the new file) and the new file is there. It moves the old file to
-  `.trash/<date>/` in the bucket first. A file that is only missing
-  locally is kept, and `pull` restores it while the original archive identity remains available. `agentlog trash` lists the trash; `agentlog trash empty` deletes it.
+  the folder's `.superseded` file) and the file with its rows still exists. It moves the old file to `.trash/<date>/` in the
+  bucket first. A file that is only missing
+  locally is kept, and `pull` restores it while the original archive identity remains available, then redacts and purges it again. `agentlog trash` lists the trash; `agentlog trash empty` deletes it.
 - `pull` downloads the folders of the other machines. `push` uploads each folder's `.superseded` file after the new files, and
-  `pull` ignores the files it names once the new file is in the bucket, so pulling while another machine replaces files does not
-  leave both copies, or none.
+  `pull` ignores the files it names, so pulling while another machine replaces files does not leave both copies.
 
 Each machine writes only its own `machine=<name>` folders, so machines never conflict.
 
