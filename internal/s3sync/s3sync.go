@@ -130,14 +130,15 @@ func (c *Client) list(ctx context.Context) (map[string]Object, map[string]int64,
 }
 
 // live returns the files without those that a newer file has replaced, by the bucket's
-// .superseded lists. Only folders with more than one file can hold any.
+// .superseded lists. It reads the lists of folders with more than one file, or with one that
+// this machine does not have.
 //
 // A merge takes all files of its folder, so a list that names every file there is belongs to a
 // merge whose new file is missing: versions up to 0.0.3 wrote the list first. Some of the files
 // may have been replaced before that, and by the list alone nobody can tell which. live leaves
-// these files out too, and returns their folders: what is there locally must stay as it is until
-// the owner has merged again.
-func (c *Client) live(ctx context.Context, files map[string]Object, lists map[string]int64) (map[string]Object, map[string]bool, error) {
+// these files out too, and returns them apart: on other machines, what is there locally must stay
+// as it is until the owner has merged again.
+func (c *Client) live(ctx context.Context, files map[string]Object, lists map[string]int64, have func(Object) bool) (rest, unclear map[string]Object, err error) {
 	read := map[string][]byte{}
 	for range 5 {
 		folder := map[string][]string{}
@@ -146,7 +147,7 @@ func (c *Client) live(ctx context.Context, files map[string]Object, lists map[st
 		}
 		var dirs []string // whose list is new, or has grown since it was read
 		for d, ks := range folder {
-			if size, ok := lists[d]; ok && len(ks) > 1 && (read[d] == nil || int64(len(read[d])) != size) {
+			if size, ok := lists[d]; ok && (len(ks) > 1 || !have(files[ks[0]])) && (read[d] == nil || int64(len(read[d])) != size) {
 				dirs = append(dirs, d)
 			}
 		}
@@ -161,7 +162,7 @@ func (c *Client) live(ctx context.Context, files map[string]Object, lists map[st
 			return nil, nil, err
 		}
 		var old []string
-		unclear := map[string]bool{}
+		unclear := map[string]Object{}
 		named := false // whether a list has files of this listing
 		for d, b := range read {
 			names := map[string]bool{}
@@ -177,7 +178,9 @@ func (c *Client) live(ctx context.Context, files map[string]Object, lists map[st
 			named = named || len(in) > 0
 			old = append(old, in...)
 			if len(in) > 0 && len(in) == len(folder[d]) {
-				unclear[d] = true
+				for _, k := range in {
+					unclear[k] = files[k]
+				}
 			}
 		}
 		if len(dirs) == 0 || !named {
@@ -247,8 +250,8 @@ func machineOf(key string) string {
 	return strings.TrimPrefix(parts[1], "machine=")
 }
 
-// Stats counts what a sync did.
-type Stats struct{ Uploaded, Downloaded, Deleted, Restored, Bytes int64 }
+// Stats counts what a sync did. Unclear are folders that pull left alone, see live.
+type Stats struct{ Uploaded, Downloaded, Deleted, Restored, Bytes, Unclear int64 }
 
 // Push uploads this machine's files that are missing or differ on the bucket, and moves
 // this machine's remote files that compaction or redaction replaced to the trash.
@@ -387,16 +390,32 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 	if err != nil {
 		return Stats{}, err
 	}
-	remote, unclear, err := c.live(ctx, remote, lists)
+	all, err := localFiles(root, func(string) bool { return true })
 	if err != nil {
 		return Stats{}, err
 	}
-	local, err := localFiles(root, func(m string) bool { return !store.IsOwn(m, machine) })
+	remote, unclear, err := c.live(ctx, remote, lists, func(o Object) bool { size, ok := all[o.Key]; return ok && size == o.Size })
 	if err != nil {
 		return Stats{}, err
+	}
+	local := map[string]int64{} // files of other machines
+	unclearDirs := map[string]bool{}
+	for k, size := range all {
+		if !store.IsOwn(machineOf(k), machine) {
+			local[k] = size
+		}
+	}
+	// This machine's own files are better restored twice than not at all: the rows are merged,
+	// purged and redacted again afterwards.
+	for k, o := range unclear {
+		if store.IsOwn(machineOf(k), machine) {
+			remote[k] = o
+		} else {
+			unclearDirs[path.Dir(k)] = true
+		}
 	}
 	sup := store.NewSuperseded(root, func(k string) bool { _, ok := remote[k]; return ok })
-	var st Stats
+	st := Stats{Unclear: int64(len(unclearDirs))}
 	var todo []string
 	for k, r := range remote {
 		if store.IsOwn(machineOf(k), machine) {
@@ -462,7 +481,7 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 		return st, err
 	}
 	for k := range local {
-		if _, ok := remote[k]; !ok && !unclear[path.Dir(k)] {
+		if _, ok := remote[k]; !ok && !unclearDirs[path.Dir(k)] {
 			if err := archive.Remove(filepath.FromSlash(k)); err != nil {
 				return st, err
 			}
