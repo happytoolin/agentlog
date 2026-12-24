@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"regexp/syntax"
 	"strings"
+	"unicode/utf8"
 )
 
 // words finds where the hints of the rules are in a text, in one pass over it and without
@@ -137,6 +138,9 @@ func longest(re *syntax.Regexp) int {
 // matches finds the matches of c in s. at are the places of its hints: a match contains
 // one, so only the text around them is searched if the length of a match has a limit.
 func (c *compiled) matches(s string, at []int) [][]int {
+	if c.at != nil {
+		return c.matchesFrom(s, at)
+	}
 	if c.reach == 0 {
 		return c.re().FindAllStringSubmatchIndex(s, -1)
 	}
@@ -162,6 +166,61 @@ func (c *compiled) matches(s string, at []int) [][]int {
 		done = to
 	}
 	return out
+}
+
+// matchesFrom finds the same matches as the whole pattern does, by trying the anchored one
+// at the places where a match can start.
+func (c *compiled) matchesFrom(s string, at []int) [][]int {
+	var out [][]int
+	done := 0 // the end of the last match
+	for _, end := range at {
+		for _, n := range c.From {
+			from := end - n
+			if from < done {
+				continue
+			}
+			before := from
+			if c.Word {
+				if before = wordBefore(s, from); before < 0 || before < done {
+					continue
+				}
+			}
+			m := c.at.FindStringSubmatchIndex(s[from:])
+			if m == nil {
+				continue
+			}
+			for i := range m {
+				if m[i] >= 0 {
+					m[i] += from
+				}
+			}
+			if c.Word { // group 1 is what stands before the word, like in the whole pattern
+				m = append([]int{before, m[1], before, from}, m[2:]...)
+			}
+			out = append(out, m)
+			done = m[1]
+			break
+		}
+	}
+	return out
+}
+
+// wordBefore returns where the match of wordStart that ends at i starts, or -1.
+func wordBefore(s string, i int) int {
+	if i == 0 {
+		return 0
+	}
+	switch b := s[i-1]; {
+	case b >= utf8.RuneSelf:
+		_, n := utf8.DecodeLastRuneInString(s[:i])
+		return i - n
+	case b == '_' || b == '-' || '0' <= b && b <= '9' || 'A' <= b && b <= 'Z' || 'a' <= b && b <= 'z':
+		if i > 1 && s[i-2] == '\\' && strings.IndexByte("nrtbf", b) >= 0 {
+			return i - 2
+		}
+		return -1
+	}
+	return i - 1
 }
 
 // eachString calls fn with every string of a valid JSON text, decoded, and puts the
