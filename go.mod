@@ -9,11 +9,13 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.2
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.2
 	github.com/duckdb/duckdb-go/v2 v2.20001.0
+	github.com/gen2brain/vpx v0.4.1
 	github.com/klauspost/compress v1.21.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/tidwall/gjson v1.21.3
 	github.com/tidwall/sjson v1.2.12
 	github.com/zalando/go-keyring v0.2.9
+	golang.org/x/image v0.49.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
 	modernc.org/sqlite v1.64.0

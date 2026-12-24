@@ -13,6 +13,7 @@ import (
 	"github.com/happytoolin/agentlog/internal/config"
 	"github.com/happytoolin/agentlog/internal/redact"
 	"github.com/happytoolin/agentlog/internal/s3sync"
+	"github.com/happytoolin/agentlog/internal/slim"
 	"github.com/happytoolin/agentlog/internal/store"
 )
 
@@ -22,11 +23,40 @@ const rewriteVersion = "3" // 3: other forms of the letters s and k in the names
 
 func redactMarker() string { return filepath.Join(config.StateDir(), "redact.done") }
 
+// rewriteMark says what a rewrite does to stored lines now.
+func rewriteMark() string {
+	m := rewriteVersion + ":" + redact.Fingerprint()
+	if s := slim.Active().Mark(); s != "" {
+		m += ":" + s
+	}
+	return m
+}
+
+// newLines runs before lines are written. If the last rewrite made lines smaller by other settings,
+// its mark must not stay: these lines are not covered by it if the settings change back.
+func newLines() error {
+	b, err := os.ReadFile(redactMarker())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	was := ""
+	if parts := strings.SplitN(strings.TrimSpace(string(b)), ":", 3); len(parts) == 3 {
+		was = parts[2]
+	}
+	if was == slim.Active().Mark() {
+		return nil
+	}
+	return os.Remove(redactMarker())
+}
+
 // doRedact rewrites this machine's partitions that hold secrets by the current rules (or
 // old large row groups). Sync calls it with force unset: it then runs only when the rules
 // changed since the last rewrite. It reports how many partitions were rewritten.
 func doRedact(c *config.Config, force, filters, quiet bool) (int, error) {
-	want := rewriteVersion + ":" + redact.Fingerprint()
+	want := rewriteMark()
 	if !force {
 		if b, err := os.ReadFile(redactMarker()); err == nil && strings.TrimSpace(string(b)) == want {
 			return 0, nil

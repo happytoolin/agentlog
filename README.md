@@ -408,6 +408,20 @@ echo "ask Jane Miller to review it" | agentlog redact --try   # ask [REDACTED:pe
 - Filters run on new lines. `agentlog redact --filters` runs them on everything this machine already stored, which cannot be undone. The
   model does about 130 KB/s on an 18-core MacBook, or two hours per GB.
 
+## A smaller store
+
+Screenshots and encrypted reasoning take most of the space in a store. Three settings give up what you may not need; all are off
+unless you add them:
+
+```toml
+[slim]
+drop_encrypted = true      # reasoning that only the provider can read
+drop_request_logs = true   # Claude Code's logs of its own API requests
+webp_images = true         # PNG and JPEG images as WebP, at full size
+```
+
+They apply to new lines, and once to what is stored already. See [the reference](docs/reference.md#a-smaller-store) for what you lose.
+
 ## Archive health
 
 Open **Privacy & sync** in the browser to check the last ingest, index, cloud and mirror stages separately.

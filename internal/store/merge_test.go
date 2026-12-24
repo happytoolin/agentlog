@@ -149,7 +149,7 @@ func TestArrangeTouchesOnlyItsOwnFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	writeArranged(db, "SELECT 1", "", filepath.Join(base, "out"), false) // fails after the cleanup
+	writeArranged(db, "SELECT 1", "", filepath.Join(base, "out"), false, "", nil) // fails after the cleanup
 	if _, err := os.Stat(other); err != nil {
 		t.Errorf("the folder of another profile: %v", err)
 	}

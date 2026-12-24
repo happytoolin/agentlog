@@ -54,8 +54,9 @@ const (
 // DuckDB cannot sort rows this large within the memory limit, so it goes in steps: write the
 // rows as they come, find the order, write sorted chunks, and join these. When file is set,
 // it is a Parquet file that already holds the rows of body, which saves the first step. Without
-// move, the rows keep the order of body.
-func writeArranged(db *sql.DB, body, file, out string, move bool) error {
+// move, the rows keep the order of body. mark and forms are what slimMark and
+// SlimMarks say about the rows.
+func writeArranged(db *sql.DB, body, file, out string, move bool, mark string, forms []string) error {
 	if TempDir != "" {
 		if err := os.MkdirAll(TempDir, 0o700); err != nil {
 			return err
@@ -102,7 +103,7 @@ func writeArranged(db *sql.DB, body, file, out string, move bool) error {
 			return err
 		}
 	}
-	err = write("SELECT "+columnNames()+" FROM read_parquet(["+quotedList(files)+"], hive_partitioning=false)", out, compactOptions)
+	err = write("SELECT "+columnNames()+" FROM read_parquet(["+quotedList(files)+"], hive_partitioning=false)", out, compactOptions+metadata(true, mark, forms...))
 	if _, e := db.Exec(fmt.Sprintf("SET threads=%d", CompactLimits.Threads)); err == nil {
 		err = e
 	}
