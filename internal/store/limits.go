@@ -18,6 +18,7 @@ var TempDir string
 // each reading thread holds a whole row group.
 var (
 	QueryLimits   = DuckLimits{Memory: "2GB", Threads: 2}
+	WideLimits    = DuckLimits{Memory: "2GB", Threads: max(2, min(8, runtime.NumCPU()/2))} // for queries that do not read raw
 	WriterLimits  = DuckLimits{Memory: "1GB", Threads: 4}
 	CompactLimits = DuckLimits{Memory: "2GB", Threads: 1}
 	IndexLimits   = DuckLimits{Memory: "2GB", Threads: 1}

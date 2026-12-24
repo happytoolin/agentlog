@@ -306,6 +306,48 @@ func Rewrite(dirs []string, filters bool, logf func(string, ...any)) (int, error
 	return n, nil
 }
 
+// Repack rewrites each listed partition folder with a file that was not arranged when it was
+// written, so that it takes less space. It reports the size of these folders before and after.
+func Repack(dirs []string, logf func(string, ...any)) (before, after int64, err error) {
+	db, err := compactDB()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer db.Close()
+	for _, d := range dirs {
+		parts, _ := filepath.Glob(filepath.Join(d, "*.parquet"))
+		if len(parts) == 0 {
+			continue
+		}
+		var arranged int
+		if err := db.QueryRow("SELECT count(DISTINCT file_name) FROM parquet_kv_metadata(["+quotedList(parts)+"]) WHERE decode(key) = ? AND decode(value) = ?",
+			layoutKey, layoutVersion).Scan(&arranged); err != nil {
+			return before, after, fmt.Errorf("repack %s: %w", d, err)
+		}
+		if arranged == len(parts) {
+			continue
+		}
+		was := sizeOf(parts)
+		if _, err := mergeDir(db, d, parts, keepText, nil); err != nil {
+			return before, after, err
+		}
+		parts, _ = filepath.Glob(filepath.Join(d, "*.parquet"))
+		is := sizeOf(parts)
+		before, after = before+was, after+is
+		logf("repack: %s %.1f MiB -> %.1f MiB", d, float64(was)/(1<<20), float64(is)/(1<<20))
+	}
+	return before, after, nil
+}
+
+func sizeOf(files []string) (n int64) {
+	for _, f := range files {
+		if fi, err := os.Stat(f); err == nil {
+			n += fi.Size()
+		}
+	}
+	return n
+}
+
 // Purge removes the rows of the due sessions from the listed partition folders. Folders
 // without such rows are left alone. It reports how many folders were rewritten.
 func Purge(dirs []string, due deletions.Set, logf func(string, ...any)) (int, error) {
@@ -386,11 +428,11 @@ func eachSecret(db *sql.DB, list string, fn func([]string)) error {
 	return rows.Err()
 }
 
-// redactFn makes redact.String a function of DuckDB, so stored rows are rewritten exactly
-// like new rows are written.
-type redactFn struct{ fn func(string) (string, error) }
+// textFn makes a Go function of a text a function of DuckDB. With redact.String, stored rows
+// are rewritten exactly like new rows are written.
+type textFn struct{ fn func(string) (string, error) }
 
-func (redactFn) Config() duckdb.ScalarFuncConfig {
+func (textFn) Config() duckdb.ScalarFuncConfig {
 	t, err := duckdb.NewTypeInfo(duckdb.TYPE_VARCHAR)
 	if err != nil {
 		panic(err)
@@ -398,9 +440,13 @@ func (redactFn) Config() duckdb.ScalarFuncConfig {
 	return duckdb.ScalarFuncConfig{InputTypeInfos: []duckdb.TypeInfo{t}, ResultTypeInfo: t}
 }
 
-func (f redactFn) Executor() duckdb.ScalarFuncExecutor {
+func (f textFn) Executor() duckdb.ScalarFuncExecutor {
 	return duckdb.ScalarFuncExecutor{RowExecutor: func(v []driver.Value) (any, error) { return f.fn(v[0].(string)) }}
 }
+
+// compactOptions are ParquetOptions for merged files. Their rows are arranged (see arrange.go),
+// which puts large rows together, so a row group also ends at a size.
+const compactOptions = ParquetOptions + ", ROW_GROUP_SIZE_BYTES '128MB', KV_METADATA {" + layoutKey + ": '" + layoutVersion + "'}"
 
 // maxRowGroup is the largest row group Rewrite leaves alone. DuckDB treats ROW_GROUP_SIZE
 // in ParquetOptions (10000) as a minimum and writes 10240 to about 12000 rows; files from
@@ -422,8 +468,9 @@ func compactDB() (*sql.DB, error) {
 	conn, err := db.Conn(context.Background())
 	if err == nil {
 		err = errors.Join(
-			duckdb.RegisterScalarUDF(conn, string(byRules), redactFn{func(s string) (string, error) { return redact.String(s), nil }}),
-			duckdb.RegisterScalarUDF(conn, string(byFilters), redactFn{redact.Full}))
+			duckdb.RegisterScalarUDF(conn, string(byRules), textFn{func(s string) (string, error) { return redact.String(s), nil }}),
+			duckdb.RegisterScalarUDF(conn, string(byFilters), textFn{redact.Full}),
+			duckdb.RegisterScalarUDF(conn, "long_strings", textFn{listStrings}))
 		conn.Close()
 	}
 	if err != nil {
@@ -493,7 +540,12 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, purge []stri
 	now := time.Now().UTC()
 	out := filepath.Join(d, fmt.Sprintf("compact-%s-%06d.parquet", now.Format("20060102T150405"), now.Nanosecond()/1000))
 	tmp := out + ".tmp"
-	if _, err := db.Exec(fmt.Sprintf("COPY (%s) TO %s (%s)", body, Quote(tmp), ParquetOptions)); err != nil {
+	same := "" // the file that already holds exactly the rows of body
+	if len(parts) == 1 && dups == 0 && how == keepText && len(purge) == 0 {
+		same = parts[0]
+	}
+	agent := strings.TrimPrefix(filepath.Base(filepath.Dir(filepath.Dir(d))), "agent=")
+	if err := writeArranged(db, body, same, tmp, !slices.Contains(inFileOrder, agent)); err != nil {
 		os.Remove(tmp)
 		return 0, fmt.Errorf("compact %s: %w", d, err)
 	}

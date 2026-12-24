@@ -48,7 +48,8 @@ Data:
   agentlog ingest                     only read new transcript lines into the local store
   agentlog import [source...]         one-time import of old traces (see agentlog sources)
   agentlog push | pull                only the S3 part of sync
-  agentlog compact [YYYY-MM...]       merge this machine's partitions into one file each
+  agentlog compact [YYYY-MM...]       merge this machine's partitions into one file each (--repack: also
+                                      rewrite the files of older versions to take less space)
   agentlog index [--rebuild]          update the local search index (sync does this too)
   agentlog redact [--check]           remove secrets from stored files (sync does this once per rule change)
   agentlog trash [list|empty]         files push replaced in the bucket, kept in .trash/
@@ -138,17 +139,7 @@ func main() {
 	case "context":
 		err = cmdContext(ctx, args)
 	case "compact":
-		err = withConfig(func(c *config.Config) error {
-			return locked(func() error {
-				if err := beginWrite(c); err != nil {
-					return err
-				}
-				if err := doCompact(c, args, false); err != nil {
-					return err
-				}
-				return doIndex(ctx, c, false, false)
-			})
-		})
+		err = cmdCompact(ctx, args)
 	case "health":
 		err = cmdHealth()
 	case "status":
@@ -311,11 +302,43 @@ func ingestSources(c *config.Config, quiet bool, h *state.Health) error {
 
 func stamp() string { return time.Now().Format("2006-01-02 15:04:05") }
 
+func cmdCompact(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("compact", flag.ExitOnError)
+	repack := fs.Bool("repack", false, "also rewrite merged files of older versions so that they take less space")
+	months := parseInterspersed(fs, args)
+	return withConfig(func(c *config.Config) error {
+		return locked(func() error {
+			if err := beginWrite(c); err != nil {
+				return err
+			}
+			if err := doCompact(c, months, false); err != nil {
+				return err
+			}
+			if *repack {
+				before, after, err := store.Repack(ownMonths(c, months, false), logf(false))
+				if err != nil {
+					return err
+				}
+				if before == 0 {
+					fmt.Println("nothing to repack")
+				} else {
+					fmt.Printf("repacked: %.2f GiB -> %.2f GiB\n", float64(before)/(1<<30), float64(after)/(1<<30))
+				}
+			}
+			return doIndex(ctx, c, false, false)
+		})
+	})
+}
+
 func doCompact(c *config.Config, months []string, onlyFinished bool) error {
-	dirs := store.OwnDirs(c.StoreDir(), c.Machine)
+	return store.Compact(ownMonths(c, months, onlyFinished), logf(false))
+}
+
+// ownMonths are this machine's partition folders of the given months, or of all.
+func ownMonths(c *config.Config, months []string, onlyFinished bool) []string {
 	cur := time.Now().UTC().Format("2006-01")
 	var sel []string
-	for _, d := range dirs {
+	for _, d := range store.OwnDirs(c.StoreDir(), c.Machine) {
 		m := strings.TrimPrefix(filepath.Base(d), "month=")
 		if len(months) > 0 && !contains(months, m) {
 			continue
@@ -325,7 +348,7 @@ func doCompact(c *config.Config, months []string, onlyFinished bool) error {
 		}
 		sel = append(sel, d)
 	}
-	return store.Compact(sel, logf(false))
+	return sel
 }
 
 func contains(xs []string, x string) bool {
