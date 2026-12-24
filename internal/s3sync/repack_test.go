@@ -237,3 +237,20 @@ func TestUnclearListWithOneFile(t *testing.T) {
 		t.Errorf("push: %+v", st)
 	}
 }
+
+// An older version stopped while it replaced the only file of a folder. That file is still the
+// newest, so machines that have older ones must get it.
+func TestLastFileOfAnUnfinishedMerge(t *testing.T) {
+	f, c := setup(t)
+	b, fresh := t.TempDir(), t.TempDir()
+	write(t, b, dirA+"part-1.parquet", "first")
+	f.objects["p/"+dirA+"compact-1.parquet"] = "first and second"
+	f.objects["p/"+dirA+store.SupersededFile] = "part-1.parquet\npart-2.parquet\ncompact-1.parquet\n"
+	for range 2 {
+		for _, root := range []string{b, fresh} {
+			if pull(t, c, root, "b"); files(t, root) != dirA+"compact-1.parquet" {
+				t.Errorf("have %q", files(t, root))
+			}
+		}
+	}
+}
