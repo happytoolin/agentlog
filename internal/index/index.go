@@ -27,7 +27,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "13" // 13: the times of the folder and branch of a session
+const version = "13" // 13: the folder and branch of a session per store file
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -40,7 +40,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, content='texts', content
 	tokenize="unicode61 remove_diacritics 2");
 CREATE TABLE IF NOT EXISTS ses(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, machine TEXT NOT NULL, session TEXT NOT NULL,
 	sub INTEGER DEFAULT 0, cwd TEXT, branch TEXT, started INTEGER, ended INTEGER, events INTEGER, title TEXT, first_prompt TEXT,
-	cwd_ts INTEGER, branch_ts INTEGER, -- when the session was last in cwd and on branch
 	model INTEGER, exact INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(agent, machine, session));
 CREATE TABLE IF NOT EXISTS srcs(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL);
@@ -48,6 +47,8 @@ CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, file INTEGER NOT NULL, t
 	kind INTEGER NOT NULL, sid INTEGER NOT NULL, ts INTEGER, role TEXT, tool TEXT, src INTEGER, line INTEGER, sub INTEGER NOT NULL DEFAULT 0,
 	model INTEGER);
 CREATE TABLE IF NOT EXISTS titles(file INTEGER NOT NULL, sid INTEGER NOT NULL, title TEXT, prio INTEGER, ts INTEGER);
+-- The last folder and branch of a session in each file, and when it was there.
+CREATE TABLE IF NOT EXISTS places(file INTEGER NOT NULL, sid INTEGER NOT NULL, cwd TEXT, cwd_ts INTEGER, branch TEXT, branch_ts INTEGER);
 CREATE TABLE IF NOT EXISTS links(file INTEGER NOT NULL, sid INTEGER NOT NULL, parent_agent TEXT NOT NULL, parent TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
 -- Model calls. used is how many tokens the context held afterwards (0 if the line does not say),
@@ -69,6 +70,8 @@ CREATE INDEX IF NOT EXISTS docs_sid ON docs(sid, ts, src, line);
 CREATE INDEX IF NOT EXISTS docs_file ON docs(file);
 CREATE INDEX IF NOT EXISTS titles_sid ON titles(sid);
 CREATE INDEX IF NOT EXISTS titles_file ON titles(file);
+CREATE INDEX IF NOT EXISTS places_sid ON places(sid);
+CREATE INDEX IF NOT EXISTS places_file ON places(file);
 CREATE INDEX IF NOT EXISTS links_sid ON links(sid);
 CREATE INDEX IF NOT EXISTS links_parent ON links(parent, parent_agent);
 CREATE INDEX IF NOT EXISTS links_file ON links(file);
@@ -255,14 +258,19 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 			drop = append(drop, id)
 		}
 	}
-	// An update that failed after it removed files did not clean up behind them. Which sessions
-	// they held is not known any more, so all are looked at again.
-	var unclean bool
-	if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM meta WHERE k = 'orphans')").Scan(&unclean); err != nil {
+	// An update that stopped halfway has removed or added files, but not refreshed the sessions
+	// in them or removed their texts. Which these were is not known any more, so look at all.
+	var unfinished bool
+	if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM meta WHERE k = 'unfinished')").Scan(&unfinished); err != nil {
 		return nil, err
 	}
+	if len(drop)+len(add) > 0 {
+		if _, err := db.Exec("INSERT OR REPLACE INTO meta VALUES('unfinished', '1')"); err != nil {
+			return nil, err
+		}
+	}
 	touched := map[int64]bool{}
-	if unclean {
+	if unfinished {
 		if err := allSessions(db, touched); err != nil {
 			return nil, err
 		}
@@ -276,7 +284,7 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 	st.Removed = len(drop)
 
 	w := &writer{db: db, texts: map[int64]int64{}, sids: map[sessionKey]int64{}, srcs: map[string]int64{}, models: map[string]int64{},
-		place: map[int64]place{}, touched: touched}
+		touched: touched}
 	if len(add) > 0 {
 		if w.blocks, err = newBlockWriter(db); err != nil {
 			return nil, err
@@ -292,7 +300,7 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 			return nil, fmt.Errorf("index schema: %w", err)
 		}
 	}
-	if st.Removed > 0 || unclean {
+	if st.Removed > 0 || unfinished {
 		if err := dropOrphans(db); err != nil {
 			return nil, err
 		}
@@ -370,7 +378,8 @@ func containsFile(add []file, rel string) bool {
 func touchedBy(db *sql.DB, files []int64, out map[int64]bool) error {
 	for _, id := range files {
 		rows, err := db.Query(`SELECT DISTINCT sid FROM docs WHERE file = ? UNION SELECT DISTINCT sid FROM titles WHERE file = ?
-			UNION SELECT DISTINCT sid FROM links WHERE file = ?`, id, id, id)
+			UNION SELECT DISTINCT sid FROM links WHERE file = ? UNION SELECT DISTINCT sid FROM places WHERE file = ?
+			UNION SELECT DISTINCT sid FROM usage WHERE file = ?`, id, id, id, id, id)
 		if err != nil {
 			return err
 		}
@@ -401,7 +410,7 @@ func allSessions(db *sql.DB, out map[int64]bool) error {
 }
 
 // dropFiles removes what came from these files, except their texts: files that replace them
-// often hold the same ones. It leaves a mark for dropOrphans, which removes the rest later.
+// often hold the same ones. dropOrphans removes the rest later.
 func dropFiles(db *sql.DB, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
@@ -412,14 +421,11 @@ func dropFiles(db *sql.DB, ids []int64) error {
 	}
 	defer tx.Rollback()
 	for _, id := range ids {
-		for _, q := range []string{"DELETE FROM docs WHERE file=?", "DELETE FROM titles WHERE file=?", "DELETE FROM links WHERE file=?", "DELETE FROM usage WHERE file=?", "DELETE FROM files WHERE id=?"} {
+		for _, q := range []string{"DELETE FROM docs WHERE file=?", "DELETE FROM titles WHERE file=?", "DELETE FROM links WHERE file=?", "DELETE FROM places WHERE file=?", "DELETE FROM usage WHERE file=?", "DELETE FROM files WHERE id=?"} {
 			if _, err := tx.Exec(q, id); err != nil {
 				return err
 			}
 		}
-	}
-	if _, err := tx.Exec("INSERT OR REPLACE INTO meta VALUES('orphans', '1')"); err != nil {
-		return err
 	}
 	return tx.Commit()
 }
@@ -434,9 +440,6 @@ func dropOrphans(db *sql.DB) error {
 	if err := dropTexts(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM meta WHERE k = 'orphans'"); err != nil {
-		return err
-	}
 	return tx.Commit()
 }
 
@@ -445,7 +448,7 @@ type sessionKey struct{ agent, machine, session string }
 // maxTextCache bounds the text-hash cache of one update (about 40 bytes per entry).
 const maxTextCache = 500_000
 
-// place is the latest folder and branch of a session in this update. Each has its own time,
+// place is the latest folder and branch of a session in one store file. Each has its own time,
 // because the rows of a store file are not in the order of time.
 type place struct {
 	cwd, branch     string
@@ -458,7 +461,6 @@ type writer struct {
 	sids          map[sessionKey]int64
 	srcs          map[string]int64
 	models        map[string]int64
-	place         map[int64]place
 	touched       map[int64]bool
 	blocks        *blockWriter
 	nDocs, nTexts int
@@ -524,11 +526,9 @@ func nameID(tx *sql.Tx, known map[string]int64, table, col, name string) (int64,
 }
 
 // refreshSessions recomputes the summary columns of every session this update touched and
-// drops sessions that have nothing left.
+// drops sessions that have nothing left. After that the update is finished. Of values with the
+// same time, or none, the one from the last file counts, whenever that file was indexed.
 func (w *writer) refreshSessions() error {
-	if len(w.touched) == 0 {
-		return nil
-	}
 	tx, err := w.db.Begin()
 	if err != nil {
 		return err
@@ -542,18 +542,12 @@ func (w *writer) refreshSessions() error {
 		sub = coalesce((SELECT min(sub) FROM docs WHERE sid = ?1), 0),
 		model = (SELECT model FROM docs WHERE sid = ?1 AND model IS NOT NULL ORDER BY sub, ts DESC, src DESC, line DESC LIMIT 1),
 		exact = EXISTS (SELECT 1 FROM usage WHERE sid = ?1 AND running = 0 AND output > 0),
-		title = (SELECT title FROM titles WHERE sid = ?1 ORDER BY prio DESC, ts DESC, rowid DESC LIMIT 1),
+		title = (SELECT title FROM titles t JOIN files f ON f.id = t.file WHERE sid = ?1 ORDER BY prio DESC, ts DESC, path DESC, t.rowid DESC LIMIT 1),
+		cwd = (SELECT cwd FROM places p JOIN files f ON f.id = p.file WHERE sid = ?1 AND cwd <> '' ORDER BY cwd_ts DESC, path DESC LIMIT 1),
+		branch = (SELECT branch FROM places p JOIN files f ON f.id = p.file WHERE sid = ?1 AND branch <> '' ORDER BY branch_ts DESC, path DESC LIMIT 1),
 		first_prompt = (SELECT substr(x.body, 1, 400) FROM docs d JOIN texts x ON x.id = d.text_id
 			WHERE d.sid = ?1 AND d.kind = 1 AND d.role = 'user' ORDER BY d.sub, d.ts, d.src, d.line LIMIT 1)
 		WHERE id = ?1`)
-	if err != nil {
-		return err
-	}
-	// This update may have read only older files of the session, such as a month that was repacked.
-	setPlace, err := tx.Prepare(`UPDATE ses SET
-		cwd = iif(?1 <> '' AND ?2 >= coalesce(cwd_ts, ?2), ?1, cwd), cwd_ts = iif(?1 <> '', max(?2, coalesce(cwd_ts, ?2)), cwd_ts),
-		branch = iif(?3 <> '' AND ?4 >= coalesce(branch_ts, ?4), ?3, branch), branch_ts = iif(?3 <> '', max(?4, coalesce(branch_ts, ?4)), branch_ts)
-		WHERE id = ?5`)
 	if err != nil {
 		return err
 	}
@@ -561,16 +555,14 @@ func (w *writer) refreshSessions() error {
 		if _, err := upd.Exec(sid); err != nil {
 			return fmt.Errorf("sessions: %w", err)
 		}
-		if pl, ok := w.place[sid]; ok {
-			if _, err := setPlace.Exec(pl.cwd, pl.cwdTS, pl.branch, pl.branchTS, sid); err != nil {
-				return err
-			}
-		}
 	}
 	if _, err := tx.Exec(`DELETE FROM ses WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM titles WHERE titles.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM links WHERE links.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM usage WHERE usage.sid = ses.id)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM meta WHERE k = 'unfinished'"); err != nil {
 		return err
 	}
 	return tx.Commit()

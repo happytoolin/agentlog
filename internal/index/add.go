@@ -79,6 +79,7 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 	insFTS := prepare("INSERT INTO fts(rowid, body) VALUES(?, ?)")
 	insDoc := prepare("INSERT INTO docs(file, text_id, kind, sid, ts, role, tool, src, line, sub, model) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
 	insTitle := prepare("INSERT INTO titles(file, sid, title, prio, ts) VALUES(?,?,?,?,?)")
+	insPlace := prepare("INSERT INTO places VALUES(?,?,?,?,?,?)")
 	insLink := prepare("INSERT INTO links(file, sid, parent_agent, parent) VALUES(?,?,?,?)")
 	insUsage := prepare("INSERT INTO usage(file, sid, ts, src, line, sub, used, size, call, running, model, input, cached, output) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 	w.blocks.ins = prepare("INSERT INTO blocks(id, data) VALUES(?, ?)")
@@ -120,6 +121,7 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 		return id, nil
 	}
 	linked := map[string]bool{}
+	places := map[int64]place{}
 	err = read(func(e *stored) error {
 		sid, err := w.sid(tx, sessionKey{e.agent, e.machine, e.session})
 		if err != nil {
@@ -127,14 +129,14 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 		}
 		w.touched[sid] = true
 		if e.cwd != "" || e.branch != "" {
-			pl := w.place[sid]
+			pl := places[sid]
 			if e.cwd != "" && e.ts >= pl.cwdTS {
 				pl.cwd, pl.cwdTS = e.cwd, e.ts
 			}
 			if e.branch != "" && e.ts >= pl.branchTS {
 				pl.branch, pl.branchTS = e.branch, e.ts
 			}
-			w.place[sid] = pl
+			places[sid] = pl
 		}
 		if e.agent == "cursor" { // …/<parent>/subagents/<session>.jsonl
 			if dir, _, ok := strings.Cut(e.source, "/subagents/"); ok {
@@ -195,6 +197,11 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 	})
 	if err != nil {
 		return err
+	}
+	for sid, p := range places {
+		if _, err := insPlace.Exec(fid, sid, p.cwd, p.cwdTS, p.branch, p.branchTS); err != nil {
+			return err
+		}
 	}
 	if err := w.blocks.flush(true); err != nil {
 		return err
