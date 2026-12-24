@@ -19,7 +19,7 @@ func whole(s string) string {
 
 // pieces are what the patterns start with, what can stand before and in them, and near misses.
 var pieces = []string{"sk-ant-", "sk-", "sk-proj-", "SK-", "ghp_", "gho_", "github_pat_", "AKIA", "akia", "ASIA", "AIza", "xoxb-1", "xoxp-", "sk_live_", "rk_live_", "k_live_",
-	"npm_", "hf_", "eyJ", "eyJhbGciOi", ".eyJ", ".", "aws_secret_access_key", "AWS_SECRET_ACCESS_KEY=", "secretAccessKey", "Secret_Access_Key", "ſecret_access_key=", "ſecretAccessKey:", "awſ_ſecret_access_key=", `\":\"`, "Authorization: Bearer ", `"authorization":"bearer `,
+	"npm_", "hf_", "eyJ", "eyJhbGciOi", ".eyJ", ".", "aws_secret_access_key", "AWS_SECRET_ACCESS_KEY=", "secretAccessKey", "Secret_Access_Key", "ſecret_access_key=", "ſecretAccessKey:", "awſ_ſecret_access_key=", "secret_acceſs_key=", "SECRET_ACCESS_KEY=", "secretacceſſKey=", `\":\"`, "Authorization: Bearer ", `"authorization":"bearer `,
 	"AUTHORIZATION=", "Bearer ", " ", "\n", `\n`, `\t`, `\\n`, `\`, `"`, "'", ":", "=", "-", "_", "/", "+", "é", "\xff", "漢", "[REDACTED:jwt]",
 	"-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"}
 
@@ -79,5 +79,29 @@ func TestFromFindsTheSame(t *testing.T) {
 	}
 	if changed < 2_000 {
 		t.Fatalf("only %d texts held a secret", changed)
+	}
+}
+
+// The comparison above uses the hints on both sides, so it cannot notice a name without one.
+func TestNamesOfAWSSecrets(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 6))
+	for _, name := range []string{"aws_secret_access_key", "secret_access_key", "secretaccesskey"} {
+		for range 2000 {
+			var b strings.Builder
+			for _, c := range name {
+				forms := []string{string(c), strings.ToUpper(string(c))}
+				switch c {
+				case 's':
+					forms = append(forms, "ſ")
+				case 'k':
+					forms = append(forms, "K")
+				}
+				b.WriteString(forms[r.IntN(len(forms))])
+			}
+			secret := strings.Repeat("Ab1/", 9) + "Ab12"
+			if s := b.String() + "=" + secret; strings.Contains(String(s), secret) {
+				t.Fatalf("not redacted: %s", s)
+			}
+		}
 	}
 }
