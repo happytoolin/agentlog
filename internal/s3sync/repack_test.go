@@ -216,11 +216,24 @@ func TestUnclearListWithOneFile(t *testing.T) {
 	if st := pull(t, c, b, "b"); files(t, b) != dirA+"compact-1.parquet" || st.Unclear != 1 {
 		t.Errorf("have %q, %+v", files(t, b), st)
 	}
+	write(t, b, dirA+"part-1.parquet", "with a secret") // both are here, from an earlier mix-up
+	if st := pull(t, c, b, "b"); st.Deleted != 0 || st.Unclear != 1 {
+		t.Errorf("have %q, %+v", files(t, b), st)
+	}
 	if st := pull(t, c, fresh, "c"); files(t, fresh) != "" || st.Unclear != 1 {
 		t.Errorf("a new machine has %q, %+v", files(t, fresh), st)
 	}
-	// Its owner lost the store. This may be the last copy, and it is purged and redacted again.
+	// Its owner lost the store, and this is the last copy.
 	if st := pull(t, c, owner, "a"); files(t, owner) != dirA+"part-1.parquet" || st.Restored != 1 {
 		t.Errorf("the owner has %q, %+v", files(t, owner), st)
+	}
+	// With two, one may be the redacted copy of the other. They stay in the bucket.
+	f.objects["p/"+dirA+"compact-1.parquet"] = "redacted"
+	owner = t.TempDir()
+	if st := pull(t, c, owner, "a"); files(t, owner) != "" || st.Restored != 0 || st.Unclear != 1 {
+		t.Errorf("the owner has %q, %+v", files(t, owner), st)
+	}
+	if st := push(t, c, owner, "a"); st.Deleted != 0 {
+		t.Errorf("push: %+v", st)
 	}
 }
