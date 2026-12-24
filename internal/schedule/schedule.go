@@ -53,6 +53,31 @@ func StablePath(exe string) string {
 	return cellar.ReplaceAllString(exe, "$1/opt/$2/$3")
 }
 
+// Start runs the installed job now and says whether it could. An app that stops everything an
+// agent session started, as T3 Code does, does not reach the job, which belongs to the system.
+// Only macOS has this, and only for the job of the same archive.
+func Start(stateDir string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	b, err := os.ReadFile(launchdPlist())
+	if err != nil || !strings.Contains(string(b), launchdArchive(stateDir)) {
+		return false
+	}
+	cmd := exec.Command("launchctl", "kickstart", "gui/"+strconv.Itoa(os.Getuid())+"/"+label)
+	if cmd.Start() != nil {
+		return false
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err == nil
+	case <-time.After(300 * time.Millisecond):
+		return true // launchd starts a job at most every 10 seconds, and does it then
+	}
+}
+
 // Uninstall removes the job.
 func Uninstall() (string, error) {
 	switch runtime.GOOS {
@@ -137,28 +162,36 @@ func launchdEnv() string {
 	return b.String()
 }
 
-func installLaunchd(exe string, interval time.Duration, logDir string) (string, error) {
-	p := launchdPlist()
-	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+// launchdArchive is the part of the job file that says which archive the job syncs. It starts
+// at the end of the line before, so that a job with variables is not taken for one without.
+func launchdArchive(stateDir string) string {
+	return "</integer>\n" + launchdEnv() + "  <key>WorkingDirectory</key><string>" + xmlEscape(filepath.Clean(stateDir)) + "</string>\n"
+}
+
+func launchdJob(exe string, interval time.Duration, logDir string) string {
+	log := xmlEscape(filepath.Join(logDir, "sync.log"))
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>%s</string>
   <key>ProgramArguments</key><array><string>%s</string><string>sync</string><string>--quiet</string></array>
-  <key>StartInterval</key><integer>%d</integer>
-%s  <key>WorkingDirectory</key><string>%s</string>
-  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>%d%s  <key>RunAtLoad</key><true/>
   <key>LowPriorityIO</key><true/>
   <key>Nice</key><integer>10</integer>
   <key>StandardOutPath</key><string>%s</string>
   <key>StandardErrorPath</key><string>%s</string>
 </dict>
 </plist>
-`, label, xmlEscape(exe), int(interval.Seconds()), launchdEnv(), xmlEscape(filepath.Dir(logDir)), xmlEscape(filepath.Join(logDir, "sync.log")), xmlEscape(filepath.Join(logDir, "sync.log")))
+`, label, xmlEscape(exe), int(interval.Seconds()), launchdArchive(filepath.Dir(logDir)), log, log)
+}
+
+func installLaunchd(exe string, interval time.Duration, logDir string) (string, error) {
+	p := launchdPlist()
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(p, []byte(plist), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(launchdJob(exe, interval, logDir)), 0o644); err != nil {
 		return "", err
 	}
 	dom := "gui/" + strconv.Itoa(os.Getuid())

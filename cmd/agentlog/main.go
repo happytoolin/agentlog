@@ -231,10 +231,12 @@ func locked(fn func() error) error {
 	return fn()
 }
 
+func againNote() string { return filepath.Join(config.StateDir(), "sync.again") }
+
 // syncLocked runs a sync. When another run is active, it leaves a note and returns, and the
 // active sync goes again, so the lines written since it started are not left waiting.
 func syncLocked(fn func() error) error {
-	again := filepath.Join(config.StateDir(), "sync.again")
+	again := againNote()
 	l, err := state.Acquire(config.StateDir())
 	if errors.Is(err, state.ErrLocked) {
 		if err := os.WriteFile(again, nil, 0o600); err != nil {

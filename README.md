@@ -228,7 +228,8 @@ droid plugin marketplace add https://github.com/happytoolin/agentlog && droid pl
 If `claude plugin update` says it could not refresh the marketplace, run `claude plugin marketplace remove agentlog` and then the
 two `claude` commands above again.
 
-The hooks start a sync in the background and never hold up the agent:
+The hooks start a sync in the background and never hold up the agent. On macOS they run the scheduled job, so the sync
+goes on when an app stops everything the session started:
 
 | When | What happens |
 |---|---|
