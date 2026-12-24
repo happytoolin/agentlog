@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	duckdb "github.com/duckdb/duckdb-go/v2"
@@ -22,6 +24,10 @@ type Query struct {
 	db    *sql.DB
 	root  string
 	stamp string // of the deletion lists the views were made with
+
+	glob, hidden string // what the views are made of
+	mu           sync.Mutex
+	opened       *sql.DB // with more threads, for queries that cannot read raw; nil until needed
 }
 
 // Stale reports whether sessions were deleted or restored since Open.
@@ -50,12 +56,21 @@ func open(root string, all bool) (*Query, error) {
 	for agent, ids := range del.ByAgent() {
 		hidden += fmt.Sprintf(" AND NOT coalesce(agent = %s AND session_id IN (%s), false)", Quote(agent), quoteAll(ids))
 	}
+	db, err := openViews(root, g, hidden, QueryLimits)
+	if err != nil {
+		return nil, err
+	}
+	return &Query{db: db, root: root, glob: g, hidden: hidden, stamp: stamp}, nil
+}
+
+// openViews opens a DuckDB database that can only read the store.
+func openViews(root, g, hidden string, limits DuckLimits) (*sql.DB, error) {
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	stmts := append(Limits(QueryLimits),
+	stmts := append(Limits(limits),
 		fmt.Sprintf("CREATE VIEW t_raw AS SELECT * FROM read_parquet(%s, hive_partitioning=true, union_by_name=true) WHERE true%s", Quote(g), hidden),
 		"CREATE VIEW t AS SELECT * EXCLUDE (raw) FROM t_raw",
 		// Queries may only read the store: no other files, no network, no extensions.
@@ -69,10 +84,39 @@ func open(root string, all bool) (*Query, error) {
 			return nil, err
 		}
 	}
-	return &Query{db: db, root: root, stamp: stamp}, nil
+	return db, nil
 }
 
-func (q *Query) Close() error { return q.db.Close() }
+func (q *Query) Close() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	err := q.db.Close()
+	if q.opened != nil {
+		err = errors.Join(err, q.opened.Close())
+	}
+	return err
+}
+
+// readsRaw matches every query that can read the raw column: by its name or the one of its
+// view, or from the files themselves.
+var readsRaw = regexp.MustCompile(`(?i)raw|parquet|agent=`)
+
+// pick returns the database to run a query on.
+func (q *Query) pick(query string) (*sql.DB, error) {
+	if readsRaw.MatchString(query) {
+		return q.db, nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.opened == nil {
+		db, err := openViews(q.root, q.glob, q.hidden, WideLimits)
+		if err != nil {
+			return nil, err
+		}
+		q.opened = db
+	}
+	return q.opened, nil
+}
 
 // Result is a query result as column names and rows of JSON-friendly values.
 type Result struct {
@@ -101,7 +145,11 @@ func (q *Query) Select(ctx context.Context, sqlText string, maxRows, maxCell int
 // SelectBounded also caps the encoded rows collected for MCP before rendering.
 func (q *Query) SelectBounded(ctx context.Context, sqlText string, budget, maxRows, maxCell int) (*Result, error) {
 	sqlText = strings.TrimRight(strings.TrimSpace(sqlText), "; \t\n")
-	conn, err := q.db.Conn(ctx)
+	db, err := q.pick(sqlText)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
