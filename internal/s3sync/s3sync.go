@@ -126,9 +126,9 @@ func (c *Client) list(ctx context.Context) (map[string]Object, map[string]int64,
 	return out, lists, nil
 }
 
-// replaced reads the bucket's .superseded lists and returns the listed files that a newer
-// file has replaced. Only folders with more than one file can hold any.
-func (c *Client) replaced(ctx context.Context, files map[string]Object, lists map[string]int64) (map[string]bool, error) {
+// live returns the files without those that a newer file has replaced, by the bucket's
+// .superseded lists. Only folders with more than one file can hold any.
+func (c *Client) live(ctx context.Context, files map[string]Object, lists map[string]int64) (map[string]Object, error) {
 	count := map[string]int{}
 	for k := range files {
 		count[path.Dir(k)]++
@@ -139,23 +139,43 @@ func (c *Client) replaced(ctx context.Context, files map[string]Object, lists ma
 			dirs = append(dirs, d)
 		}
 	}
-	out := map[string]bool{}
-	var omu sync.Mutex
-	err := parallel(ctx, dirs, 8, func(d string) error {
-		names, err := c.readList(ctx, d)
-		if err != nil {
-			return err
+	read := map[string][]byte{}
+	var mu sync.Mutex
+	if err := parallel(ctx, dirs, 8, func(d string) error {
+		b, err := c.readList(ctx, d)
+		mu.Lock()
+		defer mu.Unlock()
+		read[d] = b
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	listed := false
+	for d, b := range read {
+		for n := range store.Replaced(b, func(string) bool { return true }) {
+			_, ok := files[d+"/"+n]
+			listed = listed || ok
 		}
-		omu.Lock()
-		defer omu.Unlock()
-		for _, n := range strings.Fields(string(names)) {
-			if _, ok := files[d+"/"+n]; ok {
-				out[d+"/"+n] = true
-			}
+	}
+	if !listed {
+		return files, nil
+	}
+	// A list is uploaded after the files that replace its entries, so a listing made
+	// after reading it has them; the first listing may not.
+	files, _, err := c.list(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var old []string
+	for d, b := range read {
+		for n := range store.Replaced(b, func(n string) bool { _, ok := files[d+"/"+n]; return ok }) {
+			old = append(old, d+"/"+n)
 		}
-		return nil
-	})
-	return out, err
+	}
+	for _, k := range old {
+		delete(files, k)
+	}
+	return files, nil
 }
 
 func (c *Client) readList(ctx context.Context, dir string) ([]byte, error) {
@@ -343,19 +363,8 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 	if err != nil {
 		return Stats{}, err
 	}
-	old, err := c.replaced(ctx, remote, lists)
-	if err != nil {
+	if remote, err = c.live(ctx, remote, lists); err != nil {
 		return Stats{}, err
-	}
-	if len(old) > 0 {
-		// A list is uploaded after the files that replace its entries, so a listing made
-		// after reading it has them; the first listing may not.
-		if remote, _, err = c.list(ctx); err != nil {
-			return Stats{}, err
-		}
-		for k := range old {
-			delete(remote, k)
-		}
 	}
 	local, err := localFiles(root, func(m string) bool { return !store.IsOwn(m, machine) })
 	if err != nil {

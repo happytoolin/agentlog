@@ -23,6 +23,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/happytoolin/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/trace"
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
@@ -429,7 +430,7 @@ type writer struct {
 
 var titleList = func() string {
 	var q []string
-	for t := range titleTypes {
+	for t := range trace.TitleTypes {
 		q = append(q, store.Quote(t))
 	}
 	sort.Strings(q)

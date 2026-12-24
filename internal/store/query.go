@@ -98,8 +98,8 @@ func (q *Query) Close() error {
 }
 
 // readsRaw matches every query that can read the raw column: by its name or the one of its
-// view, or from the files themselves.
-var readsRaw = regexp.MustCompile(`(?i)raw|parquet|agent=`)
+// view, from the files themselves, or by functions that take the name of a table or a file.
+var readsRaw = regexp.MustCompile(`(?i)raw|parquet|agent=|query|read_`)
 
 // pick returns the database to run a query on.
 func (q *Query) pick(query string) (*sql.DB, error) {

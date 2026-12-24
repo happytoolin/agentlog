@@ -10,6 +10,7 @@ import (
 
 	"github.com/happytoolin/agentlog/internal/extract"
 	"github.com/happytoolin/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/trace"
 	"github.com/tidwall/gjson"
 )
 
@@ -168,7 +169,7 @@ func readRows(ctx context.Context, duck *sql.DB, q string, out chan<- []stored) 
 			&e.model, &e.used, &e.size, &e.call, &e.input, &e.cached, &e.output); err != nil {
 			return err
 		}
-		if _, ok := titleTypes[e.typ]; !ok {
+		if _, ok := trace.TitleTypes[e.typ]; !ok {
 			e.items = items(&e, role, tool, text, content, toolResult, compact)
 		}
 		if es = append(es, e); len(es) == batch {

@@ -6,20 +6,24 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"hash/maphash"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
 	duckdb "github.com/duckdb/duckdb-go/v2"
+	"github.com/happytoolin/agentlog/internal/trace"
 )
 
 // Agents store the same large strings again and again: a screenshot is in the line of the
 // tool call, in the lines of every subagent that starts with the same context, and in each
 // compaction. zstd finds a repeat only a few MB back, and these are often gigabytes apart.
 // So a merged file has each row that repeats a large string right after the row it repeats.
-// All other rows keep their order, and the file stays plain Parquet with the same rows.
+// All other rows keep their order, and the file stays plain Parquet with the same rows. Rows that
+// name a session never move: of two with the same time, the last one in the file counts.
 
 // inFileOrder are the agents whose rows never move. Cursor writes no times, or one time for a
 // whole chat, so the order in the file is the only one there is.
@@ -57,9 +61,12 @@ func writeArranged(db *sql.DB, body, file, out string, move bool) error {
 			return err
 		}
 		// What an interrupted run left. Only one runs at a time, because it holds the state lock.
-		old, _ := filepath.Glob(filepath.Join(TempDir, "arrange-*"))
+		// No Glob here: the path of the folder can hold characters that mean something in a pattern.
+		old, _ := os.ReadDir(TempDir)
 		for _, d := range old {
-			os.RemoveAll(d)
+			if strings.HasPrefix(d.Name(), "arrange-") {
+				os.RemoveAll(filepath.Join(TempDir, d.Name()))
+			}
 		}
 	}
 	dir, err := os.MkdirTemp(TempDir, "arrange-")
@@ -133,9 +140,16 @@ func sortChunks(db *sql.DB, file, dir string, chunks int, write func(query, file
 	files := make([]string, chunks)
 	for i := range files {
 		files[i] = filepath.Join(dir, fmt.Sprintf("chunk-%05d.parquet", i))
-		split, err := filepath.Glob(filepath.Join(dir, "split-*", fmt.Sprintf("chunk=%d", i), "*.parquet"))
-		if err != nil {
-			return nil, err
+		var split []string
+		for g := range groups {
+			part := filepath.Join(dir, fmt.Sprintf("split-%05d", g), fmt.Sprintf("chunk=%d", i))
+			names, err := os.ReadDir(part)
+			if err != nil && !os.IsNotExist(err) { // a row group can have no rows of this chunk
+				return nil, err
+			}
+			for _, n := range names {
+				split = append(split, filepath.Join(part, n.Name()))
+			}
 		}
 		if err := write(fmt.Sprintf("SELECT %s FROM read_parquet([%s], hive_partitioning=false) ORDER BY pos", columnNames(), quotedList(split)), files[i], fast); err != nil {
 			return nil, err
@@ -151,8 +165,9 @@ func sortChunks(db *sql.DB, file, dir string, chunks int, write func(query, file
 // chunk it is in. It returns the number of chunks, or 0 when the rows can stay as they are.
 func findOrder(db *sql.DB, file string) (int, error) {
 	rows, err := db.Query(fmt.Sprintf(`SELECT ts IS NOT NULL, coalesce(strlen(raw), 0) + coalesce(strlen(text), 0),
-		CASE WHEN strlen(raw) >= %d THEN long_strings(raw) ELSE '' END
-		FROM read_parquet(%s, hive_partitioning=false, file_row_number=true) ORDER BY file_row_number`, minRepeat, Quote(filepath.ToSlash(file))))
+		CASE WHEN strlen(raw) >= %d AND coalesce(type, '') NOT IN (%s) THEN long_strings(raw) ELSE '' END
+		FROM read_parquet(%s, hive_partitioning=false, file_row_number=true) ORDER BY file_row_number`,
+		minRepeat, quoteAll(slices.Sorted(maps.Keys(trace.TitleTypes))), Quote(filepath.ToSlash(file))))
 	if err != nil {
 		return 0, err
 	}
