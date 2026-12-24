@@ -30,8 +30,11 @@ const (
 
 // merges returns the new files that each file of a folder was merged into. There can be more
 // than one: the first may never have got its name.
-func merges(dir string) map[string][]string {
-	b, _ := os.ReadFile(filepath.Join(dir, mergesFile))
+func merges(dir string) (map[string][]string, error) {
+	b, err := os.ReadFile(filepath.Join(dir, mergesFile))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
 	out := map[string][]string{}
 	for l := range strings.Lines(string(b)) {
 		names := strings.Split(strings.TrimSpace(l), "\t")
@@ -39,7 +42,7 @@ func merges(dir string) map[string][]string {
 			out[n] = append(out[n], names[0])
 		}
 	}
-	return out
+	return out, nil
 }
 
 // takenBack stands before names in the list that do not count any more. The list never gets
@@ -77,7 +80,12 @@ func (s *Superseded) names(dir string) map[string]bool {
 		return m
 	}
 	folder := filepath.Join(s.root, filepath.FromSlash(dir))
-	by, list := merges(folder), listed(folder)
+	by, err := merges(folder)
+	if err != nil { // it may say that a file is the last copy
+		s.cache[dir] = map[string]bool{}
+		return nil
+	}
+	list := listed(folder)
 	inList := map[string]bool{}
 	for _, n := range list {
 		inList[n] = true
@@ -135,8 +143,12 @@ func FinishMerges(dirs []string) error {
 			_, err := os.Stat(filepath.Join(d, name))
 			return err == nil
 		}
+		all, err := merges(d)
+		if err != nil {
+			return err
+		}
 		var old []string
-		for name, by := range merges(d) {
+		for name, by := range all {
 			for _, n := range by {
 				if there(n) && there(name) {
 					old = append(old, name)

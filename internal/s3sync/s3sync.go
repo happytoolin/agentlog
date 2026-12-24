@@ -131,7 +131,13 @@ func (c *Client) list(ctx context.Context) (map[string]Object, map[string]int64,
 
 // live returns the files without those that a newer file has replaced, by the bucket's
 // .superseded lists. Only folders with more than one file can hold any.
-func (c *Client) live(ctx context.Context, files map[string]Object, lists map[string]int64) (map[string]Object, error) {
+//
+// A merge takes all files of its folder, so a list that names every file there is belongs to a
+// merge whose new file is missing: versions up to 0.0.3 wrote the list first. Some of the files
+// may have been replaced before that, and by the list alone nobody can tell which. live leaves
+// these files out too, and returns their folders: what is there locally must stay as it is until
+// the owner has merged again.
+func (c *Client) live(ctx context.Context, files map[string]Object, lists map[string]int64) (map[string]Object, map[string]bool, error) {
 	read := map[string][]byte{}
 	for range 5 {
 		folder := map[string][]string{}
@@ -152,9 +158,10 @@ func (c *Client) live(ctx context.Context, files map[string]Object, lists map[st
 			read[d] = append([]byte{}, b...)
 			return err
 		}); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var old []string
+		unclear := map[string]bool{}
 		named := false // whether a list has files of this listing
 		for d, b := range read {
 			names := map[string]bool{}
@@ -167,28 +174,27 @@ func (c *Client) live(ctx context.Context, files map[string]Object, lists map[st
 					in = append(in, k)
 				}
 			}
-			// Older versions wrote the list before the new file, which may never have come. A
-			// merge takes all files of its folder, so then no other file is there.
 			named = named || len(in) > 0
-			if len(in) < len(folder[d]) {
-				old = append(old, in...)
+			old = append(old, in...)
+			if len(in) > 0 && len(in) == len(folder[d]) {
+				unclear[d] = true
 			}
 		}
 		if len(dirs) == 0 || !named {
 			for _, k := range old {
 				delete(files, k)
 			}
-			return files, nil
+			return files, unclear, nil
 		}
 		// A list is uploaded after the files that replace its entries, so a listing made after
 		// reading it has them; the first listing may not. If a list has changed by then, there
 		// was another merge, and its files are in this listing too: read that list again.
 		var err error
 		if files, lists, err = c.list(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return nil, errors.New("another machine keeps replacing files in the bucket. Retry sync")
+	return nil, nil, errors.New("another machine keeps replacing files in the bucket. Retry sync")
 }
 
 func (c *Client) readList(ctx context.Context, dir string) ([]byte, error) {
@@ -381,7 +387,8 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 	if err != nil {
 		return Stats{}, err
 	}
-	if remote, err = c.live(ctx, remote, lists); err != nil {
+	remote, unclear, err := c.live(ctx, remote, lists)
+	if err != nil {
 		return Stats{}, err
 	}
 	local, err := localFiles(root, func(m string) bool { return !store.IsOwn(m, machine) })
@@ -455,7 +462,7 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 		return st, err
 	}
 	for k := range local {
-		if _, ok := remote[k]; !ok {
+		if _, ok := remote[k]; !ok && !unclear[path.Dir(k)] {
 			if err := archive.Remove(filepath.FromSlash(k)); err != nil {
 				return st, err
 			}

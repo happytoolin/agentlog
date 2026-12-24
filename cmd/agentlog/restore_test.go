@@ -80,19 +80,37 @@ func TestRestoredFilesArePurgedAgain(t *testing.T) {
 	if err := os.Remove(only()); err != nil {
 		t.Fatal(err)
 	}
-	if err := doS3(t.Context(), c, false, true, true); err != nil {
+	check := func(when string) {
+		t.Helper()
+		if err := doS3(t.Context(), c, false, true, true); err != nil {
+			t.Fatal(err)
+		}
+		q, err := store.OpenAll(c.StoreDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer q.Close()
+		res, err := q.Select(t.Context(), "SELECT string_agg(session_id, ' ' ORDER BY session_id) FROM t", 10, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := res.Rows[0][0]; got != "kept" {
+			t.Errorf("%s: sessions %v", when, got)
+		}
+		if _, err := os.Stat(restoreMarker()); !os.IsNotExist(err) {
+			t.Errorf("%s: still marked: %v", when, err)
+		}
+	}
+	check("restored")
+	// The program stops when the file is back, before it is purged. The next pull restores nothing.
+	if err := os.Remove(only()); err != nil {
 		t.Fatal(err)
 	}
-	q, err := store.OpenAll(c.StoreDir())
-	if err != nil {
+	if err := beforeRestore(); err != nil {
 		t.Fatal(err)
 	}
-	defer q.Close()
-	res, err := q.Select(t.Context(), "SELECT string_agg(session_id, ' ' ORDER BY session_id) FROM t", 10, 0)
-	if err != nil {
+	if err := os.WriteFile(first, body, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := res.Rows[0][0]; got != "kept" {
-		t.Errorf("sessions: %v", got)
-	}
+	check("interrupted")
 }

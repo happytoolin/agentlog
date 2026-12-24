@@ -360,6 +360,40 @@ func contains(xs []string, x string) bool {
 	return false
 }
 
+// restoreMarker exists while the store can hold restored files that are not checked yet.
+func restoreMarker() string { return filepath.Join(config.StateDir(), "restore.pending") }
+
+// beforeRestore runs before pull brings back files of this machine. They may have been backed up
+// before a rules change or a purge, so both have to look at the store again.
+func beforeRestore() error {
+	if err := os.MkdirAll(config.StateDir(), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(restoreMarker(), nil, 0o600); err != nil {
+		return err
+	}
+	for _, m := range []string{redactMarker(), purgeMarker()} {
+		if err := os.Remove(m); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// finishRestore purges and redacts the store if files were restored since it last did.
+func finishRestore(c *config.Config, quiet bool) error {
+	if _, err := os.Stat(restoreMarker()); os.IsNotExist(err) {
+		return nil
+	}
+	if err := doPurge(c); err != nil {
+		return fmt.Errorf("%w: %w", errRestoreRewrite, err)
+	}
+	if _, err := doRedact(c, true, false, quiet); err != nil {
+		return fmt.Errorf("%w: %w", errRestoreRewrite, err)
+	}
+	return os.Remove(restoreMarker())
+}
+
 func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 	if !c.S3.Enabled {
 		if !quiet {
@@ -371,15 +405,10 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 	if err != nil {
 		return err
 	}
-	cl.BeforeRestore = func() error {
-		// A recovered partition may have been backed up before a rules change or a purge.
-		for _, m := range []string{redactMarker(), purgeMarker()} {
-			if err := os.Remove(m); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-		}
-		return nil
+	if err := finishRestore(c, quiet); err != nil { // of a run that was interrupted
+		return err
 	}
+	cl.BeforeRestore = beforeRestore
 	var errs []error
 	if push {
 		st, err := cl.Push(ctx, c.StoreDir(), c.Machine)
@@ -399,11 +428,8 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 			fmt.Printf("%s pull: %d files downloaded (%.1f MiB), %d removed\n", stamp(), st.Downloaded, float64(st.Bytes)/(1<<20), st.Deleted)
 		}
 		if st.Restored > 0 {
-			if e := doPurge(c); e != nil {
-				return fmt.Errorf("%w: %w", errRestoreRewrite, e)
-			}
-			if _, e := doRedact(c, true, false, quiet); e != nil {
-				return fmt.Errorf("%w: %w", errRestoreRewrite, e)
+			if err := finishRestore(c, quiet); err != nil {
+				return err
 			}
 			fmt.Printf("%s pull: restored %d of this machine's files that were missing from the local store\n", stamp(), st.Restored)
 		}

@@ -248,3 +248,29 @@ func TestMergeKeepsTheCurrentTitle(t *testing.T) {
 		}
 	}
 }
+
+// The first line of a Codex session has its folder and no text. The session gets its messages in
+// a later update, and until then its folder must not go to another one.
+func TestFolderBeforeTheFirstMessage(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	step := func(run string, r trace.Row, want string) {
+		t.Helper()
+		r.Source, r.Raw = r.SessionID, "{}"
+		addRow(t, root, run, "2026-01", r)
+		for _, rebuild := range []bool{false, true} {
+			at := dir
+			if rebuild {
+				at = t.TempDir()
+			}
+			if _, err := Update(t.Context(), root, at, rebuild); err != nil {
+				t.Fatal(err)
+			}
+			if got := value(t, at, "SELECT coalesce(group_concat(session || ' in ' || coalesce(cwd, 'none'), ', '), '') FROM (SELECT * FROM ses WHERE events > 0 ORDER BY session)"); got != want {
+				t.Errorf("%s (rebuild %v): %q, want %q", run, rebuild, got, want)
+			}
+		}
+	}
+	step("a", trace.Row{SessionID: "first", Type: "session_meta", Cwd: "/first"}, "")
+	step("b", trace.Row{SessionID: "other", Type: "user", Role: "user", Text: "words"}, "other in none")
+	step("c", trace.Row{SessionID: "first", Type: "user", Role: "user", Text: "more words"}, "first in /first, other in none")
+}

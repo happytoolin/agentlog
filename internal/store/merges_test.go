@@ -26,7 +26,10 @@ func folder(t *testing.T, files, merges, list string) (root, dir string) {
 		}
 	}
 	for name, text := range map[string]string{mergesFile: merges, SupersededFile: list} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); text != "" && err != nil {
+		if text == "" {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -133,5 +136,19 @@ func TestInterruptedMerge(t *testing.T) {
 				t.Errorf("%s: %s replaced: %v", step, filepath.Base(f), step == "noted")
 			}
 		}
+	}
+}
+
+// Without its notes, a list alone does not justify removing anything.
+func TestUnreadableNotes(t *testing.T) {
+	root, dir := folder(t, "c", "", "a\n")
+	if !NewSuperseded(root, nil).Has(month + "/a") {
+		t.Fatal("a file merged by an older version is not replaced")
+	}
+	if err := os.Mkdir(filepath.Join(dir, mergesFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if NewSuperseded(root, nil).Has(month + "/a") {
+		t.Error("replaced, although the notes cannot be read")
 	}
 }
