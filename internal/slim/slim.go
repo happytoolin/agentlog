@@ -103,7 +103,7 @@ func (o Options) Line(agent, typ, raw string) string {
 		}
 		return fmt.Sprintf(removedLine+`"type":%q,"bytes":%d,"sha256":"%s"}`, typ, len(raw), hash(raw))
 	}
-	sealed, images := o.Encrypted && hasSealed(raw), o.Images && hasImage(raw)
+	sealed, images := o.Encrypted && hasSealed(raw), o.Images && hasImage(raw) && canList(raw)
 	if !sealed && !images || !gjson.Valid(raw) {
 		return raw
 	}
@@ -125,9 +125,18 @@ func (o Options) Line(agent, typ, raw string) string {
 	// Two images can look the same as WebP, but the lines were different.
 	if len(originals) > 0 {
 		end := strings.LastIndexByte(raw, '}')
-		e = append(e, edit{end, end, `,"agentlog_images":["` + strings.Join(originals, `","`) + `"]`})
+		e = append(e, edit{end, end, `,` + imagesField + `["` + strings.Join(originals, `","`) + `"]`})
 	}
 	return e.apply(raw)
+}
+
+const imagesField = `"agentlog_images":`
+
+// canList reports whether the hashes of images can be added to a line: it is an object, as all
+// lines of transcripts are, and does not have them yet.
+func canList(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") && !strings.Contains(s, `,`+imagesField)
 }
 
 // Text returns the smaller form of the text of a line. The image is in the line itself, and its

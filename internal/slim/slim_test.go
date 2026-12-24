@@ -113,6 +113,11 @@ func TestImages(t *testing.T) {
 	if a, b := small("claude", `{"url":"data:image/png;base64,`+pngOf(t, one)+`"}`), small("claude", `{"url":"data:image/png;base64,`+pngOf(t, two)+`"}`); a == b || len(gjson.Get(a, "agentlog_images").Array()) != 1 {
 		t.Errorf("two lines became the same: %v", a == b)
 	}
+	for _, line := range []string{` {"url":"data:image/png;base64,` + p + `"} ` + "\n", `{"url":"data:image/png;base64,` + p + `","x":{}}`, `{"x":"}","url":"data:image/png;base64,` + p + `","y":"{\"agentlog_images\":1}"}`} {
+		if got := small("claude", line); !gjson.Valid(got) || len(gjson.Get(got, "agentlog_images").Array()) != 1 || small("claude", got) != got {
+			t.Errorf("the hash is not in its place: %.60s … %s", got, got[max(0, len(got)-80):])
+		}
+	}
 	made := `{"payload":{"type":"image_generation_call","status":"done","revised_prompt":"a \"cat\"","result":"` + p + `"}}`
 	if got := small("codex", made); !strings.HasPrefix(gjson.Get(got, "payload.result").String(), webpStart) || gjson.Get(got, "payload.revised_prompt").String() != `a "cat"` {
 		t.Errorf("an image that Codex made: %.150s", got)
@@ -168,7 +173,11 @@ func TestImagesThatStay(t *testing.T) {
 		"two images, one escaped":     `{"type":"image/png","thumbnail":"\u0069` + p[1:] + `","data":"` + p + `"}`,
 		"two types, one escaped":      `{"type":"image/png","mimeType":"image\/jpeg","data":"` + p + `"}`,
 		"an escaped name":             `{"type":"image/png","mimeT\u0079pe":"image/jpeg","data":"` + p + `"}`,
-		"not an object":               `["data:image/png;base64,` + p + `"`,
+		"cut off after an image":      `["data:image/png;base64,` + p + `"`,
+		"a list":                      `["data:image/png;base64,` + p + `","}"]`,
+		"a list of objects":           `[{"url":"data:image/png;base64,` + p + `"},"} "]`,
+		"a string":                    `"data:image/png;base64,` + p + `}"`,
+		"done before":                 `{"url":"data:image/png;base64,` + p + `","agentlog_images":["0123456789abcdef"]}`,
 		"a JPEG that is turned":       `{"media_type":"image/jpeg","data":"` + base64.StdEncoding.EncodeToString(slices.Concat(raw[:2], exif, raw[2:])) + `"}`,
 		"a PNG that is turned":        `{"media_type":"image/png","data":"` + chunk(t, p, "eXIf", turned) + `"}`,
 		"an animation":                `{"media_type":"image/png","data":"` + chunk(t, comment, "acTL", make([]byte, 8)) + `"}`,
