@@ -27,7 +27,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "13" // 13: the folder and branch of a session per store file
+const version = "14" // 14: the folder and branch of a session per store file
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -559,6 +559,7 @@ func (w *writer) refreshSessions() error {
 	if _, err := tx.Exec(`DELETE FROM ses WHERE NOT EXISTS (SELECT 1 FROM docs WHERE docs.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM titles WHERE titles.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM links WHERE links.sid = ses.id)
+		AND NOT EXISTS (SELECT 1 FROM places WHERE places.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM usage WHERE usage.sid = ses.id)`); err != nil {
 		return err
 	}

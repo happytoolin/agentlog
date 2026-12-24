@@ -610,14 +610,16 @@ func knownColumns(db *sql.DB, parts []string) error {
 	if err != nil {
 		return err
 	}
-	have, err := columns("SELECT * FROM read_parquet([" + quotedList(parts) + "], hive_partitioning=false, union_by_name=true)")
-	if err != nil {
-		return err
-	}
 	var other []string
-	for name, typ := range have {
-		if known[name] != typ {
-			other = append(other, name+" "+typ)
+	for _, p := range parts { // one by one: together they get types that fit all files
+		have, err := columns("SELECT * FROM read_parquet(" + Quote(filepath.ToSlash(p)) + ", hive_partitioning=false)")
+		if err != nil {
+			return err
+		}
+		for name, typ := range have {
+			if c := name + " " + typ; known[name] != typ && !slices.Contains(other, c) {
+				other = append(other, c)
+			}
 		}
 	}
 	if len(other) > 0 {

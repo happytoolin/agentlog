@@ -109,6 +109,29 @@ func TestMergeLeavesNewerFilesAlone(t *testing.T) {
 	}
 }
 
+// DuckDB reads files whose columns have different types as one table with types that fit all.
+func TestMergeChecksEachFile(t *testing.T) {
+	p := Partition{"claude", "m", "2026-01"}
+	root := t.TempDir()
+	dir := addAll(t, root, "r1", p, trace.Row{SessionID: "s1", Source: "a", Raw: "{}", Text: "1"})
+	first, _ := filepath.Glob(filepath.Join(dir, "*.parquet"))
+	db, err := compactDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(fmt.Sprintf("COPY (SELECT * REPLACE ('s2' AS session_id, 2 AS text) FROM read_parquet(%s, hive_partitioning=false)) TO %s (FORMAT parquet)",
+		Quote(filepath.ToSlash(first[0])), Quote(filepath.ToSlash(filepath.Join(dir, "part-r2.parquet"))))); err != nil {
+		t.Fatal(err)
+	}
+	if err := Compact([]string{dir}, t.Logf); err == nil {
+		t.Error("files with another type were merged")
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.parquet")); len(left) != 2 {
+		t.Errorf("files: %v", left)
+	}
+}
+
 // The folder for temporary files can have a name that is also a pattern.
 func TestArrangeTouchesOnlyItsOwnFolder(t *testing.T) {
 	base := t.TempDir()

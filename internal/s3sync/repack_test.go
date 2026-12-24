@@ -184,3 +184,24 @@ func TestPullSeesAMergeInBetween(t *testing.T) {
 		t.Errorf("have %q", files(t, b))
 	}
 }
+
+// The list names every file, because an older version stopped before its new file had a name. One
+// of them was replaced before: a machine that has the newer one must not get the older one back.
+func TestUnclearListBringsNothingBack(t *testing.T) {
+	f, c := setup(t)
+	b := t.TempDir()
+	f.objects["p/"+dirA+"part-1.parquet"] = "with a secret"
+	f.objects["p/"+dirA+"compact-1.parquet"] = "redacted"
+	f.objects["p/"+dirA+store.SupersededFile] = "part-1.parquet\n"
+	if pull(t, c, b, "b"); files(t, b) != dirA+"compact-1.parquet" {
+		t.Fatalf("have %q", files(t, b))
+	}
+	f.objects["p/"+dirA+store.SupersededFile] += "compact-1.parquet\n"
+	if pull(t, c, b, "b"); files(t, b) != dirA+"compact-1.parquet" {
+		t.Errorf("have %q", files(t, b))
+	}
+	f.objects["p/"+dirA+"compact-2.parquet"] = "merged again"
+	if pull(t, c, b, "b"); files(t, b) != dirA+"compact-2.parquet" {
+		t.Errorf("after the merge: %q", files(t, b))
+	}
+}

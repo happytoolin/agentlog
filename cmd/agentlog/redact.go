@@ -18,7 +18,7 @@ import (
 
 // rewriteVersion changes when Rewrite starts fixing something new, so stores written
 // before are scanned again.
-const rewriteVersion = "2"
+const rewriteVersion = "3" // 3: other forms of the letters s and k in the names of AWS secrets
 
 func redactMarker() string { return filepath.Join(config.StateDir(), "redact.done") }
 
