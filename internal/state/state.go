@@ -55,14 +55,6 @@ func (s *State) Save() error {
 	return saveJSON(filepath.Dir(s.path), filepath.Base(s.path), s)
 }
 
-// CtxString returns a string value from a file's context.
-func (f *File) CtxString(k string) string {
-	if v, ok := f.Ctx[k].(string); ok {
-		return v
-	}
-	return ""
-}
-
 // Keep the inode in place. The OS releases the advisory lock on close or crash.
 type Lock struct{ file *os.File }
 

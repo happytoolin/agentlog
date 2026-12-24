@@ -280,7 +280,7 @@ func doIngest(c *config.Config, quiet bool) error {
 }
 
 func ingestSources(c *config.Config, quiet bool, h *state.Health) error {
-	r, err := ingest.Run(c, nil)
+	r, err := ingest.Run(c)
 	if err != nil {
 		return err
 	}
@@ -466,7 +466,7 @@ func detect() []detected {
 	home := config.Home()
 	var out []detected
 	for _, s := range sources.LiveSources {
-		files := sources.Find([]sources.Root{{Machine: "x", Dir: home}}, []string{s.Name}, nil)
+		files, _ := sources.Discover([]sources.Root{{Machine: "x", Dir: home}}, []string{s.Name})
 		var size int64
 		for _, f := range files {
 			if fi, err := os.Stat(f.Path); err == nil {
@@ -621,8 +621,8 @@ func cmdInit(ctx context.Context, args []string) error {
 		return err
 	}
 	if *dry {
-		roots, errs := ingest.CheckedRoots(c)
-		files, issues := sources.Discover(roots, c.Sources, nil)
+		roots, errs := ingest.Roots(c)
+		files, issues := sources.Discover(roots, c.Sources)
 		issues = append(issues, errs...)
 		var size int64
 		for _, f := range files {

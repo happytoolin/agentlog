@@ -95,10 +95,10 @@ One-time imports (`agentlog import [name]`) skip rows that are already stored:
 | `cursor-ide` | Chats of the Cursor editor |
 | `goose` | goose's session database |
 | `codex-db` | Codex threads whose transcript files are gone |
-| `tracedecay` | TraceDecay's session stores |
 
 `root_dirs` in the config adds extra home folders. Each subfolder is read as machine `<machine>.<subfolder>`. Use this
-for traces that you copy back from Daytona, E2B or containers.
+for traces that you copy back from Daytona, E2B or containers. Databases (the last four sources above) are only read from
+your own home folder.
 
 </details>
 

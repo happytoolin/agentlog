@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,6 +126,22 @@ func TestZCode(t *testing.T) {
 	// The busy session is read once it is quiet, although only its row changes.
 	database(t, home, rel, "UPDATE session SET time_updated = 1783000005000")
 	read(t, c, 2)
+}
+
+// Nothing else says that sessions are not backed up any more.
+func TestUnreadableDatabaseIsAnError(t *testing.T) {
+	home, c := setup(t, "opencode")
+	const rel = ".local/share/opencode/opencode.db"
+	database(t, home, rel, "CREATE TABLE sessions_v9(id text)")
+	if _, err := Databases(c); err == nil {
+		t.Error("no error for an unknown layout")
+	}
+	os.WriteFile(filepath.Join(home, rel), []byte(strings.Repeat("damaged ", 1000)), 0o600)
+	for range 2 {
+		if _, err := Databases(c); err == nil {
+			t.Error("no error for a damaged database")
+		}
+	}
 }
 
 func TestOpenCode2(t *testing.T) {
@@ -261,13 +278,14 @@ func TestOrca(t *testing.T) {
 	if err := os.Symlink(filepath.Join(home, ".claude/projects"), filepath.Join(linked, "projects")); err != nil {
 		t.Skip(err)
 	}
-	if fs := sources.Find(Roots(c), []string{"claude"}, nil); len(fs) != 2 {
+	roots, _ := Roots(c)
+	if fs, _ := sources.Discover(roots, []string{"claude"}); len(fs) != 2 {
 		t.Errorf("claude files: %v", fs)
 	}
-	if _, err := Run(c, nil); err != nil {
+	if _, err := Run(c); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Run(c, nil); err != nil {
+	if _, err := Run(c); err != nil {
 		t.Fatal(err)
 	}
 	same(t, "transcripts", rows(t, c, `SELECT session_id, count(*) FROM t GROUP BY 1 ORDER BY 1`), "[[claude-1 3] [codex-1 1] [codex-2 1]]")

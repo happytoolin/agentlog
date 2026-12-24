@@ -72,8 +72,8 @@ func Run(ctx context.Context, c *config.Config) (*Report, error) {
 		have[k] = s
 	}
 	seen := map[string]bool{}
-	roots, errs := ingest.CheckedRoots(c)
-	files, issues := sources.Discover(roots, c.Sources, nil)
+	roots, errs := ingest.Roots(c)
+	files, issues := sources.Discover(roots, c.Sources)
 	if len(errs) > 0 {
 		return nil, errs[0]
 	}

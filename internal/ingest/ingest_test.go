@@ -1,7 +1,9 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"github.com/happytoolin/agentlog/internal/sources"
 	"github.com/happytoolin/agentlog/internal/state"
 	"github.com/happytoolin/agentlog/internal/store"
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestFileFlushesMidFileWithMatchingState(t *testing.T) {
@@ -84,5 +87,29 @@ func TestFileLeavesStateOnError(t *testing.T) {
 	}
 	if fs := st.Files[f.Key()]; fs != nil && (fs.Lines != 0 || fs.Offset != 0) {
 		t.Fatalf("state advanced after a failed add: %+v", fs)
+	}
+}
+
+func TestDamagedFileIsStoredOnce(t *testing.T) {
+	home, c := setup(t, "codex")
+	var b bytes.Buffer
+	zw, _ := zstd.NewWriter(&b)
+	for i := range 20000 {
+		fmt.Fprintf(zw, "{\"n\":%d,\"x\":\"%x\"}\n", i, sha256.Sum256([]byte{byte(i), byte(i >> 8)}))
+	}
+	zw.Close()
+	p := filepath.Join(home, ".codex", "archived_sessions", "rollout-a.jsonl.zst")
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	os.WriteFile(p, b.Bytes()[:b.Len()*2/3], 0o644)
+	first, err := Run(c)
+	if err != nil || first.Rows == 0 || len(first.Skipped) != 1 {
+		t.Fatal(first, err)
+	}
+	if again, err := Run(c); err != nil || again.Rows != 0 || len(again.Skipped) != 1 {
+		t.Fatal(again, err)
+	}
+	os.WriteFile(p, b.Bytes(), 0o644) // it was only not complete yet
+	if rest, err := Run(c); err != nil || first.Rows+rest.Rows != 20000 || len(rest.Skipped) != 0 {
+		t.Fatal(first.Rows, rest, err)
 	}
 }

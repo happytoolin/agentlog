@@ -4,8 +4,10 @@ package ingest
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,11 +27,7 @@ var FlushBytes = 96 << 20
 
 // Roots are this machine's home folder plus one root per subfolder of each root_dirs
 // entry (stored as machine "<machine>.<subfolder>").
-func Roots(c *config.Config) []sources.Root {
-	roots, _ := CheckedRoots(c)
-	return roots
-}
-func CheckedRoots(c *config.Config) ([]sources.Root, []error) {
+func Roots(c *config.Config) ([]sources.Root, []error) {
 	var errs []error
 	roots := []sources.Root{{Machine: c.Machine, Dir: config.Home()}}
 	for _, rd := range c.RootDirs {
@@ -56,7 +54,7 @@ type Result struct {
 }
 
 // Run reads new lines from every configured live source.
-func Run(c *config.Config, extraHomes map[string][]string) (Result, error) {
+func Run(c *config.Config) (Result, error) {
 	t0 := time.Now()
 	st, err := state.Load(config.StateDir())
 	if err != nil {
@@ -81,8 +79,8 @@ func Run(c *config.Config, extraHomes map[string][]string) (Result, error) {
 		}
 		return nil
 	}
-	roots, errs := CheckedRoots(c)
-	files, issues := sources.Discover(roots, c.Sources, extraHomes)
+	roots, errs := Roots(c)
+	files, issues := sources.Discover(roots, c.Sources)
 	res.Skipped = append(errs, issues...)
 	for _, f := range files {
 		n, err := File(w, st, f, flush)
@@ -118,7 +116,7 @@ func Run(c *config.Config, extraHomes map[string][]string) (Result, error) {
 // File ingests the new lines of one file and returns how many rows it added. flush, when
 // set, is called whenever the writer's buffer is full, so a large file does not have to
 // fit in memory; the file's state is updated first, so the saved state matches the data.
-// When File fails, the file's state is left as it was at the last flush.
+// When a row cannot be stored, the file's state is left as it was at the last flush.
 func File(w *store.Writer, st *state.State, f sources.File, flush func() error) (int, error) {
 	fi, err := os.Stat(f.Path)
 	if err != nil {
@@ -130,19 +128,17 @@ func File(w *store.Writer, st *state.State, f sources.File, flush func() error) 
 		saved = &state.File{}
 	}
 	sig := []int64{fi.Size(), fi.ModTime().Unix()}
-	if equal(saved.Sig, sig) {
+	zst := strings.HasSuffix(f.Path, ".zst")
+	if slices.Equal(saved.Sig, sig) && (zst || saved.Offset >= fi.Size()) {
 		return 0, nil
 	}
-	zst := strings.HasSuffix(f.Path, ".zst")
-	if zst && saved.Lines > 0 && equal(saved.ZstSig, sig) {
+	if zst && saved.Lines > 0 && slices.Equal(saved.ZstSig, sig) {
 		return 0, nil
 	}
 	cur := *saved // work on a copy; commit it only with the rows it describes
-	cur.Ctx = map[string]any{}
-	for k, v := range saved.Ctx {
-		cur.Ctx[k] = v
-	}
-	ctx := extract.Ctx(cur.Ctx)
+	ctx := extract.Ctx{}
+	maps.Copy(ctx, saved.Ctx)
+	cur.Ctx = ctx
 	if ctx.Str("session_id") == "" {
 		ctx["session_id"] = extract.SessionFromName(filepath.Base(f.Path))
 	}
@@ -150,6 +146,7 @@ func File(w *store.Writer, st *state.State, f sources.File, flush func() error) 
 	rel := f.Rel()
 	fallback := fi.ModTime().UTC().Format("2006-01")
 	n := 0
+	var storeErr error
 	err = sources.Scan(f.Path, &cur, func(l sources.Line) error {
 		row := parse(f, rel, ctx, l)
 		if row.TS != nil {
@@ -163,19 +160,22 @@ func File(w *store.Writer, st *state.State, f sources.File, flush func() error) 
 		}
 		sub, _ := ctx["subagent"].(bool)
 		row.IsSubagent = isSub || sub
-		if err := w.Add(store.Partition{Agent: f.Agent, Machine: f.Machine, Month: month}, &row); err != nil {
-			return err
+		if storeErr = w.Add(store.Partition{Agent: f.Agent, Machine: f.Machine, Month: month}, &row); storeErr != nil {
+			return storeErr
 		}
 		n++
 		if flush != nil && w.Buffered() >= FlushBytes {
 			snap := cur // Sig stays old: the file is not finished
-			snap.Ctx = copyCtx(cur.Ctx)
+			snap.Ctx = maps.Clone(cur.Ctx)
 			st.Files[key] = &snap
-			return flush()
+			storeErr = flush()
 		}
-		return nil
+		return storeErr
 	})
 	if err != nil {
+		if storeErr == nil {
+			st.Files[key] = &cur // the file is damaged here: do not store the lines before it again
+		}
 		return n, err
 	}
 	cur.Sig = sig
@@ -216,24 +216,4 @@ func CountDeleted(f sources.File, del deletions.Set) (int64, error) {
 		return nil
 	})
 	return n, err
-}
-
-func copyCtx(m map[string]any) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
-func equal(a, b []int64) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

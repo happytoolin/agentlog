@@ -3,6 +3,7 @@ package sources
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -63,18 +64,25 @@ type ocReader struct {
 func importOpenCode(agent, rel string) func(string, map[string]bool, func(Event) error) error {
 	return func(home string, have map[string]bool, yield func(Event) error) error {
 		db, err := openDB(filepath.Join(home, rel))
-		if err != nil {
+		if os.IsNotExist(err) {
 			return nil
+		}
+		if err != nil {
+			return err
 		}
 		defer db.Close()
 		t := tables(db)
 		r := &ocReader{db: db, agent: agent, rel: rel, have: have, yield: yield}
-		if t["session"] && t["message"] && t["part"] {
+		one, two := t["session"] && t["message"] && t["part"], t["session_v2"] && t["session_message"]
+		if len(t) > 0 && !one && !two {
+			return fmt.Errorf("%s has a layout that this version of agentlog does not know, so its sessions are not backed up", rel)
+		}
+		if one {
 			if err := r.first(); err != nil {
 				return err
 			}
 		}
-		if t["session_v2"] && t["session_message"] {
+		if two {
 			return r.second(t["session_part"], have)
 		}
 		return nil

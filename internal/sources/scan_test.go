@@ -38,6 +38,24 @@ func TestScanIncremental(t *testing.T) {
 	}
 }
 
+// Cursor starts each line with the newline that ends the one before.
+func TestScanLastLineWithoutNewline(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "s.jsonl")
+	os.WriteFile(p, []byte("{\"a\":1}\n{\"a\":2}"), 0o644)
+	var st state.File
+	for _, step := range []struct{ add, want string }{{"", `{"a":1},{"a":2}`}, {"", ""}, {"\n", ""}, {`{"a":`, ""}, {"3}", `{"a":3}`}, {"\n{\"a\":4}\n", `{"a":4}`}} {
+		f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+		f.WriteString(step.add)
+		f.Close()
+		if got := strings.Join(scanAll(t, p, &st), ","); got != step.want {
+			t.Fatalf("after adding %q: %s, want %s", step.add, got, step.want)
+		}
+	}
+	if st.Lines != 4 {
+		t.Fatal(st.Lines)
+	}
+}
+
 func TestScanRewrittenFile(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "s.jsonl")
 	os.WriteFile(p, []byte("aaaa\nbbbb\n"), 0o644)

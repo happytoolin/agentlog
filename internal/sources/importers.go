@@ -39,7 +39,6 @@ var Importers = []Importer{
 	{"zcode", "Z Code sessions", detectOpenCode(zcodeRel), importOpenCode("zcode", zcodeRel)},
 	{"goose", "goose sessions (sessions.db)", detectGoose, importGoose},
 	{"codex-db", "Codex threads that exist only in thread_history (their rollout files are gone)", detectCodexDB, importCodexDB},
-	{"tracedecay", "TraceDecay's copy of sessions whose transcript files are gone", detectTraceDecay, importTraceDecay},
 }
 
 func ImporterByName(name string) (Importer, bool) {
@@ -55,24 +54,33 @@ func ImporterByName(name string) (Importer, bool) {
 // transcript files restored from backups.
 func RestoredDir(stateDir string) string { return filepath.Join(stateDir, "restored") }
 
-// openDB opens a SQLite database read-only. immutable=1 reads a database that another
-// app keeps open with an exclusive lock (Cursor).
-func openDB(path string) (*sql.DB, error) {
+// openDB opens a SQLite database read-only.
+func openDB(path string) (*sql.DB, error) { return openSQLite(path, "?mode=ro") }
+
+// openCursorDB also reads the database while Cursor keeps it locked. What is only in the
+// write-ahead log is then missing.
+func openCursorDB(path string) (*sql.DB, error) {
+	db, err := openDB(path)
+	if err != nil {
+		return openSQLite(path, "?mode=ro&immutable=1")
+	}
+	return db, nil
+}
+
+func openSQLite(path, options string) (*sql.DB, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, err
 	}
-	for _, q := range []string{"?mode=ro", "?mode=ro&immutable=1"} {
-		db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+q)
-		if err != nil {
-			continue
-		}
-		var n int
-		if err := db.QueryRow("select count(*) from sqlite_master").Scan(&n); err == nil {
-			return db, nil
-		}
-		db.Close()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+options)
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("cannot open %s read-only", path)
+	var n int
+	if err := db.QueryRow("select count(*) from sqlite_master").Scan(&n); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	return db, nil
 }
 
 func tables(db *sql.DB) map[string]bool {
@@ -162,19 +170,6 @@ func text(vals ...any) string {
 	return strings.Join(out, "\n")
 }
 
-func i64(v any) *int64 {
-	switch x := v.(type) {
-	case int64:
-		return &x
-	case float64:
-		if x == float64(int64(x)) {
-			n := int64(x)
-			return &n
-		}
-	}
-	return nil
-}
-
 // ---------------------------------------------------------------- files
 
 type fileGroup struct{ agent, base, glob string }
@@ -201,7 +196,7 @@ func fileGroups(home, stateDir string) []fileGroup {
 func detectFiles(home string) string {
 	n := 0
 	for _, g := range fileGroups(home, stateDirFor(home)) {
-		n += len(glob(g.base, g.glob))
+		n += len(glob(g.base, g.glob, func(error) {}))
 	}
 	if n == 0 {
 		return ""
@@ -217,7 +212,7 @@ func SetStateDir(dir string) { stateDirFor = func(string) string { return dir } 
 
 func importFiles(home string, _ map[string]bool, yield func(Event) error) error {
 	for _, g := range fileGroups(home, stateDirFor(home)) {
-		for _, p := range glob(g.base, g.glob) {
+		for _, p := range glob(g.base, g.glob, func(error) {}) {
 			if !strings.HasSuffix(p, ".jsonl") && !strings.HasSuffix(p, ".zst") {
 				continue
 			}
@@ -262,7 +257,7 @@ func detectCursorIDE(home string) string {
 	if p == "" {
 		return ""
 	}
-	db, err := openDB(filepath.Join(home, p))
+	db, err := openCursorDB(filepath.Join(home, p))
 	if err != nil {
 		return ""
 	}
@@ -280,7 +275,7 @@ func importCursorIDE(home string, _ map[string]bool, yield func(Event) error) er
 	if rel == "" {
 		return nil
 	}
-	db, err := openDB(filepath.Join(home, rel))
+	db, err := openCursorDB(filepath.Join(home, rel))
 	if err != nil {
 		return err
 	}
@@ -433,85 +428,3 @@ func importCodexDB(home string, have map[string]bool, yield func(Event) error) e
 	}
 	return nil
 }
-
-// ---------------------------------------------------------------- TraceDecay LCM
-
-func traceDecayDBs(home string) []string {
-	dbs, _ := filepath.Glob(filepath.Join(home, ".tracedecay", "projects", "*", "sessions.db"))
-	if _, err := os.Stat(filepath.Join(home, ".tracedecay", "user-sessions.db")); err == nil {
-		dbs = append(dbs, filepath.Join(home, ".tracedecay", "user-sessions.db"))
-	}
-	return dbs
-}
-
-func detectTraceDecay(home string) string {
-	if n := len(traceDecayDBs(home)); n > 0 {
-		return fmt.Sprintf("%d session stores", n)
-	}
-	return ""
-}
-
-func importTraceDecay(home string, have map[string]bool, yield func(Event) error) error {
-	seen := map[string]bool{}
-	for _, p := range traceDecayDBs(home) {
-		db, err := openDB(p)
-		if err != nil {
-			continue
-		}
-		t := tables(db)
-		if !t["sessions"] || !t["lcm_raw_messages"] {
-			db.Close()
-			continue
-		}
-		type sess struct {
-			provider, id, path, project string
-			sub                         bool
-		}
-		var todo []sess
-		rowMaps(db, "select provider, session_id, transcript_path, project_path, is_subagent from sessions", nil, func(m map[string]any) error {
-			x := sess{s(m["provider"]), s(m["session_id"]), s(m["transcript_path"]), s(m["project_path"]), s(m["is_subagent"]) == "1"}
-			k := x.provider + "|" + x.id
-			if have[x.id] || seen[k] {
-				return nil
-			}
-			if x.path != "" {
-				if _, err := os.Stat(x.path); err == nil {
-					return nil // the live ingest reads the transcript itself
-				}
-			}
-			seen[k] = true
-			todo = append(todo, x)
-			return nil
-		})
-		rel, _ := filepath.Rel(home, p)
-		for _, x := range todo {
-			var n int64
-			err := rowMaps(db, `select provider, message_id, session_id, role, ordinal, timestamp, content, storage_kind,
-				payload_ref, placeholder_text from lcm_raw_messages where provider=? and session_id=? order by ordinal`,
-				[]any{x.provider, x.id}, func(m map[string]any) error {
-					rec := map[string]any{}
-					for k, v := range m {
-						rec[k] = v
-					}
-					rec["transcript_path"] = x.path
-					txt := s(m["content"])
-					if txt == "" {
-						txt = s(m["placeholder_text"])
-					}
-					row := trace.Row{Agent: x.provider, SessionID: x.id, Source: "tracedecay:" + filepath.ToSlash(rel) + "#lcm_raw_messages",
-						LineNo: n, Raw: mustJSON(rec), TS: extract.TS(gjson.Parse(s(m["timestamp"]))), Type: "tracedecay/lcm",
-						Role: s(m["role"]), Cwd: x.project, IsSubagent: x.sub, Text: txt}
-					n++
-					return yield(Event{Row: row})
-				})
-			if err != nil {
-				db.Close()
-				return err
-			}
-		}
-		db.Close()
-	}
-	return nil
-}
-
-var _ = i64

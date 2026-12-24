@@ -72,7 +72,8 @@ func (e *env) sync() {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	for _, f := range sources.Find([]sources.Root{{Machine: "m", Dir: e.home}}, []string{"claude", "codex", "pi", "cursor"}, nil) {
+	files, _ := sources.Discover([]sources.Root{{Machine: "m", Dir: e.home}}, []string{"claude", "codex", "pi", "cursor"})
+	for _, f := range files {
 		if _, err := ingest.File(w, e.st, f, nil); err != nil {
 			e.t.Fatal(err)
 		}

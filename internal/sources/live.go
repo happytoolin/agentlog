@@ -12,6 +12,7 @@ import (
 
 	"github.com/happytoolin/agentlog/internal/state"
 	"github.com/klauspost/compress/zstd"
+	"github.com/tidwall/gjson"
 )
 
 // Live is a file source that is read incrementally on every sync.
@@ -106,13 +107,8 @@ func Key(machine, agent, rel string) string {
 // Root is a home-like folder and the machine id its data is stored under.
 type Root struct{ Machine, Dir string }
 
-// Find lists the files of the given sources under each root, in a stable order.
-// extra maps a source name to more home folders (for example other Codex homes).
-func Find(roots []Root, names []string, extra map[string][]string) []File {
-	out, _ := Discover(roots, names, extra)
-	return out
-}
-func Discover(roots []Root, names []string, extra map[string][]string) ([]File, []error) {
+// Discover lists the files of the given sources under each root, in a stable order.
+func Discover(roots []Root, names []string) ([]File, []error) {
 	var errs []error
 	record := func(err error) {
 		if err != nil && !os.IsNotExist(err) {
@@ -126,18 +122,12 @@ func Discover(roots []Root, names []string, extra map[string][]string) ([]File, 
 			if !ok {
 				continue
 			}
-			homes := []string{r.Dir}
-			if r.Machine == roots[0].Machine {
-				homes = append(homes, extra[n]...)
-			}
-			for _, home := range homes {
-				for _, g := range src.Globs {
-					for _, p := range globChecked(home, g, record) {
-						if fi, err := os.Stat(p); err != nil {
-							record(err)
-						} else if fi.Mode().IsRegular() {
-							out = append(out, File{Agent: n, Machine: r.Machine, Root: rootFor(home, r.Dir, g), Path: p})
-						}
+			for _, g := range src.Globs {
+				for _, p := range glob(r.Dir, g, record) {
+					if fi, err := os.Stat(p); err != nil {
+						record(err)
+					} else if fi.Mode().IsRegular() {
+						out = append(out, File{Agent: n, Machine: r.Machine, Root: r.Dir, Path: p})
 					}
 				}
 			}
@@ -147,20 +137,8 @@ func Discover(roots []Root, names []string, extra map[string][]string) ([]File, 
 	return out, errs
 }
 
-// rootFor keeps source paths readable: files in an extra home are stored relative to
-// the main home (for example ".codex-profiles/work/sessions/...").
-func rootFor(home, main, _ string) string {
-	if strings.HasPrefix(home, main+string(filepath.Separator)) {
-		return main
-	}
-	return home
-}
-
 // glob expands a pattern where ** matches zero or more folders.
-func glob(root, pattern string) []string {
-	return globChecked(root, pattern, func(error) {})
-}
-func globChecked(root, pattern string, record func(error)) []string {
+func glob(root, pattern string, record func(error)) []string {
 	parts := strings.Split(pattern, "/")
 	var walk func(dir string, i int) []string
 	walk = func(dir string, i int) []string {
@@ -235,7 +213,8 @@ type Line struct {
 // Scan streams the complete non-blank lines past the saved position to fn, keeping st
 // current as it goes: when fn runs, st already counts the line it is given, so st may be
 // saved from inside fn once the rows of every line so far are stored. Memory use does not
-// depend on the file size. A last line without a newline is left for the next run.
+// depend on the file size. A last line without a newline counts if it is complete JSON (Cursor
+// ends its files like that); otherwise the agent is still writing it, and the next run reads it.
 func Scan(path string, st *state.File, fn func(Line) error) error {
 	if strings.HasSuffix(path, ".zst") {
 		return scanZst(path, st, fn)
@@ -255,7 +234,7 @@ func Scan(path string, st *state.File, fn func(Line) error) error {
 	} else {
 		skip = st.Lines // same key, new path (Codex archive or another Codex home)
 	}
-	if off > fi.Size() || (off > 0 && !newlineAt(f, off-1)) {
+	if off > fi.Size() || off > 0 && off < fi.Size() && !newlineAt(f, off-1) && !newlineAt(f, off) {
 		// The file was rewritten (it shrank, or the saved position is no longer the end of a
 		// line): read it again from the start. Compaction drops the exact repeats.
 		off, skip, st.Lines = 0, 0, 0
@@ -272,10 +251,10 @@ func Scan(path string, st *state.File, fn func(Line) error) error {
 	pos := off
 	for {
 		b, err := r.ReadBytes('\n')
-		if err == io.EOF {
-			return nil // a partial last line is read again next time
+		if err == io.EOF && !gjson.ValidBytes(b) {
+			return nil
 		}
-		if err != nil {
+		if err != nil && err != io.EOF {
 			return err
 		}
 		pos += int64(len(b))
@@ -287,7 +266,7 @@ func Scan(path string, st *state.File, fn func(Line) error) error {
 		n++
 		st.Lines = max(st.Lines, n)
 		if no >= skip {
-			if err := fn(Line{no, b[:len(b)-1]}); err != nil {
+			if err := fn(Line{no, bytes.TrimSuffix(b, []byte{'\n'})}); err != nil {
 				return err
 			}
 		}

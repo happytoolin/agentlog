@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/happytoolin/agentlog/internal/config"
@@ -38,7 +39,7 @@ func Databases(c *config.Config) (int64, error) {
 			continue
 		}
 		sig := dbSig(dbPath)
-		if sig == nil || (st.Files[key] != nil && equal(st.Files[key].Sig, sig)) {
+		if sig == nil || (st.Files[key] != nil && slices.Equal(st.Files[key].Sig, sig)) {
 			continue
 		}
 		var n int64
