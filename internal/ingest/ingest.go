@@ -37,7 +37,9 @@ func Roots(c *config.Config) ([]sources.Root, []error) {
 			continue
 		}
 		for _, e := range entries {
-			if e.IsDir() {
+			if strings.ContainsAny(e.Name(), `*?[]{}\:`) {
+				errs = append(errs, fmt.Errorf("%s: rename this folder. Its name has characters that a machine id cannot have, so it is not backed up", filepath.Join(config.Expand(rd), e.Name())))
+			} else if e.IsDir() {
 				roots = append(roots, sources.Root{Machine: c.Machine + "." + e.Name(), Dir: filepath.Join(config.Expand(rd), e.Name())})
 			}
 		}

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,6 +39,23 @@ func TestPartialRecovery(t *testing.T) {
 	}
 	if h := state.ReadHealth(config.StateDir()); h.Skipped != 1 || h.Outcome != "partial" || h.Indexed == "" {
 		t.Fatal(h)
+	}
+	// A broken bucket is a failure, also next to a problem that is not. New lines are stored first.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(403) }))
+	defer srv.Close()
+	broken := *c
+	broken.S3 = config.S3{Enabled: true, Endpoint: srv.URL, Region: "auto", Bucket: "b", PathStyle: true, AccessKeyID: "id", SecretAccessKey: "secret"}
+	if err := os.WriteFile(filepath.Join(dir, "two.jsonl"), []byte("{\"sessionId\":\"session2\",\"type\":\"user\"}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSync(t.Context(), &broken, true); err == nil {
+		t.Fatal("no error for a broken bucket")
+	}
+	if h := state.ReadHealth(config.StateDir()); h.Outcome != "failed" || h.Stage != "ingest, deletions" {
+		t.Fatal(h)
+	}
+	if fs, _ := filepath.Glob(filepath.Join(c.StoreDir(), "agent=claude", "*", "*", "*.parquet")); len(fs) != 2 {
+		t.Fatal("the new line is not stored", fs)
 	}
 	if err := os.Mkdir(c.RootDirs[0], 0700); err != nil {
 		t.Fatal(err)

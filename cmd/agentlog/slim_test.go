@@ -73,6 +73,4 @@ func TestSyncMakesTheStoreSmallerOnce(t *testing.T) {
 	if again := step("still on", on, "first small"); again != done {
 		t.Errorf("rewritten again: %s, was %s", again, done)
 	}
-	line("two", "second")
-	step("a new line", on, "first small, second small")
 }

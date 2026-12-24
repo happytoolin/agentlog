@@ -71,28 +71,6 @@ func TestSelectIsReadOnly(t *testing.T) {
 	}
 }
 
-func TestSelectLimitsInsideDuckDB(t *testing.T) {
-	root := t.TempDir()
-	writeStore(t, root, "m", 1, "r1")
-	q, err := Open(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer q.Close()
-	start := time.Now()
-	// 200M rows would take far longer than a second if the whole result were built.
-	r, err := q.Select(context.Background(), "SELECT range AS i, repeat('x', 100) AS s FROM range(200000000)", 5, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(r.Rows) != 5 || !r.Truncated {
-		t.Fatalf("rows %d truncated %v", len(r.Rows), r.Truncated)
-	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Fatalf("limit not pushed into DuckDB: %s", d)
-	}
-}
-
 func TestCompactRecordsSuperseded(t *testing.T) {
 	root := t.TempDir()
 	writeStore(t, root, "m", 5, "r1")

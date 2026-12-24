@@ -14,19 +14,29 @@ func TestArchiveAndLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := time.Now().Add(-24 * time.Hour)
-	if err := os.Chtimes(filepath.Join(dir, "writer.lock"), old, old); err != nil {
+	// While a sync runs, its health is what it saved. After it was killed, that is not true any more.
+	if err := (Health{Outcome: "running"}).Save(dir); err != nil {
 		t.Fatal(err)
+	}
+	if h := ReadHealth(dir); h.Outcome != "running" {
+		t.Error(h)
 	}
 	if _, err := Acquire(dir); !errors.Is(err, ErrLocked) {
 		t.Fatal("lost active lock", err)
 	}
 	l.Release()
+	if h := ReadHealth(dir); h.Outcome != "interrupted" {
+		t.Error(h)
+	}
 	l, err = Acquire(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Release()
+	(Health{Outcome: "ok", Attempt: time.Now().Add(-48 * time.Hour).Format(time.RFC3339)}).Save(dir)
+	if h := ReadHealth(dir); h.Outcome != "stale" {
+		t.Error(h)
+	}
 	for range 2 {
 		if err := Bind(dir, root, "laptop"); err != nil {
 			t.Fatal(err)

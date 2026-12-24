@@ -200,8 +200,8 @@ context window returns only the referenced hit. Check `health` before relying on
    Rebuild the index with `agentlog index --rebuild` after a failed rewrite once the problem is resolved.
    A disabled index stays on disk until removed. Protect the state directory and review old file permissions.
 4. Use `agentlog health` for the latest sync outcome. The timestamps identify the last successful stage.
-   Search keeps working during a sync and after an interrupted one, up to the `indexed` time of the results. Only
-   redaction and replaced store files make the index unavailable until the next successful sync or rebuild.
+   Search keeps working during a sync and after an interrupted one, up to the `indexed` time of the results.
+   The outcome is `interrupted` when a sync was killed (`stage` says where), and `stale` when none ran for a day.
    Exit 3 means a partial backup or degraded health. Exit 1 means an operational error. Exit 2 indicates usage errors.
 
 Keep the same machine ID and store location after the first sync. The state directory records the archive ID,
