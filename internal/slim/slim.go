@@ -68,6 +68,21 @@ func FromMark(mark string) Options {
 	return Options{Encrypted: slices.Contains(parts, markEncrypted), RequestLogs: slices.Contains(parts, markRequests), Images: slices.Contains(parts, markImages)}
 }
 
+// Parts returns every combination of the settings that are on, from none to all. A line can be
+// stored in the form of each, when settings were switched on and off.
+func (o Options) Parts() []Options {
+	out := []Options{{}}
+	for _, one := range []Options{{Encrypted: o.Encrypted}, {RequestLogs: o.RequestLogs}, {Images: o.Images}} {
+		if !one.Enabled() {
+			continue
+		}
+		for _, p := range out {
+			out = append(out, Options{p.Encrypted || one.Encrypted, p.RequestLogs || one.RequestLogs, p.Images || one.Images})
+		}
+	}
+	return out
+}
+
 // requestLogs are the types of the lines in which Claude Code logs its API requests. They repeat
 // the conversation, which has lines of its own.
 var requestLogs = []string{"api-request", "api-request-blob", "api-request-route", "api-request-shape", "call-started", "data-flow-records", "data-flow-incomplete"}
@@ -88,19 +103,29 @@ func (o Options) Line(agent, typ, raw string) string {
 		}
 		return fmt.Sprintf(removedLine+`"type":%q,"bytes":%d,"sha256":"%s"}`, typ, len(raw), hash(raw))
 	}
-	var e edits
-	if o.Images {
-		e.dataURLs(raw)
+	sealed, images := o.Encrypted && hasSealed(raw), o.Images && hasImage(raw)
+	if !sealed && !images || !gjson.Valid(raw) {
+		return raw
 	}
-	if (o.Encrypted && hasSealed(raw) || o.Images && hasImage(raw)) && gjson.Valid(raw) {
-		objects(raw, func(fields []field) {
-			if o.Encrypted {
-				e.sealed(raw, agent, fields)
+	var e edits
+	var originals []string
+	if images {
+		originals = e.dataURLs(raw)
+	}
+	objects(raw, func(fields []field) {
+		if sealed {
+			e.sealed(raw, agent, fields)
+		}
+		if images {
+			if h := e.image(raw, agent, fields); h != "" {
+				originals = append(originals, h)
 			}
-			if o.Images {
-				e.image(raw, agent, fields)
-			}
-		})
+		}
+	})
+	// Two images can look the same as WebP, but the lines were different.
+	if len(originals) > 0 {
+		end := strings.LastIndexByte(raw, '}')
+		e = append(e, edit{end, end, `,"agentlog_images":["` + strings.Join(originals, `","`) + `"]`})
 	}
 	return e.apply(raw)
 }
@@ -116,7 +141,9 @@ func (o Options) Text(agent, typ, text string) string {
 	}
 	var e edits
 	for from, to := range imageData(text) {
-		e = append(e, edit{from, to, fmt.Sprintf("[image %d]", to-from)})
+		if random(text[from:to]) {
+			e = append(e, edit{from, to, fmt.Sprintf("[image %d]", to-from)})
+		}
 	}
 	return e.apply(text)
 }
@@ -129,7 +156,7 @@ func (o Options) Candidate() string {
 		c = append(c, "agent = 'claude' AND type IN ('"+strings.Join(requestLogs, "', '")+"') AND (NOT starts_with(raw, '"+removedLine+"') OR text IS NOT NULL)")
 	}
 	if o.Encrypted {
-		c = append(c, `regexp_matches(raw, '"(`+strings.Join(sealedNames, "|")+`)": ?"[A-Za-z0-9+/_=-]{300}') OR regexp_matches(raw, '"thinkingSignature": ?"[^"]')`)
+		c = append(c, `regexp_matches(raw, '"(`+strings.Join(sealedNames, "|")+`)"\s*:\s*"[A-Za-z0-9+/_=-]{300}') OR regexp_matches(raw, '"thinkingSignature"\s*:.*gAAAA')`)
 	}
 	if o.Images {
 		data := `(` + pngStart + `|` + jpegStart + `)[A-Za-z0-9+/]{1000}`
@@ -139,17 +166,37 @@ func (o Options) Candidate() string {
 }
 
 // sealedNames are the names of fields with data that only the provider can read.
-var sealedNames = []string{"encrypted_content", "reasoningEncryptedContent", "signature", "data"}
+var sealedNames = []string{"encrypted_content", "signature", "data"}
 
 func hasSealed(raw string) bool {
-	return strings.Contains(raw, `"encrypted_content"`) || strings.Contains(raw, `"reasoningEncryptedContent"`) || strings.Contains(raw, `"redacted_thinking"`) ||
+	return strings.Contains(raw, `"encrypted_content"`) || strings.Contains(raw, `"redacted_thinking"`) ||
 		strings.Contains(raw, `ignature"`) && strings.Contains(raw, `"thinking"`)
 }
 
 // minSealed is the length from which such a value is dropped.
 const minSealed = 300
 
-var blob = regexp.MustCompile(`^[A-Za-z0-9+/_=-]+$`)
+var (
+	blob = regexp.MustCompile(`^[A-Za-z0-9+/_-]+=*$`)
+	// token is encrypted by Codex: a Fernet token, which always starts like this.
+	token = regexp.MustCompile(`^gAAAA[A-Za-z0-9_-]+=*$`)
+	// inside is such a token in JSON that is in a string.
+	inside = regexp.MustCompile(`\\"encrypted_content\\"\s*:\s*\\"(gAAAA[A-Za-z0-9_-]{300,}=*)\\"`)
+)
+
+// random reports whether a long string looks like encoded data and not like words or paths,
+// which use far fewer of the 64 characters.
+func random(s string) bool {
+	var seen [256]bool
+	n := 0
+	for i := range min(len(s), 3000) {
+		if !seen[s[i]] {
+			seen[s[i]] = true
+			n++
+		}
+	}
+	return n >= 40
+}
 
 // sealed drops the encrypted values of an object. Names alone say little: the output of a tool
 // can have a field signature too. So the rest of the object, or the value, has to fit.
@@ -157,27 +204,31 @@ func (e *edits) sealed(s, agent string, fields []field) {
 	typ, _ := get(s, fields, "type")
 	for _, f := range fields {
 		v := s[f.from:f.to]
-		if len(v) < minSealed || strings.HasPrefix(v, "[REMOVED:") {
+		if len(v) < minSealed {
 			continue
 		}
 		ok := false
 		switch f.name {
-		case "encrypted_content": // Codex: a Fernet token
-			ok = strings.HasPrefix(v, "gAAAA") && blob.MatchString(v)
-		case "reasoningEncryptedContent": // OpenCode
-			ok = blob.MatchString(v)
+		case "encrypted_content": // Codex
+			ok = token.MatchString(v)
 		case "signature": // Claude Code, and agents that use its format
-			ok = typ == "thinking" && blob.MatchString(v)
+			ok = typ == "thinking" && random(v) && blob.MatchString(v)
 		case "data":
-			ok = typ == "redacted_thinking" && blob.MatchString(v)
-		case "thinkingSignature": // pi, which also keeps the reasoning items of other providers here
-			ok = typ == "thinking" && agent == "pi"
+			ok = typ == "redacted_thinking" && random(v) && blob.MatchString(v)
+		case "thinkingSignature": // pi keeps the whole reasoning item of Codex here, with its summary
+			if typ == "thinking" && agent == "pi" {
+				for _, m := range inside.FindAllStringSubmatchIndex(v, -1) {
+					*e = append(*e, edit{f.from + m[2], f.from + m[3], sealedNote(v[m[2]:m[3]])})
+				}
+			}
 		}
 		if ok {
-			*e = append(*e, edit{f.from, f.to, fmt.Sprintf("[REMOVED:encrypted %d %s]", len(v), hash(v))})
+			*e = append(*e, edit{f.from, f.to, sealedNote(v)})
 		}
 	}
 }
+
+func sealedNote(v string) string { return fmt.Sprintf("[REMOVED:encrypted %d %s]", len(v), hash(v)) }
 
 func hash(s string) string {
 	h := sha256.Sum256([]byte(s))

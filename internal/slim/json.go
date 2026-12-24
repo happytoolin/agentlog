@@ -3,6 +3,8 @@ package slim
 import (
 	"slices"
 	"strings"
+
+	"github.com/tidwall/gjson"
 )
 
 // edit replaces a part of a text.
@@ -38,11 +40,19 @@ type field struct {
 	from, to int
 }
 
+// text returns the value of a field without escapes.
+func (f field) text(s string) string {
+	if v := s[f.from:f.to]; !strings.Contains(v[:min(len(v), 200)], `\`) {
+		return v // the start is enough here: what follows only matters if it is encoded data
+	}
+	return gjson.Parse(s[f.from-1 : f.to+1]).String()
+}
+
 // get returns the value of a field.
 func get(s string, fields []field, name string) (string, bool) {
 	for _, f := range fields {
 		if f.name == name {
-			return s[f.from:f.to], true
+			return f.text(s), true
 		}
 	}
 	return "", false

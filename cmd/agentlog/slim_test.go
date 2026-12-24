@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,7 +29,12 @@ func TestSyncMakesTheStoreSmallerOnce(t *testing.T) {
 	}
 	line := func(file, text string) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, file+".jsonl"), []byte(`{"sessionId":"`+file+`","type":"assistant","timestamp":"2026-01-02T03:04:05Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"`+text+`","signature":"`+strings.Repeat("Ab1/", 100)+"\"}]}}\n"), 0o600); err != nil {
+		r := rand.New(rand.NewPCG(uint64(len(file)), uint64(file[0])))
+		b := make([]byte, 300)
+		for i := range b {
+			b[i] = byte(r.IntN(256))
+		}
+		if err := os.WriteFile(filepath.Join(dir, file+".jsonl"), []byte(`{"sessionId":"`+file+`","type":"assistant","timestamp":"2026-01-02T03:04:05Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"`+text+`","signature":"`+base64.StdEncoding.EncodeToString(b)+"\"}]}}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

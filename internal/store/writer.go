@@ -7,6 +7,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -311,15 +312,18 @@ func Rewrite(dirs []string, filters bool, logf func(string, ...any)) (int, error
 			return n, err
 		}
 		n++
-		parts, _ = filepath.Glob(filepath.Join(d, "*.parquet"))
-		logf("rewrite: %s %.1f MiB -> %.1f MiB (%s, %d repeats dropped)", d, float64(was)/(1<<20), float64(sizeOf(parts))/(1<<20), reason, dups)
+		if slim.Active().Enabled() {
+			now, _ := filepath.Glob(filepath.Join(d, "*.parquet"))
+			reason += fmt.Sprintf(", %.1f MiB -> %.1f MiB", float64(was)/(1<<20), float64(sizeOf(now))/(1<<20))
+		}
+		logf("rewrite: %s %d files -> 1 (%s, %d repeats dropped)", d, len(parts), reason, dups)
 	}
 	return n, nil
 }
 
-// SlimMarks returns the marks of all files that match a pattern.
-func SlimMarks(db *sql.DB, glob string) ([]string, error) {
-	rows, err := db.Query("SELECT DISTINCT decode(value) FROM parquet_kv_metadata("+Quote(glob)+") WHERE decode(key) = ?", slimKey)
+// SlimMarks returns the marks that rows of these files have or had, for a pattern or a list of files.
+func SlimMarks(db *sql.DB, files string) ([]string, error) {
+	rows, err := db.Query("SELECT DISTINCT unnest(string_split(decode(value), ',')) AS m FROM parquet_kv_metadata("+files+") WHERE decode(key) IN (?, ?) ORDER BY m", slimKey, formsKey)
 	if err != nil {
 		return nil, err
 	}
@@ -512,9 +516,16 @@ const compactOptions = ParquetOptions + ", ROW_GROUP_SIZE_BYTES '128MB'"
 // slimKey is the Parquet metadata key that says how the lines of a file were made smaller.
 const slimKey = "agentlog_slim"
 
+// formsKey is the key for the marks of all rows if they have more than one. Imports have to know
+// in which forms a line can be stored.
+const formsKey = "agentlog_slim_forms"
+
 // metadata returns the option that writes what is known about all rows of a file.
-func metadata(arranged bool, mark string) string {
+func metadata(arranged bool, mark string, forms ...string) string {
 	var kv []string
+	if len(forms) > 0 && !(len(forms) == 1 && forms[0] == mark) {
+		kv = append(kv, formsKey+": '"+strings.Join(forms, ",")+"'")
+	}
 	if arranged {
 		kv = append(kv, layoutKey+": '"+layoutVersion+"'")
 	}
@@ -610,6 +621,10 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, smaller bool
 	if err != nil {
 		return 0, fmt.Errorf("compact %s: %w", d, err)
 	}
+	forms, err := SlimMarks(db, "["+quotedList(parts)+"]")
+	if err != nil {
+		return 0, fmt.Errorf("compact %s: %w", d, err)
+	}
 	from := parts
 	if smaller {
 		// Making images smaller takes long, and the lines are needed twice: to find repeats and to
@@ -620,6 +635,9 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, smaller bool
 		}
 		defer done()
 		from, how, mark = files, keepText, slim.Active().Mark()
+		if !slices.Contains(forms, mark) {
+			forms = append(forms, mark)
+		}
 		src = fmt.Sprintf("read_parquet([%s], hive_partitioning=false, filename=true, file_row_number=true)", quotedList(files))
 	}
 	rawKey := "raw"
@@ -661,7 +679,7 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, smaller bool
 		same = from[0]
 	}
 	agent := strings.TrimPrefix(filepath.Base(filepath.Dir(filepath.Dir(d))), "agent=")
-	if err := writeArranged(db, body, same, tmp, !slices.Contains(inFileOrder, agent), mark); err != nil {
+	if err := writeArranged(db, body, same, tmp, !slices.Contains(inFileOrder, agent), mark, forms); err != nil {
 		os.Remove(tmp)
 		return 0, fmt.Errorf("compact %s: %w", d, err)
 	}
@@ -761,9 +779,27 @@ func slimFiles(db *sql.DB, parts []string, how rewriteHow) (files []string, done
 		return nil, nil, errors.New("no rows")
 	}
 	// Everything but the texts must be as it was, in every row, and no line may get lost.
-	sum := func(files []string) (s string, err error) {
-		err = db.QueryRow(fmt.Sprintf("SELECT count(*) || ' rows, ' || count(raw) || ' lines, sum ' || coalesce(sum(hash(%s)), 0) FROM read_parquet([%s], hive_partitioning=false, union_by_name=true)", strings.Join(same, ", "), quotedList(files))).Scan(&s)
-		return s, err
+	sum := func(files []string) (string, error) {
+		var rows, lines int64
+		total := new(big.Int)
+		for _, f := range files {
+			from, err := allColumns(db, f)
+			if err != nil {
+				return "", err
+			}
+			var n, l int64
+			var h string
+			if err := db.QueryRow(fmt.Sprintf("SELECT count(*), count(raw), coalesce(sum(hash(%s)), 0)::VARCHAR FROM %s", strings.Join(same, ", "), from)).Scan(&n, &l, &h); err != nil {
+				return "", err
+			}
+			x, ok := new(big.Int).SetString(h, 10)
+			if !ok {
+				return "", fmt.Errorf("not a sum: %s", h)
+			}
+			rows, lines = rows+n, lines+l
+			total.Add(total, x)
+		}
+		return fmt.Sprintf("%d rows, %d lines, sum %s", rows, lines, total), nil
 	}
 	was, err := sum(parts)
 	if err != nil {

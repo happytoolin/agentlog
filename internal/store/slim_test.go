@@ -35,6 +35,16 @@ func picture(t *testing.T, seed uint64) string {
 	return base64.StdEncoding.EncodeToString(b.Bytes())
 }
 
+// signature returns something like the signature of a thinking block.
+func signature(seed uint64) string {
+	r := rand.New(rand.NewPCG(seed, 2))
+	b := make([]byte, 600)
+	for i := range b {
+		b[i] = byte(r.IntN(256))
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
 func everything(t *testing.T) {
 	t.Helper()
 	slim.Configure(slim.Options{Encrypted: true, RequestLogs: true, Images: true})
@@ -48,7 +58,7 @@ func transcript(t *testing.T) []trace.Row {
 	image := `{"type":"user","message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + picture(t, 1) + `"}}]}}`
 	rows := []trace.Row{
 		{Type: "user", Role: "user", Text: "look at this", Raw: image},
-		{Type: "assistant", Role: "assistant", Text: "why", InputTokens: &n, Raw: `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"why","signature":"` + strings.Repeat("Ab1/", 200) + `"}]}}`},
+		{Type: "assistant", Role: "assistant", Text: "why", InputTokens: &n, Raw: `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"why","signature":"` + signature(1) + `"}]}}`},
 		{Type: "api-request-blob", Role: "user", Text: "look at this again", Raw: image},
 		{Raw: `{"no":"type"}`, Text: "plain"},
 		{Type: "user", Raw: `not JSON`},

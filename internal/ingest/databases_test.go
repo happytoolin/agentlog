@@ -329,10 +329,15 @@ func TestRestoredLinesAreImportedOnce(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	thought := func(signature string) string {
-		return `{"type":"assistant","sessionId":"s1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"` + strings.Repeat(signature, 100) + `"}]}}`
+	thought := func(seed uint64) string {
+		r := rand.New(rand.NewPCG(seed, 2))
+		b := make([]byte, 600)
+		for i := range b {
+			b[i] = byte(r.IntN(256))
+		}
+		return `{"type":"assistant","sessionId":"s1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"` + base64.StdEncoding.EncodeToString(b) + `"}]}}`
 	}
-	text := strings.Join([]string{`{"type":"api-request-blob","sessionId":"s1","body":"everything again"}`, thought("Ab1/"), thought("Cd2/")}, "\n") + "\n"
+	text := strings.Join([]string{`{"type":"api-request-blob","sessionId":"s1","body":"everything again"}`, thought(1), thought(2)}, "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "s1.jsonl"), []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -348,4 +353,46 @@ func TestRestoredLinesAreImportedOnce(t *testing.T) {
 		}
 		same(t, "rows", rows(t, c, "SELECT count(*), count(DISTINCT raw), count(*) FILTER (contains(raw, 'removed') OR contains(raw, 'REMOVED')) FROM t_raw"), "[[3 3 3]]")
 	}
+}
+
+// Some lines are stored with a setting on and some with it off, and a merge puts them together.
+// The next import must still know the ones in their smaller form.
+func TestImportAfterAMergeOfMixedFiles(t *testing.T) {
+	_, c := setup(t)
+	state := os.Getenv("AGENTLOG_STATE")
+	sources.SetStateDir(state)
+	dir := filepath.Join(sources.RestoredDir(state), ".claude", "projects", "demo")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defer slim.Configure(slim.Options{})
+	step := func(o slim.Options, lines int, want int64) {
+		t.Helper()
+		slim.Configure(o)
+		all := []string{`{"type":"api-request","sessionId":"s1","timestamp":"2026-01-02T03:04:05Z","body":"everything again"}`,
+			`{"type":"user","sessionId":"s1","timestamp":"2026-01-02T03:04:06Z","message":{"role":"user","content":"hello"}}`}
+		if err := os.WriteFile(filepath.Join(dir, "s1.jsonl"), []byte(strings.Join(all[:lines], "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st, err := Import(c, []string{"files"}, t.Logf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st[0].Added != want {
+			t.Errorf("%d new rows, want %d", st[0].Added, want)
+		}
+	}
+	step(slim.Options{RequestLogs: true}, 1, 1)
+	step(slim.Options{}, 2, 1)
+	for range 2 { // the second merge has only the file of the first
+		if err := store.Compact(store.OwnDirs(c.StoreDir(), c.Machine), t.Logf); err != nil {
+			t.Fatal(err)
+		}
+		step(slim.Options{}, 2, 0)
+		if _, _, err := store.Repack(store.OwnDirs(c.StoreDir(), c.Machine), t.Logf); err != nil {
+			t.Fatal(err)
+		}
+		step(slim.Options{Encrypted: true}, 2, 0)
+	}
+	same(t, "rows", rows(t, c, "SELECT count(*), count(DISTINCT line_no) FROM t_raw"), "[[2 2]]")
 }

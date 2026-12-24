@@ -39,7 +39,8 @@ const (
 
 // hasImage reports whether a string in s can start with an image.
 func hasImage(s string) bool {
-	return strings.Contains(s, `"`+pngStart) || strings.Contains(s, `"`+jpegStart)
+	return strings.Contains(s, `"`+pngStart) || strings.Contains(s, `"`+jpegStart) ||
+		strings.Contains(s, ";base64,"+pngStart) || strings.Contains(s, ";base64,"+jpegStart)
 }
 
 // imageData goes through the base64 of images in s.
@@ -69,11 +70,8 @@ func imageData(s string) iter.Seq2[int, int] {
 var dataURL = regexp.MustCompile(`data:image/(png|jpe?g);base64,$`)
 
 // dataURLs converts the images in data URLs. These say themselves what they are, so they can be
-// anywhere, also in JSON inside of a string.
-func (e *edits) dataURLs(s string) {
-	if !strings.Contains(s, ";base64,") {
-		return
-	}
+// anywhere, also in JSON inside of a string. It returns the hashes of the originals.
+func (e *edits) dataURLs(s string) (originals []string) {
 	for from, to := range imageData(s) {
 		start := max(0, from-30)
 		m := dataURL.FindStringSubmatchIndex(s[start:from])
@@ -82,8 +80,10 @@ func (e *edits) dataURLs(s string) {
 		}
 		if small := webpOf(s[from:to]); small != "" {
 			*e = append(*e, edit{start + m[2], start + m[3], "webp"}, edit{from, to, small})
+			originals = append(originals, hash(s[from:to]))
 		}
 	}
+	return originals
 }
 
 var (
@@ -95,11 +95,15 @@ var (
 
 // image converts the image of an object like {"media_type": "image/png", "data": "…"}. Its type is
 // in another field, so it must be clear which image that field is about: there has to be one of
-// each. Otherwise what reads the line would take the image for something else.
-func (e *edits) image(s, agent string, fields []field) {
+// each. Otherwise what reads the line would take the image for something else. It returns the hash
+// of the original, or "" if there is nothing to convert.
+func (e *edits) image(s, agent string, fields []field) string {
 	var data, typ []field
 	for _, f := range fields {
-		v := s[f.from:f.to]
+		if strings.Contains(f.name, `\`) {
+			return ""
+		}
+		v := f.text(s)
 		if strings.HasPrefix(v, pngStart) || strings.HasPrefix(v, jpegStart) || strings.HasPrefix(v, "data:") || strings.HasPrefix(v, webpStart) {
 			data = append(data, f)
 		} else if slices.Contains(typeNames, f.name) && strings.Contains(v, "/") {
@@ -107,30 +111,31 @@ func (e *edits) image(s, agent string, fields []field) {
 		}
 	}
 	if len(data) != 1 || strings.HasPrefix(s[data[0].from:], "data:") {
-		return
+		return ""
 	}
 	d := data[0]
 	switch {
 	case len(typ) == 1 && (d.name == "data" || d.name == "base64") && pngOrJPEG.MatchString(s[typ[0].from:typ[0].to]):
 	case len(typ) == 0 && d.name == "result" && agent == "codex":
 		if t, _ := get(s, fields, "type"); !slices.Contains(generated, t) {
-			return
+			return ""
 		}
 	default:
-		return
+		return ""
 	}
 	v := s[d.from:d.to]
 	if len(v) < minImage || strings.HasPrefix(v, webpStart) {
-		return
+		return ""
 	}
 	small := webpOf(v)
 	if small == "" {
-		return
+		return ""
 	}
 	*e = append(*e, edit{d.from, d.to, small})
 	if len(typ) == 1 {
 		*e = append(*e, edit{typ[0].from, typ[0].to, "image/webp"})
 	}
+	return hash(v)
 }
 
 // finder finds several words in a text, in the order in which they stand there.
@@ -308,17 +313,18 @@ func moves(b []byte) bool {
 		}
 		return false
 	}
-	if len(b) < 4 || b[0] != 0xff || b[1] != 0xd8 {
-		return false
-	}
-	for i := 2; i+4 <= len(b) && b[i] == 0xff && b[i+1] != 0xda; {
-		n := int(binary.BigEndian.Uint16(b[i+2:]))
-		if b[i+1] == 0xe1 && i+2+n <= len(b) && n >= 8 && bytes.HasPrefix(b[i+4:], []byte("Exif\x00\x00")) && rotated(b[i+10:i+2+n]) {
+	// Decoders read JPEG files whose segments are not quite in order, so look for the data itself.
+	const exif = "Exif\x00\x00"
+	head := b[:min(len(b), 1<<18)]
+	for {
+		i := bytes.Index(head, []byte(exif))
+		if i < 0 {
+			return false
+		}
+		if head = head[i+len(exif):]; rotated(head) {
 			return true
 		}
-		i += 2 + n
 	}
-	return false
 }
 
 // rotated reads the orientation from Exif data, which has the form of a TIFF file.

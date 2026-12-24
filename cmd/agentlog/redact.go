@@ -32,15 +32,22 @@ func rewriteMark() string {
 	return m
 }
 
-// newLines runs before lines are written. If the last rewrite was done with other settings, its
-// mark must not stay: these lines are not covered by it if the settings change back.
+// newLines runs before lines are written. If the last rewrite made lines smaller by other settings,
+// its mark must not stay: these lines are not covered by it if the settings change back.
 func newLines() error {
 	b, err := os.ReadFile(redactMarker())
-	if os.IsNotExist(err) || err == nil && strings.TrimSpace(string(b)) == rewriteMark() {
+	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	was := ""
+	if parts := strings.SplitN(strings.TrimSpace(string(b)), ":", 3); len(parts) == 3 {
+		was = parts[2]
+	}
+	if was == slim.Active().Mark() {
+		return nil
 	}
 	return os.Remove(redactMarker())
 }

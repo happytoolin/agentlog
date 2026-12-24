@@ -109,17 +109,17 @@ Three settings under `[slim]` trade something for space. They apply to every new
 the next sync also changes what this machine has stored already, once; set them on each machine. The agents' own files stay as
 they are, but in the archive this cannot be undone after `agentlog trash empty`.
 
-- `drop_encrypted`: Codex, OpenCode, Claude Code and pi store reasoning in an encrypted form that only the provider can read.
+- `drop_encrypted`: Codex, Claude Code and pi store reasoning in an encrypted form that only the provider can read.
   It becomes `[REMOVED:encrypted <length> <hash>]`. Readable summaries stay. A session cannot be resumed from the archive without
   it. Only the fields in which these agents keep it are touched, not a `signature` in the output of a tool.
 - `drop_request_logs`: Claude Code logs its API requests (`api-request*`, `call-started`, `data-flow-*`), which repeat the
   conversation, along with system prompts and tool definitions. Their rows stay, with only the type, size and hash of the line.
 - `webp_images`: PNG and JPEG images become WebP with quality 75 at their full size, in data URLs and in objects with one image
   and its media type. An image stays as it is if WebP is not smaller, if it is animated or rotated by its Exif data, or if it
-  cannot be read. Each result is decoded again and compared with the original. Color profiles are not kept. In the `text` column,
-  the data of an image becomes `[image <length>]`.
+  cannot be read. Each result is decoded again and compared with the original. Color profiles are not kept. The line gets
+  a field `agentlog_images` with the hashes of the originals. In the `text` column, the data of an image becomes `[image <length>]`.
 
-On a store of 10.6 GiB with many screenshots, all three together left 4.4 GiB. The one-time change took 9 minutes on one machine
+On a store of 10.6 GiB with many screenshots, all three together left 4.3 GiB. The one-time change took 9 minutes on one machine
 and 13 on the other, and up to 4 GB of memory. The next `push` uploads the new files and moves the old ones to the bucket's trash.
 
 ## SQL

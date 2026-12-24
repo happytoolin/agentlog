@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -43,7 +42,7 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 	root := c.StoreDir()
 	haveRaw := map[uint64]struct{}{}
 	have := map[string]bool{}
-	forms := []slim.Options{{}, slim.Active()}
+	used := slim.Active() // together with the settings that were on at some time
 	g := store.Glob(root, c.Machine)
 	// These databases are the only source of their agent: compare with its rows only.
 	if len(names) == 1 && (names[0] == "opencode" || names[0] == "zcode" || names[0] == "goose") {
@@ -80,14 +79,13 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 			return nil, err
 		}
 		rows.Close()
-		marks, err := store.SlimMarks(db, g)
+		marks, err := store.SlimMarks(db, store.Quote(g))
 		if err != nil {
 			return nil, err
 		}
 		for _, m := range marks {
-			if o := slim.FromMark(m); !slices.Contains(forms, o) {
-				forms = append(forms, o)
-			}
+			o := slim.FromMark(m)
+			used.Encrypted, used.RequestLogs, used.Images = used.Encrypted || o.Encrypted, used.RequestLogs || o.RequestLogs, used.Images || o.Images
 		}
 		rows, err = db.Query(fmt.Sprintf(`SELECT DISTINCT raw->>'$.table', raw->>'$.id', raw->>'$.time_updated'
 			FROM read_parquet(%s) WHERE agent IN ('opencode', 'zcode') AND (type = 'message' OR starts_with(type, 'part/'))`, store.Quote(g)))
@@ -159,7 +157,7 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 			if ev.Parsed && typ == "" {
 				typ = gjson.Get(r.Raw, "type").String()
 			}
-			for _, o := range forms {
+			for _, o := range used.Parts() {
 				if _, dup := haveRaw[rawKey(o.Line(r.Agent, typ, r.Raw))]; dup {
 					st.Skipped++
 					return nil
