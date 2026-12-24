@@ -254,3 +254,25 @@ func TestLastFileOfAnUnfinishedMerge(t *testing.T) {
 		}
 	}
 }
+
+// The new file is gone from the bucket in the second listing of a pull. The first one has shown
+// that it replaced the old file, which must not come back.
+func TestNewFileVanishesDuringPull(t *testing.T) {
+	f, c := setup(t)
+	b := t.TempDir()
+	f.objects["p/"+dirA+"part-1.parquet"] = "with a secret"
+	f.objects["p/"+dirA+"compact-1.parquet"] = "redacted"
+	f.objects["p/"+dirA+store.SupersededFile] = "part-1.parquet\n"
+	pull(t, c, b, "b")
+	f.hook = func(_ http.ResponseWriter, method, key string) bool {
+		if method == "GET" && strings.HasSuffix(key, store.SupersededFile) {
+			f.mu.Lock()
+			delete(f.objects, "p/"+dirA+"compact-1.parquet")
+			f.mu.Unlock()
+		}
+		return false
+	}
+	if pull(t, c, b, "b"); files(t, b) != dirA+"compact-1.parquet" {
+		t.Errorf("have %q", files(t, b))
+	}
+}

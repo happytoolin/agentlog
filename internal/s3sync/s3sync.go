@@ -140,6 +140,7 @@ func (c *Client) list(ctx context.Context) (map[string]Object, map[string]int64,
 // came with the unfinished merge: no other file replaced it.
 func (c *Client) live(ctx context.Context, files map[string]Object, lists map[string]int64) (rest, unclear map[string]Object, err error) {
 	read := map[string][]byte{}
+	replaced := map[string]bool{} // files next to a newer one in any of the listings
 	for range 5 {
 		folder := map[string][]string{}
 		for k := range files {
@@ -177,13 +178,15 @@ func (c *Client) live(ctx context.Context, files map[string]Object, lists map[st
 				}
 			}
 			named = named || len(in) > 0
-			if len(folder[d]) == 1 && folder[d][0] == last {
+			if len(folder[d]) == 1 && folder[d][0] == last && !replaced[last] {
 				continue
 			}
 			old = append(old, in...)
-			if len(in) > 0 && len(in) == len(folder[d]) {
-				for _, k := range in {
+			for _, k := range in {
+				if len(in) == len(folder[d]) {
 					unclear[k] = files[k]
+				} else {
+					replaced[k] = true
 				}
 			}
 		}
