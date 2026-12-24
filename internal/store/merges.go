@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -176,7 +177,7 @@ func (s *Superseded) Correct(dir string) error {
 }
 
 // FinishMerges completes merges of these folders that were interrupted after the new file got
-// its name. Until then the rows are there twice.
+// its name. Until then the rows are there twice, or the list lacks an old file that is gone.
 func FinishMerges(dirs []string) error {
 	for _, d := range dirs {
 		there := func(name string) bool {
@@ -187,10 +188,17 @@ func FinishMerges(dirs []string) error {
 		if err != nil {
 			return err
 		}
+		list, err := listed(d)
+		if err != nil {
+			return err
+		}
 		var old []string
 		for name, by := range all {
+			if !there(name) && slices.Contains(list, name) {
+				continue
+			}
 			for _, n := range by {
-				if there(n) && there(name) {
+				if there(n) {
 					old = append(old, name)
 					break
 				}
