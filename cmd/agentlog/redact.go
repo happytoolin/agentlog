@@ -13,6 +13,7 @@ import (
 	"github.com/happytoolin/agentlog/internal/config"
 	"github.com/happytoolin/agentlog/internal/redact"
 	"github.com/happytoolin/agentlog/internal/s3sync"
+	"github.com/happytoolin/agentlog/internal/slim"
 	"github.com/happytoolin/agentlog/internal/store"
 )
 
@@ -27,6 +28,9 @@ func redactMarker() string { return filepath.Join(config.StateDir(), "redact.don
 // changed since the last rewrite. It reports how many partitions were rewritten.
 func doRedact(c *config.Config, force, filters, quiet bool) (int, error) {
 	want := rewriteVersion + ":" + redact.Fingerprint()
+	if m := slim.Mark(); m != "" { // stored lines are made smaller in the same pass
+		want += ":" + m
+	}
 	if !force {
 		if b, err := os.ReadFile(redactMarker()); err == nil && strings.TrimSpace(string(b)) == want {
 			return 0, nil

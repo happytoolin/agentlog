@@ -12,6 +12,7 @@ import (
 	"github.com/happytoolin/agentlog/internal/config"
 	"github.com/happytoolin/agentlog/internal/extract"
 	"github.com/happytoolin/agentlog/internal/redact"
+	"github.com/happytoolin/agentlog/internal/slim"
 	"github.com/happytoolin/agentlog/internal/sources"
 	"github.com/happytoolin/agentlog/internal/store"
 	"github.com/tidwall/gjson"
@@ -141,8 +142,11 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 			if r.Raw, err = redact.Full(r.Raw); err != nil {
 				return err
 			}
-			k := rawKey(r.Raw)
-			if _, dup := haveRaw[k]; dup {
+			// The row is stored in its smaller form, or as it is if it was stored before that was
+			// switched on.
+			k, full := rawKey(slim.Line(r.Agent, r.Type, r.Raw)), rawKey(r.Raw)
+			_, dup := haveRaw[k]
+			if _, was := haveRaw[full]; dup || was {
 				st.Skipped++
 				return nil
 			}

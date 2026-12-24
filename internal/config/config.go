@@ -12,6 +12,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/happytoolin/agentlog/internal/redact"
+	"github.com/happytoolin/agentlog/internal/slim"
 )
 
 // Config is the whole configuration file.
@@ -32,6 +33,7 @@ type Config struct {
 	Local  Local  `toml:"local"`
 	Search Search `toml:"search"`
 	Redact Redact `toml:"redact"`
+	Slim   Slim   `toml:"slim,omitempty"`
 
 	Charts []Chart `toml:"charts,omitempty"`
 
@@ -62,6 +64,22 @@ type Redact struct {
 	Allow []string `toml:"allow,omitempty"`
 	// Filters are programs that redact new text after the rules. See redact.Filter.
 	Filters []Filter `toml:"filters,omitempty"`
+}
+
+// Slim says what to give up so that the store takes less space. See the package slim. It applies
+// to new lines, and once to what this machine has stored already.
+type Slim struct {
+	// DropEncrypted leaves out encrypted reasoning and signatures, which only the provider can read.
+	DropEncrypted bool `toml:"drop_encrypted,omitempty"`
+	// DropRequestLogs leaves out the contents of Claude Code's logs of its API requests.
+	DropRequestLogs bool `toml:"drop_request_logs,omitempty"`
+	// WebpImages stores PNG and JPEG images as WebP, which loses a little sharpness.
+	WebpImages bool `toml:"webp_images,omitempty"`
+}
+
+// Options are the settings in the form that slim.Configure takes.
+func (s Slim) Options() slim.Options {
+	return slim.Options{Encrypted: s.DropEncrypted, RequestLogs: s.DropRequestLogs, Images: s.WebpImages}
 }
 
 // Filter is a program that redacts text.
@@ -190,6 +208,7 @@ func Load() (*Config, error) {
 	if err := c.Validate(); err != nil {
 		return c, err
 	}
+	slim.Configure(c.Slim.Options())
 	if err := redact.Configure(c.Redact.Options()); err != nil {
 		return c, err
 	}

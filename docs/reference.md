@@ -44,6 +44,11 @@ off = false                               # true stores text exactly as the agen
 name = "customer"
 command = "jq --unbuffered -c 'gsub(\"Acme Corp\"; \"[CUSTOMER]\")'"   # one JSON string per line in and out
 
+[slim]                                    # all off by default; see "A smaller store"
+drop_encrypted = false                    # leave out reasoning that only the provider can read
+drop_request_logs = false                 # leave out the contents of Claude Code's logs of its API requests
+webp_images = false                       # store PNG and JPEG images as WebP
+
 [search]
 index = true                              # false: no index, search scans the store (seconds)
 
@@ -97,6 +102,23 @@ with an error; it never falls back to another one.
   `pull` ignores the files it names, so pulling while another machine replaces files does not leave both copies.
 
 Each machine writes only its own `machine=<name>` folders, so machines never conflict.
+
+## A smaller store
+
+Three settings under `[slim]` trade something for space. They apply to every new line after redaction. When you switch one on,
+the next sync also changes what this machine has stored already, once; set them on each machine. The agents' own files stay as
+they are, but in the archive this cannot be undone after `agentlog trash empty`.
+
+- `drop_encrypted`: Codex, OpenCode, Claude Code and pi store reasoning in an encrypted form that only the provider can read.
+  It becomes `[REMOVED:encrypted <length>]`. Readable summaries stay. A session cannot be resumed from the archive without it.
+- `drop_request_logs`: Claude Code logs its API requests (`api-request*`, `call-started`, `data-flow-*`), which repeat the
+  conversation, along with system prompts and tool definitions. Their rows stay, with only the type and the size of the line.
+- `webp_images`: PNG and JPEG images become WebP with quality 75 at their full size. An image stays as it is if WebP is not
+  smaller, if it is animated or rotated by its Exif data, or if it cannot be read. Each result is decoded again and compared
+  with the original. Color profiles are not kept.
+
+On a store of 10.6 GiB with many screenshots, all three together left 4.4 GiB. The one-time change took 9 minutes on one machine
+and 13 on the other, and up to 4 GB of memory. The next `push` uploads the new files and moves the old ones to the bucket's trash.
 
 ## SQL
 

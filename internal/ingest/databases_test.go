@@ -1,9 +1,14 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"fmt"
+	"image"
+	"image/png"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +17,7 @@ import (
 	"github.com/happytoolin/agentlog/internal/config"
 	"github.com/happytoolin/agentlog/internal/deletions"
 	"github.com/happytoolin/agentlog/internal/index"
+	"github.com/happytoolin/agentlog/internal/slim"
 	"github.com/happytoolin/agentlog/internal/sources"
 	"github.com/happytoolin/agentlog/internal/store"
 )
@@ -269,4 +275,43 @@ func TestOrca(t *testing.T) {
 	read(t, c, 0)
 	same(t, "links", rows(t, c, `SELECT agent, session_id, raw->>'$.title', raw->>'$.parent.session', raw->>'$.objective' FROM t_raw WHERE type = 'orca/worker' ORDER BY session_id`),
 		"[[claude claude-1 Build the API <nil> Ship it] [claude claude-2 Docs codex-1 Ship it] [codex codex-1 Write tests claude-1 Ship it]]")
+}
+
+// An import finds new rows by comparing them with the stored ones. An image that is stored in its
+// smaller form, or was stored before that was switched on, is not a new row.
+func TestImagesAreImportedOnce(t *testing.T) {
+	home, c := setup(t)
+	m := image.NewNRGBA(image.Rect(0, 0, 200, 150))
+	r := rand.New(rand.NewPCG(1, 1))
+	for i := range m.Pix {
+		if m.Pix[i] = uint8(100 + i%600/10 + r.IntN(8)); i%4 == 3 {
+			m.Pix[i] = 255
+		}
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, m); err != nil {
+		t.Fatal(err)
+	}
+	database(t, home, ".local/share/goose/sessions/sessions.db", "CREATE TABLE messages(session_id text, role text, content_json text, created_timestamp int)",
+		`INSERT INTO messages VALUES ('s1', 'user', '[{"type":"image","data":"`+base64.StdEncoding.EncodeToString(b.Bytes())+`","mimeType":"image/png"}]', 1783000001)`,
+		`INSERT INTO messages VALUES ('s1', 'user', '[{"type":"text","text":"hello"}]', 1783000002)`)
+	step := func(what string, added int64, images string) {
+		t.Helper()
+		st, err := Import(c, []string{"goose"}, t.Logf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st[0].Added != added {
+			t.Errorf("%s: %d new rows, want %d", what, st[0].Added, added)
+		}
+		same(t, what, rows(t, c, "SELECT count(*), count(*) FILTER (contains(raw, 'iVBORw0KGgo')), count(*) FILTER (contains(raw, 'UklGR')) FROM t_raw"), images)
+	}
+	step("as it is", 2, "[[2 1 0]]")
+	slim.Configure(slim.Options{Images: true})
+	defer slim.Configure(slim.Options{})
+	step("switched on", 0, "[[2 1 0]]")
+	if _, err := store.Rewrite(store.OwnDirs(c.StoreDir(), c.Machine), false, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	step("rewritten", 0, "[[2 0 1]]")
 }
