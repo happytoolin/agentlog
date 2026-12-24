@@ -23,18 +23,6 @@ const (
 	toolChars    = 1500
 )
 
-// titleTypes are metadata lines that name a session. Higher priority wins.
-var titleTypes = map[string]int{
-	"custom-title":                  3, // set by the user (Claude Code)
-	"ai-title":                      2,
-	"session_info":                  2, // pi
-	"event_msg/thread_name_updated": 2, // Codex
-	"db/session":                    2, // OpenCode, Z Code
-	"agent-name":                    1,
-	"t3/thread":                     1, // T3 Code
-	"orca/worker":                   1, // Orca
-}
-
 // row is the part of a stored event the index needs.
 type row struct {
 	agent, typ, role, tool, text string

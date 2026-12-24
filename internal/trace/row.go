@@ -69,3 +69,15 @@ func (r *Row) Values() []any {
 
 // Size is the approximate memory the row holds, for flush decisions.
 func (r *Row) Size() int { return len(r.Raw) + len(r.Text) + 256 }
+
+// TitleTypes are metadata lines that name a session. Higher priority wins.
+var TitleTypes = map[string]int{
+	"custom-title":                  3, // set by the user (Claude Code)
+	"ai-title":                      2,
+	"session_info":                  2, // pi
+	"event_msg/thread_name_updated": 2, // Codex
+	"db/session":                    2, // OpenCode, Z Code
+	"agent-name":                    1,
+	"t3/thread":                     1, // T3 Code
+	"orca/worker":                   1, // Orca
+}

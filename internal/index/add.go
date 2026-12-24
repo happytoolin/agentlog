@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/happytoolin/agentlog/internal/store"
+	"github.com/happytoolin/agentlog/internal/trace"
 )
 
 // addFiles indexes store files, each in a transaction of its own.
@@ -171,7 +172,7 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 				return err
 			}
 		}
-		if prio, ok := titleTypes[e.typ]; ok {
+		if prio, ok := trace.TitleTypes[e.typ]; ok {
 			if t := strings.TrimSpace(e.title.String); t != "" {
 				if _, err := insTitle.Exec(fid, sid, cutBytes(t, 300), prio, e.ts); err != nil {
 					return err
