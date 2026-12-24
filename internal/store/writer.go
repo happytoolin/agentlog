@@ -7,7 +7,6 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"math/big"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -159,7 +158,7 @@ func (w *Writer) Flush() error {
 		tmp := out + ".tmp"
 		cols := columnNames()
 		q := fmt.Sprintf("COPY (SELECT %s FROM buf WHERE agent=%s AND machine=%s AND month=%s) TO %s (%s)",
-			cols, Quote(p.Agent), Quote(p.Machine), Quote(p.Month), Quote(tmp), ParquetOptions+metadata(false, slim.Active().Mark()))
+			cols, Quote(p.Agent), Quote(p.Machine), Quote(p.Month), Quote(tmp), ParquetOptions+metadata(slim.Active().Mark()))
 		if _, err := w.conn.ExecContext(ctx, q); err != nil {
 			return fmt.Errorf("write %s: %w", out, err)
 		}
@@ -276,9 +275,8 @@ func Compact(dirs []string, logf func(string, ...any)) error {
 }
 
 // Rewrite rewrites each listed partition folder that holds a secret, by the current
-// redaction rules, lines that the settings make smaller now, or a file with row groups larger
-// than agentlog writes now. The rows are redacted, made smaller and merged into one file like
-// Compact; other folders are left alone.
+// redaction rules, or lines that the settings make smaller now. The rows are redacted, made
+// smaller and merged into one file like Compact; other folders are left alone.
 // It reports how many folders were rewritten.
 func Rewrite(dirs []string, filters bool, logf func(string, ...any)) (int, error) {
 	db, err := compactDB()
@@ -293,14 +291,9 @@ func Rewrite(dirs []string, filters bool, logf func(string, ...any)) (int, error
 			continue
 		}
 		list := quotedList(parts)
-		var maxGroup sql.NullInt64
-		if err := db.QueryRow("SELECT max(row_group_num_rows) FROM parquet_metadata([" + list + "])").Scan(&maxGroup); err != nil {
-			return n, fmt.Errorf("rewrite %s: %w", d, err)
-		}
-		reason, how := "large row groups", byRules
-		if filters {
-			reason, how = "redaction filters", byFilters
-		} else if maxGroup.Int64 <= maxRowGroup {
+		reason, how := "redaction filters", byFilters
+		if !filters {
+			how = byRules
 			var secrets int64
 			if err := eachSecret(db, list, func([]string) { secrets++ }); err != nil {
 				return n, fmt.Errorf("rewrite %s: find secrets: %w", d, err)
@@ -362,39 +355,6 @@ func toSlim(db *sql.DB, parts []string) (n int64, err error) {
 	}
 	err = db.QueryRow("SELECT count(*) FROM read_parquet([" + quotedList(parts) + "], union_by_name=true) WHERE " + slim.Active().Candidate()).Scan(&n)
 	return n, err
-}
-
-// Repack rewrites each listed partition folder with a file that was not arranged when it was
-// written, so that it takes less space. It reports the size of these folders before and after.
-func Repack(dirs []string, logf func(string, ...any)) (before, after int64, err error) {
-	db, err := compactDB()
-	if err != nil {
-		return 0, 0, err
-	}
-	defer db.Close()
-	for _, d := range dirs {
-		parts, _ := filepath.Glob(filepath.Join(d, "*.parquet"))
-		if len(parts) == 0 {
-			continue
-		}
-		var arranged int
-		if err := db.QueryRow("SELECT count(DISTINCT file_name) FROM parquet_kv_metadata(["+quotedList(parts)+"]) WHERE decode(key) = ? AND TRY_CAST(decode(value) AS INTEGER) >= ?",
-			layoutKey, layoutVersion).Scan(&arranged); err != nil {
-			return before, after, fmt.Errorf("repack %s: %w", d, err)
-		}
-		if arranged == len(parts) {
-			continue
-		}
-		was := sizeOf(parts)
-		if _, err := mergeDir(db, d, parts, keepText, false, nil); err != nil {
-			return before, after, err
-		}
-		parts, _ = filepath.Glob(filepath.Join(d, "*.parquet"))
-		is := sizeOf(parts)
-		before, after = before+was, after+is
-		logf("repack: %s %.1f MiB -> %.1f MiB", d, float64(was)/(1<<20), float64(is)/(1<<20))
-	}
-	return before, after, nil
 }
 
 func sizeOf(files []string) (n int64) {
@@ -533,13 +493,10 @@ const slimKey = "agentlog_slim"
 const formsKey = "agentlog_slim_forms"
 
 // metadata returns the option that writes what is known about all rows of a file.
-func metadata(arranged bool, mark string, forms ...string) string {
+func metadata(mark string, forms ...string) string {
 	var kv []string
 	if len(forms) > 0 && !(len(forms) == 1 && forms[0] == mark) {
 		kv = append(kv, formsKey+": '"+strings.Join(forms, ",")+"'")
-	}
-	if arranged {
-		kv = append(kv, layoutKey+": '"+layoutVersion+"'")
 	}
 	if mark != "" {
 		kv = append(kv, slimKey+": '"+mark+"'")
@@ -560,11 +517,6 @@ func slimMark(db *sql.DB, parts []string) (string, error) {
 	}
 	return mark.String, nil
 }
-
-// maxRowGroup is the largest row group Rewrite leaves alone. DuckDB treats ROW_GROUP_SIZE
-// in ParquetOptions (10000) as a minimum and writes 10240 to about 12000 rows; files from
-// before that option have up to 122880.
-const maxRowGroup = 30000
 
 func compactDB() (*sql.DB, error) {
 	db, err := sql.Open("duckdb", "")
@@ -626,9 +578,6 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, smaller bool
 	sort.Strings(parts)
 	src := fmt.Sprintf("read_parquet([%s], hive_partitioning=false, union_by_name=true, filename=true, file_row_number=true)",
 		quotedList(parts))
-	if err := knownColumns(db, parts); err != nil {
-		return 0, fmt.Errorf("compact %s: %w", d, err)
-	}
 	mark, err := slimMark(db, parts)
 	if err != nil {
 		return 0, fmt.Errorf("compact %s: %w", d, err)
@@ -771,12 +720,8 @@ func slimFiles(db *sql.DB, parts []string, how rewriteHow) (files []string, done
 		if err != nil {
 			return nil, nil, err
 		}
-		source, err := allColumns(db, p)
-		if err != nil {
-			return nil, nil, err
-		}
 		for _, g := range groups {
-			from := fmt.Sprintf("%s WHERE file_row_number >= %d AND file_row_number < %d", source, g.From, g.To)
+			from := fmt.Sprintf("read_parquet(%s, hive_partitioning=false, file_row_number=true) WHERE file_row_number >= %d AND file_row_number < %d", Quote(filepath.ToSlash(p)), g.From, g.To)
 			if err := prepareImages(db, from, how); err != nil {
 				return nil, nil, err
 			}
@@ -791,27 +736,10 @@ func slimFiles(db *sql.DB, parts []string, how rewriteHow) (files []string, done
 		return nil, nil, errors.New("no rows")
 	}
 	// Everything but the texts must be as it was, in every row, and no line may get lost.
-	sum := func(files []string) (string, error) {
-		var rows, lines int64
-		total := new(big.Int)
-		for _, f := range files {
-			from, err := allColumns(db, f)
-			if err != nil {
-				return "", err
-			}
-			var n, l int64
-			var h string
-			if err := db.QueryRow(fmt.Sprintf("SELECT count(*), count(raw), coalesce(sum(hash(%s)), 0)::VARCHAR FROM %s", strings.Join(same, ", "), from)).Scan(&n, &l, &h); err != nil {
-				return "", err
-			}
-			x, ok := new(big.Int).SetString(h, 10)
-			if !ok {
-				return "", fmt.Errorf("not a sum: %s", h)
-			}
-			rows, lines = rows+n, lines+l
-			total.Add(total, x)
-		}
-		return fmt.Sprintf("%d rows, %d lines, sum %s", rows, lines, total), nil
+	sum := func(files []string) (s string, err error) {
+		err = db.QueryRow(fmt.Sprintf("SELECT count(*) || ' rows, ' || count(raw) || ' lines, sum ' || coalesce(sum(hash(%s)), 0) FROM read_parquet([%s], hive_partitioning=false)",
+			strings.Join(same, ", "), quotedList(files))).Scan(&s)
+		return s, err
 	}
 	was, err := sum(parts)
 	if err != nil {
@@ -825,38 +753,6 @@ func slimFiles(db *sql.DB, parts []string, how rewriteHow) (files []string, done
 		return nil, nil, fmt.Errorf("the new files differ from their source: %s, not %s", is, was)
 	}
 	return files, remove, nil
-}
-
-// allColumns returns the rows of a file for DuckDB, with NULL in the columns that it does not have
-// because an older version wrote it.
-func allColumns(db *sql.DB, file string) (string, error) {
-	from := "read_parquet(" + Quote(filepath.ToSlash(file)) + ", hive_partitioning=false, file_row_number=true)"
-	rows, err := db.Query("SELECT column_name FROM (DESCRIBE SELECT * FROM " + from + ")")
-	if err != nil {
-		return "", err
-	}
-	defer rows.Close()
-	have := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return "", err
-		}
-		have[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		return "", err
-	}
-	missing := ""
-	for _, c := range strings.Split(trace.Columns, ",") {
-		if f := strings.Fields(c); !have[f[0]] {
-			missing += ", NULL::" + f[1] + " AS " + f[0]
-		}
-	}
-	if missing == "" {
-		return from, nil
-	}
-	return "(SELECT *" + missing + " FROM " + from + ")", nil
 }
 
 // prepareImages converts the images in these rows, several at a time.
@@ -891,51 +787,6 @@ func prepareImages(db *sql.DB, from string, how rewriteHow) error {
 		lines <- l
 	}
 	return rows.Err()
-}
-
-// knownColumns returns an error if the files have columns that this version does not know, or of
-// another type, because merging would drop or change them.
-func knownColumns(db *sql.DB, parts []string) error {
-	columns := func(query string) (map[string]string, error) {
-		rows, err := db.Query("SELECT column_name, column_type FROM (DESCRIBE " + query + ")")
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		out := map[string]string{}
-		for rows.Next() {
-			var name, typ string
-			if err := rows.Scan(&name, &typ); err != nil {
-				return nil, err
-			}
-			out[name] = typ
-		}
-		return out, rows.Err()
-	}
-	if _, err := db.Exec("CREATE TEMP TABLE IF NOT EXISTS known (" + trace.Columns + ")"); err != nil {
-		return err
-	}
-	known, err := columns("SELECT * FROM known")
-	if err != nil {
-		return err
-	}
-	var other []string
-	for _, p := range parts { // one by one: together they get types that fit all files
-		have, err := columns("SELECT * FROM read_parquet(" + Quote(filepath.ToSlash(p)) + ", hive_partitioning=false)")
-		if err != nil {
-			return err
-		}
-		for name, typ := range have {
-			if c := name + " " + typ; known[name] != typ && !slices.Contains(other, c) {
-				other = append(other, c)
-			}
-		}
-	}
-	if len(other) > 0 {
-		slices.Sort(other)
-		return fmt.Errorf("a newer version of agentlog wrote these files (unknown columns: %s); update agentlog", strings.Join(other, ", "))
-	}
-	return nil
 }
 
 func publish(tmp, out string) error {

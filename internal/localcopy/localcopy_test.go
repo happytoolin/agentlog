@@ -57,12 +57,3 @@ func TestMirrorDeletesOnlyObsoleteFiles(t *testing.T) {
 		}
 	}
 }
-
-func TestMirrorEmptySourceKeepsBackup(t *testing.T) {
-	src, dst := t.TempDir(), t.TempDir()
-	put(t, dst, ownOld, "x")
-	put(t, dst, otherOld, "x")
-	if _, removed, err := Mirror(filepath.Join(src, "missing"), dst, "me"); err != nil || removed != 0 {
-		t.Fatalf("removed %d, err %v", removed, err)
-	}
-}

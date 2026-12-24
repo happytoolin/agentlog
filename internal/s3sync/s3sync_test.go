@@ -3,7 +3,6 @@ package s3sync
 import (
 	"context"
 	"encoding/xml"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -242,7 +241,7 @@ func TestPushOrderAndTrash(t *testing.T) {
 	if n, _, err := c.EmptyTrash(ctx, ""); err != nil || n != 2 {
 		t.Errorf("empty: %d %v", n, err)
 	}
-	if left, err := c.List(ctx); err != nil || len(left) != 1 {
+	if left, _, err := c.list(ctx); err != nil || len(left) != 1 {
 		t.Errorf("live files after emptying the trash: %v %v", left, err)
 	}
 }
@@ -286,7 +285,7 @@ func TestPullDuringReplace(t *testing.T) {
 }
 
 // The replacement finishes between pull's listing and its read of the list: the old files
-// must not disappear without the new one.
+// must not be left out without the new one.
 func TestPullListsAgain(t *testing.T) {
 	f, c := setup(t)
 	a, b := t.TempDir(), t.TempDir()
@@ -294,7 +293,6 @@ func TestPullListsAgain(t *testing.T) {
 	write(t, a, dirA+"part-2.parquet", "two")
 	write(t, a, dirA+store.SupersededFile, "part-0.parquet\n")
 	push(t, c, a, "a")
-	pull(t, c, b, "b")
 	var once sync.Once
 	f.hook = func(_ http.ResponseWriter, method, key string) bool {
 		if method == "GET" && strings.HasSuffix(key, store.SupersededFile) {
@@ -313,22 +311,49 @@ func TestPullListsAgain(t *testing.T) {
 	}
 }
 
+// The owner merges again during a pull: the new file is gone before it is here, so the old one stays.
 func TestPullSkipsVanishedObject(t *testing.T) {
 	f, c := setup(t)
-	for i := range 3 {
-		f.objects[fmt.Sprintf("p/%spart-%d.parquet", dirA, i)] = "x"
-	}
+	b := t.TempDir()
+	write(t, b, dirA+"part-1.parquet", "old")
+	f.objects["p/"+dirA+"compact-1.parquet"] = "new"
+	f.objects["p/"+dirA+store.SupersededFile] = "part-1.parquet\n"
 	f.hook = func(_ http.ResponseWriter, method, key string) bool {
-		if method == "GET" && strings.HasSuffix(key, "part-1.parquet") {
+		if method == "GET" && strings.HasSuffix(key, "compact-1.parquet") {
 			f.mu.Lock()
 			delete(f.objects, key)
 			f.mu.Unlock()
 		}
 		return false
 	}
-	b := t.TempDir()
-	if st := pull(t, c, b, "b"); st.Downloaded != 2 {
-		t.Errorf("pull: %+v", st)
+	if st := pull(t, c, b, "b"); st.Downloaded+st.Deleted != 0 || files(t, b) != dirA+"part-1.parquet" {
+		t.Errorf("pull: %+v, have %q", st, files(t, b))
+	}
+}
+
+// The bucket is emptied, or another one is set. What this machine has of the others may be the
+// last copy.
+func TestPullKeepsFilesOfAnEmptyBucket(t *testing.T) {
+	f, c := setup(t)
+	a, b := t.TempDir(), t.TempDir()
+	write(t, a, dirA+"part-1.parquet", "one")
+	push(t, c, a, "a")
+	pull(t, c, b, "b")
+	clear(f.objects)
+	if st := pull(t, c, b, "b"); st.Deleted != 0 || files(t, b) != files(t, a) {
+		t.Errorf("pull: %+v, have %q", st, files(t, b))
+	}
+}
+
+func TestPushKeepsTheBucketCopyOfADamagedFile(t *testing.T) {
+	f, c := setup(t)
+	a := t.TempDir()
+	write(t, a, dirA+"part-1.parquet", "one")
+	push(t, c, a, "a")
+	write(t, a, dirA+"part-1.parquet", "")
+	write(t, a, dirA+"part-2.parquet", "two")
+	if _, err := c.Push(t.Context(), a, "a"); err == nil || f.objects["p/"+dirA+"part-1.parquet"] != "one" || f.objects["p/"+dirA+"part-2.parquet"] != "two" {
+		t.Errorf("%v; bucket: %v", err, f.objects)
 	}
 }
 

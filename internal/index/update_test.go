@@ -113,7 +113,10 @@ func TestUpdateIsLikeABuild(t *testing.T) {
 		do         func() error
 	}{
 		{"first", "2026-03", func() error { return nil }},
-		{"an old month repacked", "2026-03", func() error { _, _, err := store.Repack(months[:1], t.Logf); return err }},
+		{"an old month merged again", "2026-03", func() error {
+			addRow(t, root, "late", "2026-01", trace.Row{SessionID: "untimed", Source: "b", Type: "user", Role: "user", Text: "late", Raw: "{}"})
+			return store.Compact(months[:1], t.Logf)
+		}},
 		{"the last month removed", "2026-02", func() error { return os.RemoveAll(months[2]) }},
 	} {
 		if err := step.do(); err != nil {

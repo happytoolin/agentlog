@@ -3,10 +3,8 @@ package store
 import (
 	"fmt"
 	"math/rand/v2"
-	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -23,7 +21,7 @@ func noise(r *rand.Rand, n int) string {
 	return string(b)
 }
 
-func TestRepackPutsRepeatsTogether(t *testing.T) {
+func TestMergePutsRepeatsTogether(t *testing.T) {
 	root := t.TempDir()
 	r := rand.New(rand.NewPCG(1, 2))
 	images := make([]string, 40)
@@ -52,9 +50,9 @@ func TestRepackPutsRepeatsTogether(t *testing.T) {
 			add(fmt.Sprintf(`{"session":%d,"image":"%s"}`, s, img), true)
 			add(fmt.Sprintf(`{"session":%d,"title":"title %d"}`, s, i), false)
 		}
-	}
-	if err := w.Flush(); err != nil {
-		t.Fatal(err)
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	dir := Partition{"claude", "m", "2026-01"}.Dir(root)
 	rows := func() []string {
@@ -74,11 +72,13 @@ func TestRepackPutsRepeatsTogether(t *testing.T) {
 		return out
 	}
 	want := rows()
-	before, after, err := Repack([]string{dir}, t.Logf)
-	if err != nil {
+	files, _ := filepath.Glob(filepath.Join(dir, "*.parquet"))
+	before := sizeOf(files)
+	if err := Compact([]string{dir}, t.Logf); err != nil {
 		t.Fatal(err)
 	}
-	if after > before*2/5 {
+	files, _ = filepath.Glob(filepath.Join(dir, "*.parquet"))
+	if after := sizeOf(files); after > before*2/5 {
 		t.Errorf("%d bytes, from %d: the repeats still take space", after, before)
 	}
 	if got := rows(); !slices.Equal(got, want) {
@@ -90,7 +90,6 @@ func TestRepackPutsRepeatsTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	files, _ := filepath.Glob(filepath.Join(dir, "*.parquet"))
 	if len(files) != 1 {
 		t.Fatalf("want one file, have %v", files)
 	}
@@ -102,16 +101,9 @@ func TestRepackPutsRepeatsTogether(t *testing.T) {
 	if !sorted {
 		t.Error("rows without a time changed their order")
 	}
-	if b, _, err := Repack([]string{dir}, t.Logf); err != nil || b != 0 {
-		t.Errorf("repacked a second time: %d bytes, %v", b, err)
-	}
-	sup, err := os.ReadFile(filepath.Join(dir, SupersededFile))
-	if err != nil || strings.Count(string(sup), "\n") != 1 {
-		t.Errorf("superseded files: %q, %v", sup, err)
-	}
 }
 
-func TestRepackKeepsTheOrderOfCursor(t *testing.T) {
+func TestMergeKeepsTheOrderOfCursor(t *testing.T) {
 	root := t.TempDir()
 	r := rand.New(rand.NewPCG(3, 4))
 	images := []string{noise(r, 40<<10), noise(r, 40<<10)}
@@ -121,6 +113,11 @@ func TestRepackKeepsTheOrderOfCursor(t *testing.T) {
 	}
 	defer w.Close()
 	for i := range 20 {
+		if i == 10 {
+			if err := w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := w.Add(Partition{"cursor", "m", "2026-01"}, &trace.Row{Agent: "cursor", Machine: "m", SessionID: "s", Source: "a", LineNo: int64(i),
 			Raw: `{"image":"` + images[i%2] + `"}`}); err != nil {
 			t.Fatal(err)
@@ -130,7 +127,7 @@ func TestRepackKeepsTheOrderOfCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := Partition{"cursor", "m", "2026-01"}.Dir(root)
-	if _, _, err := Repack([]string{dir}, t.Logf); err != nil {
+	if err := Compact([]string{dir}, t.Logf); err != nil {
 		t.Fatal(err)
 	}
 	q, err := Open(root)
@@ -143,51 +140,5 @@ func TestRepackKeepsTheOrderOfCursor(t *testing.T) {
 		Quote(filepath.ToSlash(files[0]))+", file_row_number=true)", 1, 0)
 	if err != nil || res.Rows[0][0] != true {
 		t.Fatalf("the order changed: %v, %v", res, err)
-	}
-}
-
-func TestOrder(t *testing.T) {
-	id := func(names string) (s string) {
-		for _, n := range names {
-			s += fmt.Sprintf("%016x%08x", n, 2000)
-		}
-		return s
-	}
-	for _, c := range []struct {
-		rows []string
-		want []int32
-	}{
-		{[]string{"", "", ""}, []int32{0, 1, 2}},
-		{[]string{"a", "b", "a", "b"}, []int32{0, 2, 1, 3}},
-		{[]string{"a", "", "a", "", "a"}, []int32{0, 2, 4, 1, 3}},
-		{[]string{"a", "b", "ab", "xy", "abc", "c"}, []int32{0, 1, 2, 4, 5, 3}}, // a tie goes after the later row
-		{[]string{"aa"}, []int32{0}},
-	} {
-		var o order
-		for _, r := range c.rows {
-			o.add(id(r), 5000, true)
-		}
-		if got := o.rows(); !slices.Equal(got, c.want) {
-			t.Errorf("%q: got %v, want %v", c.rows, got, c.want)
-		}
-	}
-}
-
-func TestLongStrings(t *testing.T) {
-	long := strings.Repeat("x", minRepeat)
-	for _, c := range []struct {
-		in   string
-		want []string
-	}{
-		{`{"a":"` + long + `","b":"short"}`, []string{long}},
-		{`{"a":"\"` + long + `\\","` + long + `":1}`, []string{`\"` + long + `\\`, long}},
-		{`{"a":"` + long, nil}, // a line that was cut off
-		{``, nil},
-	} {
-		var got []string
-		longStrings(c.in, func(s string) { got = append(got, s) })
-		if !slices.Equal(got, c.want) {
-			t.Errorf("%.40q: got %d strings, want %d", c.in, len(got), len(c.want))
-		}
 	}
 }

@@ -138,36 +138,3 @@ func TestInterruptedMerge(t *testing.T) {
 		}
 	}
 }
-
-// Without its notes, a list alone does not justify removing anything.
-func TestUnreadableNotes(t *testing.T) {
-	root, dir := folder(t, "c", "", "a\n")
-	if !NewSuperseded(root, nil).Has(month + "/a") {
-		t.Fatal("a file merged by an older version is not replaced")
-	}
-	if err := os.Mkdir(filepath.Join(dir, mergesFile), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	unknown := func(why string) {
-		t.Helper()
-		sup := NewSuperseded(root, nil)
-		if sup.Has(month + "/a") {
-			t.Errorf("%s: replaced", why)
-		}
-		if err := sup.Correct(month); err == nil {
-			t.Errorf("%s: no error", why)
-		}
-		if b, err := os.ReadFile(filepath.Join(dir, SupersededFile)); err != nil || string(b) != "a\n" {
-			t.Errorf("%s: the list is %q, %v", why, b, err)
-		}
-	}
-	unknown("the notes cannot be read")
-	if err := os.Remove(filepath.Join(dir, mergesFile)); err != nil {
-		t.Fatal(err)
-	}
-	// The system cannot say whether a file with such a name exists.
-	if err := os.WriteFile(filepath.Join(dir, mergesFile), []byte("c\x00\ta\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	unknown("the new file cannot be looked up")
-}

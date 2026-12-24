@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -30,6 +31,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awscfg "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -66,7 +68,9 @@ func New(ctx context.Context, c *config.Config) (*Client, error) {
 	if region == "" {
 		region = "auto"
 	}
-	opts := []func(*awscfg.LoadOptions) error{awscfg.WithRegion(region)}
+	// Without a limit, a server that takes requests and never answers would hold the lock for good.
+	client := awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) { t.ResponseHeaderTimeout = 2 * time.Minute })
+	opts := []func(*awscfg.LoadOptions) error{awscfg.WithRegion(region), awscfg.WithHTTPClient(client)}
 	if keys.ID != "" {
 		opts = append(opts, awscfg.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(keys.ID, keys.Secret, keys.Token)))
 	}
@@ -96,12 +100,6 @@ type Object struct {
 	Size int64
 }
 
-// List returns every Parquet object under the prefix (excluding .trash/).
-func (c *Client) List(ctx context.Context) (map[string]Object, error) {
-	files, _, err := c.list(ctx)
-	return files, err
-}
-
 // Accept only the layout agentlog writes, even in a shared bucket.
 var partitionKey = regexp.MustCompile(`^agent=[a-zA-Z0-9_-]+/machine=[a-z0-9-]+(?:\.[^/\\:\x00-\x1f]+)?/month=(?:[0-9]{4}-(?:0[1-9]|1[0-2])|unknown)/(?:\.superseded|(?:part|compact)-[a-zA-Z0-9_.-]+\.parquet)$`)
 var deletionMachine = regexp.MustCompile("^[a-z0-9][a-z0-9-]*$")
@@ -129,92 +127,25 @@ func (c *Client) list(ctx context.Context) (map[string]Object, map[string]int64,
 	return out, lists, nil
 }
 
-// live returns the files without those that a newer file has replaced, by the bucket's
-// .superseded lists.
-//
-// A merge takes all files of its folder, so a list that names every file there is belongs to a
-// merge whose new file is missing: versions up to 0.0.3 wrote the list first. Some of the files
-// may have been replaced before that, and by the list alone nobody can tell which. live leaves
-// these files out too, and returns them apart: what is there locally must stay as it is until the
-// owner has merged again. A single file with the last name in the list is clear, because that name
-// came with the unfinished merge: no other file replaced it.
-func (c *Client) live(ctx context.Context, files map[string]Object, lists map[string]int64) (rest, unclear map[string]Object, err error) {
-	read := map[string][]byte{}
-	replaced := map[string]bool{} // files next to a newer one in any of the listings
-	for range 5 {
-		folder := map[string][]string{}
-		for k := range files {
-			folder[path.Dir(k)] = append(folder[path.Dir(k)], k)
+// replaced returns the files that the .superseded lists of these folders name.
+func (c *Client) replaced(ctx context.Context, dirs []string) (map[string]bool, error) {
+	var mu sync.Mutex
+	out := map[string]bool{}
+	return out, parallel(ctx, dirs, 8, func(dir string) error {
+		key := c.prefix + dir + "/" + store.SupersededFile
+		o, err := c.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: &c.bucket, Key: &key})
+		if err != nil {
+			return fmt.Errorf("download %s: %w", key, err)
 		}
-		var dirs []string // whose list is new, or has grown since it was read
-		for d := range folder {
-			if size, ok := lists[d]; ok && (read[d] == nil || int64(len(read[d])) != size) {
-				dirs = append(dirs, d)
-			}
+		defer o.Body.Close()
+		b, err := io.ReadAll(o.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		for _, n := range strings.Fields(string(b)) {
+			out[dir+"/"+n] = true
 		}
-		var mu sync.Mutex
-		if err := parallel(ctx, dirs, 8, func(d string) error {
-			b, err := c.readList(ctx, d)
-			mu.Lock()
-			defer mu.Unlock()
-			read[d] = append([]byte{}, b...)
-			return err
-		}); err != nil {
-			return nil, nil, err
-		}
-		var old []string
-		unclear := map[string]Object{}
-		named := false // whether a list has files of this listing
-		for d, b := range read {
-			names, last := map[string]bool{}, ""
-			for _, n := range strings.Fields(string(b)) {
-				last = d + "/" + n
-				names[last] = true
-			}
-			var in []string
-			for _, k := range folder[d] {
-				if names[k] {
-					in = append(in, k)
-				}
-			}
-			named = named || len(in) > 0
-			if len(folder[d]) == 1 && folder[d][0] == last && !replaced[last] {
-				continue
-			}
-			old = append(old, in...)
-			for _, k := range in {
-				if len(in) == len(folder[d]) {
-					unclear[k] = files[k]
-				} else {
-					replaced[k] = true
-				}
-			}
-		}
-		if len(dirs) == 0 || !named {
-			for _, k := range old {
-				delete(files, k)
-			}
-			return files, unclear, nil
-		}
-		// A list is uploaded after the files that replace its entries, so a listing made after
-		// reading it has them; the first listing may not. If a list has changed by then, there
-		// was another merge, and its files are in this listing too: read that list again.
-		var err error
-		if files, lists, err = c.list(ctx); err != nil {
-			return nil, nil, err
-		}
-	}
-	return nil, nil, errors.New("another machine keeps replacing files in the bucket. Retry sync")
-}
-
-func (c *Client) readList(ctx context.Context, dir string) ([]byte, error) {
-	key := c.prefix + dir + "/" + store.SupersededFile
-	o, err := c.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: &c.bucket, Key: &key})
-	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", key, err)
-	}
-	defer o.Body.Close()
-	return io.ReadAll(o.Body)
+		return err
+	})
 }
 
 // Check verifies the bucket can be listed and written.
@@ -257,11 +188,12 @@ func machineOf(key string) string {
 	return strings.TrimPrefix(parts[1], "machine=")
 }
 
-// Stats counts what a sync did. Unclear are folders that pull left alone, see live.
-type Stats struct{ Uploaded, Downloaded, Deleted, Restored, Bytes, Unclear int64 }
+// Stats counts what a sync did.
+type Stats struct{ Uploaded, Downloaded, Deleted, Restored, Bytes int64 }
 
-// Push uploads this machine's files that are missing or differ on the bucket, and moves
-// this machine's remote files that compaction or redaction replaced to the trash.
+// Push uploads this machine's files that are missing on the bucket, and moves this machine's
+// remote files that compaction or redaction replaced to the trash. A store file never changes, so
+// if the bucket has it with another size, one of them is damaged: push reports it and keeps both.
 func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) {
 	local, err := localFiles(root, func(m string) bool { return store.IsOwn(m, machine) })
 	if err != nil {
@@ -276,11 +208,14 @@ func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) 
 	var todo []string
 	left := map[string]int{} // uploads left per folder
 	dirs := map[string]bool{}
+	var damaged []error
 	for k, size := range local {
 		dirs[path.Dir(k)] = true
-		if r, ok := remote[k]; !ok || r.Size != size {
+		if r, ok := remote[k]; !ok {
 			todo = append(todo, k)
 			left[path.Dir(k)]++
+		} else if r.Size != size {
+			damaged = append(damaged, fmt.Errorf("%s has %d bytes here and %d in the bucket, so one is damaged. Remove that one and sync again", k, size, r.Size))
 		}
 	}
 	for d := range dirs {
@@ -353,7 +288,7 @@ func (c *Client) Push(ctx context.Context, root, machine string) (Stats, error) 
 		}
 		st.Deleted++
 	}
-	return st, nil
+	return st, errors.Join(damaged...)
 }
 
 func (c *Client) upload(ctx context.Context, root, k string) (int64, error) {
@@ -380,10 +315,11 @@ func (c *Client) upload(ctx context.Context, root, k string) (int64, error) {
 	return fi.Size(), nil
 }
 
-// Pull downloads the other machines' files that are missing or differ locally, and
-// removes local copies of other machines' files that are gone or replaced remotely. It also restores
-// this machine's own files that are on the bucket but missing locally and were not merged
-// by compaction (for example after the store folder was lost).
+// Pull downloads the other machines' files that are missing or differ locally. It removes a local
+// copy only if the list of its owner says that it was replaced and the new file is here: that a
+// file is missing in the bucket is not enough, because the copy may then be the last one. Pull
+// also restores this machine's own files that are on the bucket but missing locally and were not
+// merged by compaction (for example after the store folder was lost).
 func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return Stats{}, err
@@ -397,30 +333,48 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 	if err != nil {
 		return Stats{}, err
 	}
-	remote, unclear, err := c.live(ctx, remote, lists)
+	own := func(k string) bool { return store.IsOwn(machineOf(k), machine) }
+	local, err := localFiles(root, func(string) bool { return true })
 	if err != nil {
 		return Stats{}, err
 	}
-	local, err := localFiles(root, func(m string) bool { return !store.IsOwn(m, machine) })
+	differ := map[string]bool{} // folders
+	for k, r := range remote {
+		if size, ok := local[k]; !ok || !own(k) && size != r.Size {
+			differ[path.Dir(k)] = true
+		}
+	}
+	for k := range local {
+		if _, ok := remote[k]; !ok && !own(k) {
+			differ[path.Dir(k)] = true
+		}
+	}
+	var read []string
+	for d := range differ {
+		if _, ok := lists[d]; ok {
+			read = append(read, d)
+		}
+	}
+	replaced, err := c.replaced(ctx, read)
 	if err != nil {
 		return Stats{}, err
 	}
-	unclearDirs := map[string]int{}
-	for k := range unclear {
-		unclearDirs[path.Dir(k)]++
-	}
-	for k, o := range unclear {
-		// The only file of an own folder is the last copy of its rows, if it is not here either.
-		if d := path.Dir(k); unclearDirs[d] == 1 && store.IsOwn(machineOf(k), machine) {
-			remote[k] = o
-			delete(unclearDirs, d)
+	if len(read) > 0 {
+		// Push uploads a new file before the list that names the old ones. So a listing made after
+		// reading the lists has every file that replaced another.
+		if remote, _, err = c.list(ctx); err != nil {
+			return Stats{}, err
 		}
 	}
 	sup := store.NewSuperseded(root, func(k string) bool { _, ok := remote[k]; return ok })
-	st := Stats{Unclear: int64(len(unclearDirs))}
+	var st Stats
 	var todo []string
+	complete := map[string]bool{} // folders with every file that is not replaced
 	for k, r := range remote {
-		if store.IsOwn(machineOf(k), machine) {
+		if replaced[k] {
+			continue
+		}
+		if own(k) {
 			if _, err := archive.Stat(filepath.FromSlash(k)); err != nil && !os.IsNotExist(err) {
 				return st, err
 			} else if os.IsNotExist(err) && !sup.Has(k) {
@@ -429,6 +383,7 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 			}
 			continue
 		}
+		complete[path.Dir(k)] = true
 		if size, ok := local[k]; !ok || size != r.Size {
 			todo = append(todo, k)
 		}
@@ -442,8 +397,11 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 		key := c.prefix + k
 		out, err := c.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: &c.bucket, Key: &key})
 		var gone *types.NoSuchKey
-		if errors.As(err, &gone) {
-			return nil // replaced since the listing: the next pull gets the new file
+		if errors.As(err, &gone) { // replaced since the listing: the next pull gets the new file
+			mu.Lock()
+			complete[path.Dir(k)] = false
+			mu.Unlock()
+			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("download %s: %w", k, err)
@@ -483,7 +441,7 @@ func (c *Client) Pull(ctx context.Context, root, machine string) (Stats, error) 
 		return st, err
 	}
 	for k := range local {
-		if _, ok := remote[k]; !ok && unclearDirs[path.Dir(k)] == 0 {
+		if !own(k) && replaced[k] && complete[path.Dir(k)] {
 			if err := archive.Remove(filepath.FromSlash(k)); err != nil {
 				return st, err
 			}

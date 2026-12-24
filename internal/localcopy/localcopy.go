@@ -11,7 +11,7 @@ import (
 	"github.com/happytoolin/agentlog/internal/store"
 )
 
-// Mirror copies new or changed Parquet files from src to dst. It removes a file from dst
+// Mirror copies Parquet files that dst does not have from src. It removes a file from dst
 // only when src shows it is obsolete: for this machine's partitions, when compaction
 // recorded it as merged; for other machines, when src has files of that machine but not
 // this one (it was merged on its own machine and pulled away). A lost or empty src, or a
@@ -34,14 +34,11 @@ func Mirror(src, dst, machine string) (copied, removed int, err error) {
 		want[rel] = true
 		machines[machineOf(rel)] = true
 		d := filepath.Join(dst, filepath.FromSlash(rel))
-		if di, err := os.Stat(d); err == nil && di.Size() == fi.Size() && di.ModTime().Equal(fi.ModTime()) {
+		if di, err := os.Stat(d); err == nil && di.Size() == fi.Size() {
 			continue
 		}
 		if err := copyFile(f, d); err != nil {
 			return copied, removed, fmt.Errorf("copy %s: %w", rel, err)
-		}
-		if err := os.Chtimes(d, fi.ModTime(), fi.ModTime()); err != nil {
-			return copied, removed, err
 		}
 		copied++
 	}

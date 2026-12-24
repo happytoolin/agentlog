@@ -49,8 +49,7 @@ Data:
   agentlog ingest                     only read new transcript lines into the local store
   agentlog import [source...]         one-time import of old traces (see agentlog sources)
   agentlog push | pull                only the S3 part of sync
-  agentlog compact [YYYY-MM...]       merge this machine's partitions into one file each (--repack: also
-                                      rewrite the files of older versions to take less space)
+  agentlog compact [YYYY-MM...]       merge this machine's partitions into one file each
   agentlog index [--rebuild]          update the local search index (sync does this too)
   agentlog redact [--check]           remove secrets from stored files (sync does this once per rule change)
   agentlog trash [list|empty]         files push replaced in the bucket, kept in .trash/
@@ -304,7 +303,6 @@ func stamp() string { return time.Now().Format("2006-01-02 15:04:05") }
 
 func cmdCompact(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("compact", flag.ExitOnError)
-	repack := fs.Bool("repack", false, "also rewrite merged files of older versions so that they take less space")
 	months := parseInterspersed(fs, args)
 	return withConfig(func(c *config.Config) error {
 		return locked(func() error {
@@ -313,17 +311,6 @@ func cmdCompact(ctx context.Context, args []string) error {
 			}
 			if err := doCompact(c, months, false); err != nil {
 				return err
-			}
-			if *repack {
-				before, after, err := store.Repack(ownMonths(c, months, false), logf(false))
-				if err != nil {
-					return err
-				}
-				if before == 0 {
-					fmt.Println("nothing to repack")
-				} else {
-					fmt.Printf("repacked: %.2f GiB -> %.2f GiB\n", float64(before)/(1<<30), float64(after)/(1<<30))
-				}
 			}
 			return doIndex(ctx, c, false, false)
 		})
@@ -394,9 +381,6 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 		}
 		if !quiet || st.Downloaded+st.Deleted > 0 {
 			fmt.Printf("%s pull: %d files downloaded (%.1f MiB), %d removed\n", stamp(), st.Downloaded, float64(st.Bytes)/(1<<20), st.Deleted)
-		}
-		if st.Unclear > 0 {
-			fmt.Printf("%s pull: %d folders left as they are, because replacing files in them was not finished\n", stamp(), st.Unclear)
 		}
 		if st.Restored > 0 {
 			fmt.Printf("%s pull: restored %d of this machine's files that were missing from the local store\n", stamp(), st.Restored)

@@ -29,12 +29,6 @@ import (
 // whole chat, so the order in the file is the only one there is.
 var inFileOrder = []string{"cursor", "cursor-ide"}
 
-// layoutKey is the Parquet metadata key that marks arranged files.
-const (
-	layoutKey     = "agentlog_layout"
-	layoutVersion = "2"
-)
-
 const (
 	// minRepeat is the length from which a repeated string is worth moving a row.
 	minRepeat = 1024
@@ -103,7 +97,7 @@ func writeArranged(db *sql.DB, body, file, out string, move bool, mark string, f
 			return err
 		}
 	}
-	err = write("SELECT "+columnNames()+" FROM read_parquet(["+quotedList(files)+"], hive_partitioning=false)", out, compactOptions+metadata(true, mark, forms...))
+	err = write("SELECT "+columnNames()+" FROM read_parquet(["+quotedList(files)+"], hive_partitioning=false)", out, compactOptions+metadata(mark, forms...))
 	if _, e := db.Exec(fmt.Sprintf("SET threads=%d", CompactLimits.Threads)); err == nil {
 		err = e
 	}
