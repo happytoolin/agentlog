@@ -27,7 +27,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "12" // 12: larger text blocks (512 KiB)
+const version = "13" // 13: the times of the folder and branch of a session
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -40,6 +40,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, content='texts', content
 	tokenize="unicode61 remove_diacritics 2");
 CREATE TABLE IF NOT EXISTS ses(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, machine TEXT NOT NULL, session TEXT NOT NULL,
 	sub INTEGER DEFAULT 0, cwd TEXT, branch TEXT, started INTEGER, ended INTEGER, events INTEGER, title TEXT, first_prompt TEXT,
+	cwd_ts INTEGER, branch_ts INTEGER, -- when the session was last in cwd and on branch
 	model INTEGER, exact INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(agent, machine, session));
 CREATE TABLE IF NOT EXISTS srcs(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL);
@@ -254,7 +255,18 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 			drop = append(drop, id)
 		}
 	}
+	// An update that failed after it removed files did not clean up behind them. Which sessions
+	// they held is not known any more, so all are looked at again.
+	var unclean bool
+	if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM meta WHERE k = 'orphans')").Scan(&unclean); err != nil {
+		return nil, err
+	}
 	touched := map[int64]bool{}
+	if unclean {
+		if err := allSessions(db, touched); err != nil {
+			return nil, err
+		}
+	}
 	if err := touchedBy(db, drop, touched); err != nil {
 		return nil, err
 	}
@@ -280,7 +292,7 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 			return nil, fmt.Errorf("index schema: %w", err)
 		}
 	}
-	if st.Removed > 0 {
+	if st.Removed > 0 || unclean {
 		if err := dropOrphans(db); err != nil {
 			return nil, err
 		}
@@ -372,6 +384,24 @@ func touchedBy(db *sql.DB, files []int64, out map[int64]bool) error {
 	return nil
 }
 
+func allSessions(db *sql.DB, out map[int64]bool) error {
+	rows, err := db.Query("SELECT id FROM ses")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sid int64
+		if err := rows.Scan(&sid); err != nil {
+			return err
+		}
+		out[sid] = true
+	}
+	return rows.Err()
+}
+
+// dropFiles removes what came from these files, except their texts: files that replace them
+// often hold the same ones. It leaves a mark for dropOrphans, which removes the rest later.
 func dropFiles(db *sql.DB, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
@@ -388,6 +418,9 @@ func dropFiles(db *sql.DB, ids []int64) error {
 			}
 		}
 	}
+	if _, err := tx.Exec("INSERT OR REPLACE INTO meta VALUES('orphans', '1')"); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -399,6 +432,9 @@ func dropOrphans(db *sql.DB) error {
 	}
 	defer tx.Rollback()
 	if err := dropTexts(tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM meta WHERE k = 'orphans'"); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -513,7 +549,11 @@ func (w *writer) refreshSessions() error {
 	if err != nil {
 		return err
 	}
-	setPlace, err := tx.Prepare(`UPDATE ses SET cwd = coalesce(nullif(?, ''), cwd), branch = coalesce(nullif(?, ''), branch) WHERE id = ?`)
+	// This update may have read only older files of the session, such as a month that was repacked.
+	setPlace, err := tx.Prepare(`UPDATE ses SET
+		cwd = iif(?1 <> '' AND ?2 >= coalesce(cwd_ts, ?2), ?1, cwd), cwd_ts = iif(?1 <> '', max(?2, coalesce(cwd_ts, ?2)), cwd_ts),
+		branch = iif(?3 <> '' AND ?4 >= coalesce(branch_ts, ?4), ?3, branch), branch_ts = iif(?3 <> '', max(?4, coalesce(branch_ts, ?4)), branch_ts)
+		WHERE id = ?5`)
 	if err != nil {
 		return err
 	}
@@ -522,7 +562,7 @@ func (w *writer) refreshSessions() error {
 			return fmt.Errorf("sessions: %w", err)
 		}
 		if pl, ok := w.place[sid]; ok {
-			if _, err := setPlace.Exec(pl.cwd, pl.branch, sid); err != nil {
+			if _, err := setPlace.Exec(pl.cwd, pl.cwdTS, pl.branch, pl.branchTS, sid); err != nil {
 				return err
 			}
 		}
