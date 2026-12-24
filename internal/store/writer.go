@@ -112,10 +112,7 @@ func (w *Writer) add(p Partition, r *trace.Row, filtered bool) error {
 		}
 		*field = v
 	}
-	r.Raw = slim.Line(r.Agent, r.Type, r.Raw)
-	if slim.Dropped(r.Agent, r.Type) {
-		r.Text = ""
-	}
+	r.Raw, r.Text = slim.Active().Line(r.Agent, r.Type, r.Raw), slim.Active().Text(r.Agent, r.Type, r.Text)
 	vals := append([]driver.Value{p.Month}, toDriver(r.Values())...)
 	if err := w.app.AppendRow(vals...); err != nil {
 		return err
@@ -161,7 +158,7 @@ func (w *Writer) Flush() error {
 		tmp := out + ".tmp"
 		cols := columnNames()
 		q := fmt.Sprintf("COPY (SELECT %s FROM buf WHERE agent=%s AND machine=%s AND month=%s) TO %s (%s)",
-			cols, Quote(p.Agent), Quote(p.Machine), Quote(p.Month), Quote(tmp), ParquetOptions+metadata(false, slim.Mark()))
+			cols, Quote(p.Agent), Quote(p.Machine), Quote(p.Month), Quote(tmp), ParquetOptions+metadata(false, slim.Active().Mark()))
 		if _, err := w.conn.ExecContext(ctx, q); err != nil {
 			return fmt.Errorf("write %s: %w", out, err)
 		}
@@ -309,7 +306,7 @@ func Rewrite(dirs []string, filters bool, logf func(string, ...any)) (int, error
 			}
 		}
 		was := sizeOf(parts)
-		dups, err := mergeDir(db, d, parts, how, slim.Enabled(), nil)
+		dups, err := mergeDir(db, d, parts, how, slim.Active().Enabled(), nil)
 		if err != nil {
 			return n, err
 		}
@@ -320,16 +317,34 @@ func Rewrite(dirs []string, filters bool, logf func(string, ...any)) (int, error
 	return n, nil
 }
 
+// SlimMarks returns the marks of all files that match a pattern.
+func SlimMarks(db *sql.DB, glob string) ([]string, error) {
+	rows, err := db.Query("SELECT DISTINCT decode(value) FROM parquet_kv_metadata("+Quote(glob)+") WHERE decode(key) = ?", slimKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var m string
+		if err := rows.Scan(&m); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // toSlim counts the rows that the current settings make smaller, in files that were not written
 // with them.
 func toSlim(db *sql.DB, parts []string) (n int64, err error) {
-	if !slim.Enabled() {
+	if !slim.Active().Enabled() {
 		return 0, nil
 	}
-	if mark, err := slimMark(db, parts); err != nil || mark == slim.Mark() {
+	if mark, err := slimMark(db, parts); err != nil || mark == slim.Active().Mark() {
 		return 0, err
 	}
-	err = db.QueryRow("SELECT count(*) FROM read_parquet([" + quotedList(parts) + "], union_by_name=true) WHERE " + slim.Candidate()).Scan(&n)
+	err = db.QueryRow("SELECT count(*) FROM read_parquet([" + quotedList(parts) + "], union_by_name=true) WHERE " + slim.Active().Candidate()).Scan(&n)
 	return n, err
 }
 
@@ -455,8 +470,11 @@ func eachSecret(db *sql.DB, list string, fn func([]string)) error {
 	return rows.Err()
 }
 
-// slimFn is slim.Line as a function of DuckDB, of the agent, the type and the raw line.
-type slimFn struct{ textFn }
+// slimFn makes slim.Line and slim.Text functions of DuckDB, of the agent, the type and the text.
+type slimFn struct {
+	textFn
+	fn func(o slim.Options, agent, typ, s string) string
+}
 
 func (f slimFn) Config() duckdb.ScalarFuncConfig {
 	c := f.textFn.Config()
@@ -465,9 +483,9 @@ func (f slimFn) Config() duckdb.ScalarFuncConfig {
 	return c
 }
 
-func (slimFn) Executor() duckdb.ScalarFuncExecutor {
+func (f slimFn) Executor() duckdb.ScalarFuncExecutor {
 	return duckdb.ScalarFuncExecutor{RowExecutor: func(v []driver.Value) (any, error) {
-		return slim.Line(v[0].(string), v[1].(string), v[2].(string)), nil
+		return f.fn(slim.Active(), v[0].(string), v[1].(string), v[2].(string)), nil
 	}}
 }
 
@@ -542,7 +560,8 @@ func compactDB() (*sql.DB, error) {
 		err = errors.Join(
 			duckdb.RegisterScalarUDF(conn, string(byRules), textFn{func(s string) (string, error) { return redact.String(s), nil }}),
 			duckdb.RegisterScalarUDF(conn, string(byFilters), textFn{redact.Full}),
-			duckdb.RegisterScalarUDF(conn, "slim", slimFn{}),
+			duckdb.RegisterScalarUDF(conn, "slim_line", slimFn{fn: slim.Options.Line}),
+			duckdb.RegisterScalarUDF(conn, "slim_text", slimFn{fn: slim.Options.Text}),
 			duckdb.RegisterScalarUDF(conn, "long_strings", textFn{listStrings}))
 		conn.Close()
 	}
@@ -574,7 +593,7 @@ const (
 // mergeDir writes the rows of parts (all in folder d) to one new compact file without
 // repeats, records the old files as superseded and removes them. Unless how is keepText, the
 // text and raw columns are redacted on the way, and repeats are found on the redacted raw.
-// With smaller, slim.Line changes the lines too. Rows of the sessions in purge are left out.
+// With smaller, the lines and texts are also made smaller by the current settings. Rows of the sessions in purge are left out.
 //
 // A repeat is the same source line stored twice for one session. The other columns do not count:
 // they are derived from the line, and another version of agentlog may derive them differently.
@@ -600,7 +619,7 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, smaller bool
 			return 0, fmt.Errorf("make %s smaller: %w", d, err)
 		}
 		defer done()
-		from, how, mark = files, keepText, slim.Mark()
+		from, how, mark = files, keepText, slim.Active().Mark()
 		src = fmt.Sprintf("read_parquet([%s], hive_partitioning=false, filename=true, file_row_number=true)", quotedList(files))
 	}
 	rawKey := "raw"
@@ -678,7 +697,7 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, smaller bool
 //
 // DuckDB runs out of memory when several threads hold lines this large, and one takes too long
 // for the images. So DuckDB uses one and goes through the row groups, and before each of them the
-// images in it are converted by several goroutines. slim.Line then finds the results.
+// images in it are converted by several goroutines. slim_line then finds the results.
 func slimFiles(db *sql.DB, parts []string, how rewriteHow) (files []string, done func(), err error) {
 	if TempDir != "" {
 		if err := os.MkdirAll(TempDir, 0o700); err != nil {
@@ -711,9 +730,9 @@ func slimFiles(db *sql.DB, parts []string, how rewriteHow) (files []string, done
 		}
 		switch c {
 		case "raw":
-			e = "slim(coalesce(agent, ''), coalesce(type, ''), " + e + ")"
+			e = "slim_line(coalesce(agent, ''), coalesce(type, ''), " + e + ")"
 		case "text":
-			e = "CASE WHEN " + slim.DroppedSQL() + " THEN NULL ELSE " + e + " END"
+			e = "nullif(slim_text(coalesce(agent, ''), coalesce(type, ''), " + e + "), '')"
 		}
 		cols = append(cols, e+" AS "+c)
 	}
@@ -722,8 +741,12 @@ func slimFiles(db *sql.DB, parts []string, how rewriteHow) (files []string, done
 		if err != nil {
 			return nil, nil, err
 		}
+		source, err := allColumns(db, p)
+		if err != nil {
+			return nil, nil, err
+		}
 		for _, g := range groups {
-			from := fmt.Sprintf("read_parquet(%s, hive_partitioning=false, file_row_number=true) WHERE file_row_number >= %d AND file_row_number < %d", Quote(filepath.ToSlash(p)), g.From, g.To)
+			from := fmt.Sprintf("%s WHERE file_row_number >= %d AND file_row_number < %d", source, g.From, g.To)
 			if err := prepareImages(db, from, how); err != nil {
 				return nil, nil, err
 			}
@@ -756,33 +779,65 @@ func slimFiles(db *sql.DB, parts []string, how rewriteHow) (files []string, done
 	return files, remove, nil
 }
 
+// allColumns returns the rows of a file for DuckDB, with NULL in the columns that it does not have
+// because an older version wrote it.
+func allColumns(db *sql.DB, file string) (string, error) {
+	from := "read_parquet(" + Quote(filepath.ToSlash(file)) + ", hive_partitioning=false, file_row_number=true)"
+	rows, err := db.Query("SELECT column_name FROM (DESCRIBE SELECT * FROM " + from + ")")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return "", err
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	missing := ""
+	for _, c := range strings.Split(trace.Columns, ",") {
+		if f := strings.Fields(c); !have[f[0]] {
+			missing += ", NULL::" + f[1] + " AS " + f[0]
+		}
+	}
+	if missing == "" {
+		return from, nil
+	}
+	return "(SELECT *" + missing + " FROM " + from + ")", nil
+}
+
 // prepareImages converts the images in these rows, several at a time.
 func prepareImages(db *sql.DB, from string, how rewriteHow) error {
-	if !slim.Images() {
+	if !slim.Active().Images {
 		return nil
 	}
-	rows, err := db.Query("SELECT raw FROM " + from + " AND strlen(raw) > 2000")
+	rows, err := db.Query("SELECT coalesce(agent, ''), coalesce(type, ''), raw FROM " + from + " AND strlen(raw) > 2000")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	lines := make(chan string)
+	lines := make(chan [3]string)
 	var wg sync.WaitGroup
 	for range max(1, min(8, runtime.NumCPU()/2)) {
 		wg.Go(func() {
 			for l := range lines {
 				if how == byRules { // like in the line that follows
-					l = redact.String(l)
+					l[2] = redact.String(l[2])
 				}
-				slim.Prepare(l)
+				slim.Active().Prepare(l[0], l[1], l[2])
 			}
 		})
 	}
 	defer wg.Wait()
 	defer close(lines)
 	for rows.Next() {
-		var l string
-		if err := rows.Scan(&l); err != nil {
+		var l [3]string
+		if err := rows.Scan(&l[0], &l[1], &l[2]); err != nil {
 			return err
 		}
 		lines <- l

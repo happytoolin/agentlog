@@ -10,7 +10,9 @@ import (
 	"image/draw"
 	_ "image/jpeg"
 	_ "image/png"
+	"iter"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -22,6 +24,7 @@ const (
 	// What the base64 of a PNG and of a JPEG file starts with.
 	pngStart  = "iVBORw0KGgo"
 	jpegStart = "/9j/"
+	webpStart = "UklGR"
 	// minImage is the length of the base64 from which an image is worth the work.
 	minImage = 2000
 	quality  = 75
@@ -34,103 +37,145 @@ const (
 	maxColour = 5
 )
 
-// shrinkImages stores the images in a line as WebP if that is smaller. It finds them by how
-// they start, in data URLs and in fields of their own, also in JSON inside of strings.
-func shrinkImages(s string) string {
-	var b strings.Builder
-	last := 0
-	starts := find(s, []string{pngStart, jpegStart})
-	for i := 0; ; {
-		from, start := starts.next(i)
-		if from < 0 {
-			break
-		}
-		i = from + len(start)
-		if from == 0 || s[from-1] != '"' && s[from-1] != ',' {
-			continue // in the middle of other data
-		}
-		to := i
-		for to < len(s) && base64Char[s[to]] {
-			to++
-		}
-		if to-from < minImage {
-			i = to
-			continue
-		}
-		typ := typeOf(s, last, from, to)
-		if typ == nil {
-			i = to
-			continue
-		}
-		small := webpOf(s[from:to])
-		i = to
-		if small == "" {
-			continue
-		}
-		// The type stands before or after the image, or there is none.
-		if typ[1] > 0 && typ[0] < from {
-			b.WriteString(s[last:typ[0]] + "webp" + s[typ[1]:from] + small)
-			last = to
-		} else if typ[1] > 0 {
-			b.WriteString(s[last:from] + small + s[to:typ[0]] + "webp")
-			last, i = typ[1], typ[1]
-		} else {
-			b.WriteString(s[last:from] + small)
-			last = to
+// hasImage reports whether a string in s can start with an image.
+func hasImage(s string) bool {
+	return strings.Contains(s, `"`+pngStart) || strings.Contains(s, `"`+jpegStart)
+}
+
+// imageData goes through the base64 of images in s.
+func imageData(s string) iter.Seq2[int, int] {
+	return func(yield func(int, int) bool) {
+		starts := find(s, []string{pngStart, jpegStart})
+		for i := 0; ; {
+			from, start := starts.next(i)
+			if from < 0 {
+				return
+			}
+			to := from + len(start)
+			if from > 0 && base64Char[s[from-1]] {
+				i = to // in the middle of other data
+				continue
+			}
+			for to < len(s) && base64Char[s[to]] {
+				to++
+			}
+			if i = to; to-from >= minImage && !yield(from, to) {
+				return
+			}
 		}
 	}
-	if last == 0 {
-		return s
+}
+
+var dataURL = regexp.MustCompile(`data:image/(png|jpe?g);base64,$`)
+
+// dataURLs converts the images in data URLs. These say themselves what they are, so they can be
+// anywhere, also in JSON inside of a string.
+func (e *edits) dataURLs(s string) {
+	if !strings.Contains(s, ";base64,") {
+		return
 	}
-	b.WriteString(s[last:])
-	return b.String()
+	for from, to := range imageData(s) {
+		start := max(0, from-30)
+		m := dataURL.FindStringSubmatchIndex(s[start:from])
+		if m == nil {
+			continue
+		}
+		if small := webpOf(s[from:to]); small != "" {
+			*e = append(*e, edit{start + m[2], start + m[3], "webp"}, edit{from, to, small})
+		}
+	}
 }
 
 var (
-	dataURL   = regexp.MustCompile(`data:image/(png|jpe?g);base64,$`)
-	mediaType = regexp.MustCompile(`\\*"(?:media_type|mediaType|mime_type|mimeType|type)\\*": ?\\*"image/(png|jpe?g)\\*"`)
-	// generated is the field in which Codex has images that it made, without a type.
-	generated = regexp.MustCompile(`"result\\*": ?\\*"$`)
+	typeNames = []string{"media_type", "mediaType", "mime_type", "mimeType", "type"}
+	pngOrJPEG = regexp.MustCompile(`^image/(png|jpe?g)$`)
+	// generated are the types of the objects in which Codex has images that it made.
+	generated = []string{"image_generation_call", "image_generation_end", "imageGeneration", "Extension"}
 )
 
-// typeOf returns where the name of the format of the image in s[from:to] stands, such as png in
-// image/png. It is {0, 0} for an image that needs none, and nil if the type is not clear: then
-// the image stays as it is, because what reads it would take it for another format.
-func typeOf(s string, last, from, to int) []int {
-	const near = 400 // the other fields of an object with an image are short
-	start := max(last, from-near)
-	before := s[start:from]
-	if s[from-1] == ',' {
-		if m := dataURL.FindStringSubmatchIndex(before); m != nil {
-			return []int{start + m[2], start + m[3]}
+// image converts the image of an object like {"media_type": "image/png", "data": "…"}. Its type is
+// in another field, so it must be clear which image that field is about: there has to be one of
+// each. Otherwise what reads the line would take the image for something else.
+func (e *edits) image(s, agent string, fields []field) {
+	var data, typ []field
+	for _, f := range fields {
+		v := s[f.from:f.to]
+		if strings.HasPrefix(v, pngStart) || strings.HasPrefix(v, jpegStart) || strings.HasPrefix(v, "data:") || strings.HasPrefix(v, webpStart) {
+			data = append(data, f)
+		} else if slices.Contains(typeNames, f.name) && strings.Contains(v, "/") {
+			typ = append(typ, f)
 		}
-		return nil
 	}
-	if !closes(s, to) {
-		return nil
+	if len(data) != 1 || strings.HasPrefix(s[data[0].from:], "data:") {
+		return
 	}
-	own := before
-	if i := strings.LastIndexAny(own, "{}"); i >= 0 {
-		own = own[i:]
+	d := data[0]
+	switch {
+	case len(typ) == 1 && (d.name == "data" || d.name == "base64") && pngOrJPEG.MatchString(s[typ[0].from:typ[0].to]):
+	case len(typ) == 0 && d.name == "result" && agent == "codex":
+		if t, _ := get(s, fields, "type"); !slices.Contains(generated, t) {
+			return
+		}
+	default:
+		return
 	}
-	if m := mediaType.FindAllStringSubmatchIndex(own, 2); len(m) == 1 {
-		at := from - len(own)
-		return []int{at + m[0][2], at + m[0][3]}
-	} else if len(m) > 1 {
-		return nil
+	v := s[d.from:d.to]
+	if len(v) < minImage || strings.HasPrefix(v, webpStart) {
+		return
 	}
-	after := s[to:min(len(s), to+near)]
-	if i := strings.IndexAny(after, "{}"); i >= 0 {
-		after = after[:i]
+	small := webpOf(v)
+	if small == "" {
+		return
 	}
-	if m := mediaType.FindAllStringSubmatchIndex(after, 2); len(m) == 1 {
-		return []int{to + m[0][2], to + m[0][3]}
+	*e = append(*e, edit{d.from, d.to, small})
+	if len(typ) == 1 {
+		*e = append(*e, edit{typ[0].from, typ[0].to, "image/webp"})
 	}
-	if generated.MatchString(before) {
-		return []int{0, 0}
-	}
-	return nil
 }
+
+// finder finds several words in a text, in the order in which they stand there.
+type finder struct {
+	s     string
+	words []string
+	at    []int // where each word comes next: len(s) if it does not, -1 if that is not known
+}
+
+func find(s string, words []string) *finder {
+	f := &finder{s, words, make([]int, len(words))}
+	for i := range f.at {
+		f.at[i] = -1
+	}
+	return f
+}
+
+// next returns the first place of a word from i on, or -1, and the word. i must not get smaller.
+// Each word looks at the text only once, because a line can have thousands of them.
+func (f *finder) next(i int) (int, string) {
+	best := -1
+	for w, word := range f.words {
+		if f.at[w] < i {
+			if at := strings.Index(f.s[i:], word); at < 0 {
+				f.at[w] = len(f.s)
+			} else {
+				f.at[w] = i + at
+			}
+		}
+		if f.at[w] < len(f.s) && (best < 0 || f.at[w] < f.at[best]) {
+			best = w
+		}
+	}
+	if best < 0 {
+		return -1, ""
+	}
+	return f.at[best], f.words[best]
+}
+
+var base64Char = func() (t [256]bool) {
+	for _, c := range "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=" {
+		t[c] = true
+	}
+	return t
+}()
 
 // webpOf returns the base64 of the image as WebP, or "" if it should stay as it is.
 func webpOf(data string) string {
@@ -152,9 +197,9 @@ func webpOf(data string) string {
 
 // Prepare converts the images in a line and keeps the results for a call of Line that follows
 // soon. Unlike Line in DuckDB, it can run for many lines at the same time.
-func Prepare(raw string) {
-	if active.Images {
-		shrinkImages(raw)
+func (o Options) Prepare(agent, typ, raw string) {
+	if o.Images && !o.Dropped(agent, typ) {
+		Options{Images: true}.Line(agent, typ, raw)
 	}
 }
 
@@ -170,7 +215,7 @@ func convert(b []byte) (out []byte) {
 	if err != nil || c.Width < 1 || c.Height < 1 || c.Width > maxSide || c.Height > maxSide || c.Width*c.Height > maxPixels {
 		return nil
 	}
-	if turned(b) || bytes.Contains(b[:min(len(b), 4096)], []byte("acTL")) { // WebP would lose the rotation or the animation
+	if moves(b) { // WebP would lose the rotation or the animation
 		return nil
 	}
 	img, _, err := image.Decode(bytes.NewReader(b))
@@ -217,60 +262,82 @@ func difference(want *image.NRGBA, file []byte) (light, colour, transparency flo
 	}
 	w, h := want.Rect.Dx(), want.Rect.Dy()
 	step := max(1, w*h/60_000)
-	var n float64
+	var pixels, seen float64
 	for i := step / 2; i < w*h; i += step {
 		x, y := i%w, i/w
 		p := want.Pix[want.PixOffset(x, y):]
 		if alpha != nil {
 			a := alpha.A[alpha.AOffset(x, y)]
 			transparency += abs(float64(p[3]) - float64(a))
-			if p[3] < 255 { // the colour of transparent pixels does not matter
-				n++
-				continue
-			}
 		} else if p[3] < 255 {
 			return
 		}
+		pixels++
+		o := float64(p[3]) / 255 // a color counts as much as it can be seen
 		r, g, b := float64(p[0]), float64(p[1]), float64(p[2])
-		light += abs(16 + 0.257*r + 0.504*g + 0.098*b - float64(got.Y[got.YOffset(x, y)]))
+		light += o * abs(16+0.257*r+0.504*g+0.098*b-float64(got.Y[got.YOffset(x, y)]))
 		c := got.COffset(x, y)
-		colour += abs(128 - 0.148*r - 0.291*g + 0.439*b - float64(got.Cb[c]))
-		colour += abs(128 + 0.439*r - 0.368*g - 0.071*b - float64(got.Cr[c]))
-		n++
+		colour += o * abs(128-0.148*r-0.291*g+0.439*b-float64(got.Cb[c]))
+		colour += o * abs(128+0.439*r-0.368*g-0.071*b-float64(got.Cr[c]))
+		seen += o
 	}
-	return light / n, colour / n / 2, transparency / n, true
+	seen = max(seen, 1)
+	return light / seen, colour / seen / 2, transparency / max(pixels, 1), true
 }
 
 func abs(f float64) float64 { return max(f, -f) }
 
-// turned reports whether a JPEG file says in its Exif data that it must be shown rotated.
-func turned(b []byte) bool {
+// moves reports whether a PNG file is animated, or a PNG or JPEG file says in its Exif data that
+// it must be shown rotated.
+func moves(b []byte) bool {
+	if bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n")) {
+		for i := 8; i+12 <= len(b); {
+			n := int(binary.BigEndian.Uint32(b[i:]))
+			if n < 0 || i+12+n > len(b) {
+				return false
+			}
+			switch string(b[i+4 : i+8]) {
+			case "acTL":
+				return true
+			case "eXIf":
+				if rotated(b[i+8 : i+8+n]) {
+					return true
+				}
+			}
+			i += 12 + n
+		}
+		return false
+	}
 	if len(b) < 4 || b[0] != 0xff || b[1] != 0xd8 {
 		return false
 	}
 	for i := 2; i+4 <= len(b) && b[i] == 0xff && b[i+1] != 0xda; {
 		n := int(binary.BigEndian.Uint16(b[i+2:]))
-		if b[i+1] == 0xe1 && i+2+n <= len(b) && bytes.HasPrefix(b[i+4:], []byte("Exif\x00\x00")) {
-			t := b[i+10 : i+2+n]
-			if len(t) < 8 {
-				return false
-			}
-			var o binary.ByteOrder = binary.BigEndian
-			if t[0] == 'I' {
-				o = binary.LittleEndian
-			}
-			at := int(o.Uint32(t[4:]))
-			if at+2 > len(t) || at < 0 {
-				return false
-			}
-			for e, k := at+2, int(o.Uint16(t[at:])); k > 0 && e+12 <= len(t); e, k = e+12, k-1 {
-				if o.Uint16(t[e:]) == 0x0112 {
-					return o.Uint16(t[e+8:]) > 1
-				}
-			}
-			return false
+		if b[i+1] == 0xe1 && i+2+n <= len(b) && n >= 8 && bytes.HasPrefix(b[i+4:], []byte("Exif\x00\x00")) && rotated(b[i+10:i+2+n]) {
+			return true
 		}
 		i += 2 + n
+	}
+	return false
+}
+
+// rotated reads the orientation from Exif data, which has the form of a TIFF file.
+func rotated(t []byte) bool {
+	if len(t) < 8 {
+		return false
+	}
+	var o binary.ByteOrder = binary.BigEndian
+	if t[0] == 'I' {
+		o = binary.LittleEndian
+	}
+	at := int(o.Uint32(t[4:]))
+	if at < 0 || at+2 > len(t) {
+		return false
+	}
+	for e, k := at+2, int(o.Uint16(t[at:])); k > 0 && e+12 <= len(t); e, k = e+12, k-1 {
+		if o.Uint16(t[e:]) == 0x0112 {
+			return o.Uint16(t[e+8:]) > 1
+		}
 	}
 	return false
 }

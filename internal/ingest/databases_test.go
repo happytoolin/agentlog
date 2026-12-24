@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -293,7 +294,7 @@ func TestImagesAreImportedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	database(t, home, ".local/share/goose/sessions/sessions.db", "CREATE TABLE messages(session_id text, role text, content_json text, created_timestamp int)",
-		`INSERT INTO messages VALUES ('s1', 'user', '[{"type":"image","data":"`+base64.StdEncoding.EncodeToString(b.Bytes())+`","mimeType":"image/png"}]', 1783000001)`,
+		`INSERT INTO messages VALUES ('s1', 'user', '[{"type":"image","url":"data:image/png;base64,`+base64.StdEncoding.EncodeToString(b.Bytes())+`"}]', 1783000001)`,
 		`INSERT INTO messages VALUES ('s1', 'user', '[{"type":"text","text":"hello"}]', 1783000002)`)
 	step := func(what string, added int64, images string) {
 		t.Helper()
@@ -314,4 +315,37 @@ func TestImagesAreImportedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	step("rewritten", 0, "[[2 0 1]]")
+	slim.Configure(slim.Options{})
+	step("switched off", 0, "[[2 0 1]]")
+}
+
+// Transcripts that were restored are imported by the contents of their lines alone. Lines that
+// differ only in what is left out are still different lines, and no line comes in twice.
+func TestRestoredLinesAreImportedOnce(t *testing.T) {
+	_, c := setup(t)
+	state := os.Getenv("AGENTLOG_STATE")
+	sources.SetStateDir(state)
+	dir := filepath.Join(sources.RestoredDir(state), ".claude", "projects", "demo")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	thought := func(signature string) string {
+		return `{"type":"assistant","sessionId":"s1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"` + strings.Repeat(signature, 100) + `"}]}}`
+	}
+	text := strings.Join([]string{`{"type":"api-request-blob","sessionId":"s1","body":"everything again"}`, thought("Ab1/"), thought("Cd2/")}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "s1.jsonl"), []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	slim.Configure(slim.Options{Encrypted: true, RequestLogs: true})
+	defer slim.Configure(slim.Options{})
+	for _, want := range []int64{3, 0, 0} {
+		st, err := Import(c, []string{"files"}, t.Logf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st[0].Added != want {
+			t.Errorf("%d new rows, want %d", st[0].Added, want)
+		}
+		same(t, "rows", rows(t, c, "SELECT count(*), count(DISTINCT raw), count(*) FILTER (contains(raw, 'removed') OR contains(raw, 'REMOVED')) FROM t_raw"), "[[3 3 3]]")
+	}
 }

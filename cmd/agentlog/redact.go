@@ -23,14 +23,33 @@ const rewriteVersion = "3" // 3: other forms of the letters s and k in the names
 
 func redactMarker() string { return filepath.Join(config.StateDir(), "redact.done") }
 
+// rewriteMark says what a rewrite does to stored lines now.
+func rewriteMark() string {
+	m := rewriteVersion + ":" + redact.Fingerprint()
+	if s := slim.Active().Mark(); s != "" {
+		m += ":" + s
+	}
+	return m
+}
+
+// newLines runs before lines are written. If the last rewrite was done with other settings, its
+// mark must not stay: these lines are not covered by it if the settings change back.
+func newLines() error {
+	b, err := os.ReadFile(redactMarker())
+	if os.IsNotExist(err) || err == nil && strings.TrimSpace(string(b)) == rewriteMark() {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.Remove(redactMarker())
+}
+
 // doRedact rewrites this machine's partitions that hold secrets by the current rules (or
 // old large row groups). Sync calls it with force unset: it then runs only when the rules
 // changed since the last rewrite. It reports how many partitions were rewritten.
 func doRedact(c *config.Config, force, filters, quiet bool) (int, error) {
-	want := rewriteVersion + ":" + redact.Fingerprint()
-	if m := slim.Mark(); m != "" { // stored lines are made smaller in the same pass
-		want += ":" + m
-	}
+	want := rewriteMark()
 	if !force {
 		if b, err := os.ReadFile(redactMarker()); err == nil && strings.TrimSpace(string(b)) == want {
 			return 0, nil

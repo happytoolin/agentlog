@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,6 +43,7 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 	root := c.StoreDir()
 	haveRaw := map[uint64]struct{}{}
 	have := map[string]bool{}
+	forms := []slim.Options{{}, slim.Active()}
 	g := store.Glob(root, c.Machine)
 	// These databases are the only source of their agent: compare with its rows only.
 	if len(names) == 1 && (names[0] == "opencode" || names[0] == "zcode" || names[0] == "goose") {
@@ -78,6 +80,15 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 			return nil, err
 		}
 		rows.Close()
+		marks, err := store.SlimMarks(db, g)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range marks {
+			if o := slim.FromMark(m); !slices.Contains(forms, o) {
+				forms = append(forms, o)
+			}
+		}
 		rows, err = db.Query(fmt.Sprintf(`SELECT DISTINCT raw->>'$.table', raw->>'$.id', raw->>'$.time_updated'
 			FROM read_parquet(%s) WHERE agent IN ('opencode', 'zcode') AND (type = 'message' OR starts_with(type, 'part/'))`, store.Quote(g)))
 		if err != nil {
@@ -142,15 +153,19 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 			if r.Raw, err = redact.Full(r.Raw); err != nil {
 				return err
 			}
-			// The row is stored in its smaller form, or as it is if it was stored before that was
-			// switched on.
-			k, full := rawKey(slim.Line(r.Agent, r.Type, r.Raw)), rawKey(r.Raw)
-			_, dup := haveRaw[k]
-			if _, was := haveRaw[full]; dup || was {
-				st.Skipped++
-				return nil
+			// The same row can be stored as it is, or in the smaller form of any settings that were
+			// on at some time.
+			typ := r.Type
+			if ev.Parsed && typ == "" {
+				typ = gjson.Get(r.Raw, "type").String()
 			}
-			haveRaw[k] = struct{}{}
+			for _, o := range forms {
+				if _, dup := haveRaw[rawKey(o.Line(r.Agent, typ, r.Raw))]; dup {
+					st.Skipped++
+					return nil
+				}
+			}
+			haveRaw[rawKey(r.Raw)] = struct{}{}
 			if ev.Parsed {
 				j := gjson.Parse(r.Raw)
 				if !gjson.Valid(r.Raw) {
