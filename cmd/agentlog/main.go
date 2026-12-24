@@ -371,6 +371,15 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 	if err != nil {
 		return err
 	}
+	cl.BeforeRestore = func() error {
+		// A recovered partition may have been backed up before a rules change or a purge.
+		for _, m := range []string{redactMarker(), purgeMarker()} {
+			if err := os.Remove(m); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+		return nil
+	}
 	var errs []error
 	if push {
 		st, err := cl.Push(ctx, c.StoreDir(), c.Machine)
@@ -390,9 +399,8 @@ func doS3(ctx context.Context, c *config.Config, push, pull, quiet bool) error {
 			fmt.Printf("%s pull: %d files downloaded (%.1f MiB), %d removed\n", stamp(), st.Downloaded, float64(st.Bytes)/(1<<20), st.Deleted)
 		}
 		if st.Restored > 0 {
-			// A recovered partition may have been backed up before a rules change.
-			if e := os.Remove(redactMarker()); e != nil && !os.IsNotExist(e) {
-				return fmt.Errorf("%w: invalidate redaction marker: %w", errRestoreRewrite, e)
+			if e := doPurge(c); e != nil {
+				return fmt.Errorf("%w: %w", errRestoreRewrite, e)
 			}
 			if _, e := doRedact(c, true, false, quiet); e != nil {
 				return fmt.Errorf("%w: %w", errRestoreRewrite, e)

@@ -113,7 +113,7 @@ func TestCompactRecordsSuperseded(t *testing.T) {
 	if len(after) != 1 || !strings.HasPrefix(filepath.Base(after[0]), "compact-") {
 		t.Fatalf("after two compactions: %v", after)
 	}
-	sup := NewSuperseded(root)
+	sup := NewSuperseded(root, nil)
 	for _, p := range before {
 		rel, _ := filepath.Rel(root, p)
 		if !sup.Has(filepath.ToSlash(rel)) {
@@ -171,7 +171,7 @@ func TestRewriteRedacts(t *testing.T) {
 		t.Errorf("clean folder was rewritten: %v -> %v", cleanBefore, cleanAfter)
 	}
 	rel, _ := filepath.Rel(root, before[0])
-	if !NewSuperseded(root).Has(filepath.ToSlash(rel)) {
+	if !NewSuperseded(root, nil).Has(filepath.ToSlash(rel)) {
 		t.Error("the unredacted file is not recorded as superseded")
 	}
 	q, err := Open(root)

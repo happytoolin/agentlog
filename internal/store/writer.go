@@ -506,6 +506,7 @@ const (
 // A repeat is the same source line stored twice for one session. The other columns do not count:
 // they are derived from the line, and another version of agentlog may derive them differently.
 // The session does, because one line can stand for several, such as the record of a T3 thread.
+// The last one stays: when such a record changes and changes back, it has the current title.
 func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, purge []string) (int64, error) {
 	sort.Strings(parts)
 	src := fmt.Sprintf("read_parquet([%s], hive_partitioning=false, union_by_name=true, filename=true, file_row_number=true)",
@@ -520,7 +521,7 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, purge []stri
 	if _, err := db.Exec(`CREATE OR REPLACE TEMP TABLE dup AS
 		SELECT fname, rn FROM (
 			SELECT filename AS fname, file_row_number AS rn,
-				row_number() OVER (PARTITION BY session_id, source, line_no, md5(` + rawKey + `) ORDER BY filename, file_row_number) AS k
+				row_number() OVER (PARTITION BY session_id, source, line_no, md5(` + rawKey + `) ORDER BY filename DESC, file_row_number DESC) AS k
 			FROM ` + src + ` WHERE raw IS NOT NULL
 		) WHERE k > 1`); err != nil {
 		return 0, fmt.Errorf("compact %s: find repeats: %w", d, err)
@@ -564,128 +565,77 @@ func mergeDir(db *sql.DB, d string, parts []string, how rewriteHow, purge []stri
 			return 0, errors.Join(err, fmt.Errorf("compact %s: %d rows left of %d with %d repeats", d, has, had, dups))
 		}
 	}
-	// Record the merged files before removing them: push and local copies delete only
-	// files listed here, so a lost or moved store never deletes the remote copy.
 	var names []string
 	for _, p := range parts {
 		names = append(names, filepath.Base(p))
 	}
-	if err := addSuperseded(d, names, filepath.Base(out)); err != nil {
+	// See merges.go for the order of these steps.
+	if err := appendLines(filepath.Join(d, mergesFile), strings.Join(append([]string{filepath.Base(out)}, names...), "\t")); err != nil {
 		os.Remove(tmp)
 		return 0, err
 	}
 	if err := publish(tmp, out); err != nil {
+		os.Remove(tmp)
 		return 0, err
 	}
-	for _, p := range parts {
-		if p != out {
-			os.Remove(p)
-		}
+	if err := dropMerged(d, names); err != nil {
+		return 0, err
 	}
 	return dups, nil
 }
 
-// knownColumns returns an error if a file has columns that this version does not know, because
-// merging would drop them.
+// knownColumns returns an error if the files have columns that this version does not know, or of
+// another type, because merging would drop or change them.
 func knownColumns(db *sql.DB, parts []string) error {
-	var names sql.NullString
-	if err := db.QueryRow("SELECT string_agg(DISTINCT name, ', ') FROM parquet_schema([" + quotedList(parts) + "]) WHERE coalesce(num_children, 0) = 0 AND name NOT IN (" +
-		quoteAll(strings.Split(columnNames(), ", ")) + ")").Scan(&names); err != nil {
+	columns := func(query string) (map[string]string, error) {
+		rows, err := db.Query("SELECT column_name, column_type FROM (DESCRIBE " + query + ")")
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := map[string]string{}
+		for rows.Next() {
+			var name, typ string
+			if err := rows.Scan(&name, &typ); err != nil {
+				return nil, err
+			}
+			out[name] = typ
+		}
+		return out, rows.Err()
+	}
+	if _, err := db.Exec("CREATE TEMP TABLE IF NOT EXISTS known (" + trace.Columns + ")"); err != nil {
 		return err
 	}
-	if names.String != "" {
-		return fmt.Errorf("a newer version of agentlog wrote these files (unknown columns: %s); update agentlog", names.String)
+	known, err := columns("SELECT * FROM known")
+	if err != nil {
+		return err
+	}
+	have, err := columns("SELECT * FROM read_parquet([" + quotedList(parts) + "], hive_partitioning=false, union_by_name=true)")
+	if err != nil {
+		return err
+	}
+	var other []string
+	for name, typ := range have {
+		if known[name] != typ {
+			other = append(other, name+" "+typ)
+		}
+	}
+	if len(other) > 0 {
+		slices.Sort(other)
+		return fmt.Errorf("a newer version of agentlog wrote these files (unknown columns: %s); update agentlog", strings.Join(other, ", "))
 	}
 	return nil
 }
 
-// SupersededFile lists, per partition folder, the files compaction merged away, one name per
-// line. After the names of a merge comes the file that has their rows now, behind newFile.
-// Lists of older versions have only names, and older versions ignore the other lines.
-const (
-	SupersededFile = ".superseded"
-	newFile        = ">"
-)
-
-// Replaced returns the files that a list says are merged away. A merge takes all files of its
-// folder, so a new file has the rows of every name before it, and these names count only if a
-// new file after them exists: when it was never written, or got lost, the old files are all
-// there is.
-func Replaced(list []byte, exists func(name string) bool) map[string]bool {
-	out := map[string]bool{}
-	mark := func(names []string) {
-		for _, n := range names {
-			out[n] = true
-		}
+func publish(tmp, out string) error {
+	if err := os.Chmod(tmp, 0600); err != nil {
+		return err
 	}
-	var names, waiting []string // names of the merge being read, and of merges whose new file is missing
-	for l := range strings.Lines(string(list)) {
-		l = strings.TrimSpace(l)
-		if name, ok := strings.CutPrefix(l, newFile); ok {
-			waiting, names = append(waiting, names...), nil
-			if exists(name) {
-				mark(waiting)
-				waiting = nil
-			}
-		} else if l != "" {
-			names = append(names, l)
-		}
-	}
-	if len(names) > 0 { // a merge by an older version, which does not say what the new file is
-		mark(waiting)
-		mark(names)
-	}
-	return out
-}
-
-func addSuperseded(dir string, names []string, by string) error {
-	f, err := os.OpenFile(filepath.Join(dir, SupersededFile), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(tmp, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString(strings.Join(names, "\n") + "\n" + newFile + by + "\n")
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}
-
-// Superseded reports whether compaction merged away the store file at rel
-// (agent=…/machine=…/month=…/name.parquet, forward slashes) in the store at root.
-type Superseded struct {
-	root  string
-	cache map[string]map[string]bool
-}
-
-func NewSuperseded(root string) *Superseded {
-	return &Superseded{root: root, cache: map[string]map[string]bool{}}
-}
-
-func (s *Superseded) Has(rel string) bool {
-	i := strings.LastIndexByte(rel, '/')
-	if i < 0 {
-		return false
-	}
-	dir, name := rel[:i], rel[i+1:]
-	m, ok := s.cache[dir]
-	if !ok {
-		folder := filepath.Join(s.root, filepath.FromSlash(dir))
-		if b, err := os.ReadFile(filepath.Join(folder, SupersededFile)); err == nil {
-			m = Replaced(b, func(name string) bool {
-				_, err := os.Stat(filepath.Join(folder, name))
-				return err == nil
-			})
-		}
-		s.cache[dir] = m
-	}
-	return m[name]
-}
-
-func publish(tmp, out string) error {
-	if err := os.Chmod(tmp, 0600); err != nil {
+	if err := errors.Join(f.Sync(), f.Close()); err != nil { // files that it replaces are removed next
 		return err
 	}
 	return os.Rename(tmp, out)

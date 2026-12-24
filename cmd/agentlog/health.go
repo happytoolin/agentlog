@@ -12,6 +12,7 @@ import (
 	"github.com/happytoolin/agentlog/internal/index"
 	"github.com/happytoolin/agentlog/internal/localcopy"
 	"github.com/happytoolin/agentlog/internal/state"
+	"github.com/happytoolin/agentlog/internal/store"
 )
 
 var errRestoreRewrite = errors.New("failed to secure restored data")
@@ -19,6 +20,9 @@ var errPartial = errors.New("archive incomplete")
 
 func beginWrite(c *config.Config) error {
 	if err := state.Bind(config.StateDir(), c.StoreDir(), c.Machine); err != nil {
+		return err
+	}
+	if err := store.FinishMerges(store.OwnDirs(c.StoreDir(), c.Machine)); err != nil {
 		return err
 	}
 	return index.MarkDirty(config.StateDir())

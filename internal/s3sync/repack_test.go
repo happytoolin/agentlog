@@ -1,8 +1,11 @@
 package s3sync
 
 import (
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/happytoolin/agentlog/internal/localcopy"
@@ -63,7 +66,87 @@ func TestRepackThenPush(t *testing.T) {
 	}
 }
 
-// The program stops after it wrote the list, but before the new file has its name.
+// parquet stores one row and returns the folder.
+func parquet(t *testing.T, root, run, session string) string {
+	t.Helper()
+	w, err := store.NewWriter(root, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	p := store.Partition{Agent: "claude", Machine: "a", Month: "2026-01"}
+	if err := w.Add(p, &trace.Row{Agent: "claude", Machine: "a", SessionID: session, Source: session, Raw: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return p.Dir(root)
+}
+
+func sessions(t *testing.T, root string) string {
+	t.Helper()
+	q, err := store.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	res, err := q.Select(t.Context(), "SELECT string_agg(session_id, ' ' ORDER BY session_id) FROM t", 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprint(res.Rows[0][0])
+}
+
+// A merged file gets lost before a push, and then other files are merged. The new file does not
+// have the rows of the lost one, so the old file must stay everywhere and come back.
+func TestAnotherMergeDoesNotReplaceALostFile(t *testing.T) {
+	_, c := setup(t)
+	a, b, mirror := t.TempDir(), t.TempDir(), t.TempDir()
+	dir := parquet(t, a, "r1", "s1")
+	push(t, c, a, "a")
+	pull(t, c, b, "b")
+	localcopy.Mirror(a, mirror, "a")
+	if _, _, err := store.Repack([]string{dir}, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(a, filepath.FromSlash(files(t, a)))); err != nil {
+		t.Fatal(err)
+	}
+	parquet(t, a, "r2", "s2")
+	parquet(t, a, "r3", "s3")
+	if err := store.Compact([]string{dir}, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	for i, place := range []string{"mirror", "other machine", "owner"} {
+		root := []string{mirror, b, a}[i]
+		switch place {
+		case "mirror":
+			if _, _, err := localcopy.Mirror(a, mirror, "a"); err != nil {
+				t.Fatal(err)
+			}
+		case "other machine":
+			push(t, c, a, "a")
+			pull(t, c, b, "b")
+		case "owner":
+			pull(t, c, a, "a")
+		}
+		if got := sessions(t, root); got != "s1 s2 s3" {
+			t.Errorf("%s: sessions %s", place, got)
+		}
+	}
+	// From here on it is a file like any other.
+	if err := store.Compact([]string{dir}, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	push(t, c, a, "a")
+	pull(t, c, b, "b")
+	if got := files(t, b); got != files(t, a) || sessions(t, b) != "s1 s2 s3" {
+		t.Errorf("after the next merge: %s with %s", got, sessions(t, b))
+	}
+}
+
+// Versions up to 0.0.3 wrote the list before the new file, so a list can name all there is.
 func TestListWithoutItsFile(t *testing.T) {
 	_, c := setup(t)
 	a, b := t.TempDir(), t.TempDir()
@@ -72,9 +155,32 @@ func TestListWithoutItsFile(t *testing.T) {
 	push(t, c, a, "a")
 	pull(t, c, b, "b")
 	have := files(t, b)
-	write(t, a, dirA+store.SupersededFile, "part-1.parquet\npart-2.parquet\n>compact-1.parquet\n")
+	write(t, a, dirA+store.SupersededFile, "part-1.parquet\npart-2.parquet\n")
 	push(t, c, a, "a")
 	if pull(t, c, b, "b"); files(t, b) != have {
 		t.Errorf("the other machine has %q, want %q", files(t, b), have)
+	}
+}
+
+// Between the two listings of a pull, the owner merges once more.
+func TestPullSeesAMergeInBetween(t *testing.T) {
+	f, c := setup(t)
+	f.objects["p/"+dirA+"part-1.parquet"] = "one"
+	f.objects["p/"+dirA+"compact-1.parquet"] = "new"
+	f.objects["p/"+dirA+store.SupersededFile] = "part-1.parquet\n"
+	read := 0
+	f.hook = func(_ http.ResponseWriter, method, key string) bool {
+		if f.mu.Lock(); method == "GET" && strings.HasSuffix(key, store.SupersededFile) {
+			read++
+		} else if method == "GET" && key == "" && read == 1 {
+			f.objects["p/"+dirA+"compact-2.parquet"] = "newer"
+			f.objects["p/"+dirA+store.SupersededFile] = "part-1.parquet\ncompact-1.parquet\n"
+		}
+		f.mu.Unlock()
+		return false
+	}
+	b := t.TempDir()
+	if pull(t, c, b, "b"); files(t, b) != dirA+"compact-2.parquet" {
+		t.Errorf("have %q", files(t, b))
 	}
 }

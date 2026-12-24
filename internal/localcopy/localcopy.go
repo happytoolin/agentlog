@@ -45,7 +45,10 @@ func Mirror(src, dst, machine string) (copied, removed int, err error) {
 		}
 		copied++
 	}
-	sup := store.NewSuperseded(src)
+	sup := store.NewSuperseded(src, func(rel string) bool {
+		_, err := os.Stat(filepath.Join(dst, filepath.FromSlash(rel)))
+		return err == nil
+	})
 	have, _ := filepath.Glob(filepath.Join(dst, "agent=*", "machine=*", "month=*", "*.parquet"))
 	for _, f := range have {
 		rel, _ := filepath.Rel(dst, f)

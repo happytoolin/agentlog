@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/happytoolin/agentlog/internal/trace"
@@ -89,6 +88,8 @@ func TestMergeLeavesNewerFilesAlone(t *testing.T) {
 		fails         bool
 	}{
 		"column": {cols: ", 'value' AS future", fails: true},
+		"struct": {cols: ", {'text': 'value'} AS future", fails: true},
+		"type":   {cols: " REPLACE ({'text': text} AS text)", fails: true},
 		"layout": {options: ", KV_METADATA {" + layoutKey + ": '10'}"},
 	} {
 		dir := addAll(t, t.TempDir(), "r1", Partition{"claude", "m", "2026-01"}, trace.Row{SessionID: "s", Source: "a", Raw: "{}"})
@@ -104,30 +105,6 @@ func TestMergeLeavesNewerFilesAlone(t *testing.T) {
 		}
 		if _, err := os.Stat(newer); err != nil {
 			t.Errorf("%s: %v", name, err)
-		}
-	}
-}
-
-func TestReplaced(t *testing.T) {
-	for _, c := range []struct{ list, files, want string }{
-		{"a b", "c", "a b"}, // a list of an older version
-		{"a b >c", "c", "a b"},
-		{"a b >c", "a b", ""}, // c was never written, or is lost
-		{"a b >c c d >e", "e", "a b c d"},
-		{"a b >c c d >e", "c d", "a b"},
-		{"a b >c c d >e", "", ""},
-		{"a >b b c", "d", "a b c"}, // an older version merged last
-		{"", "a", ""},
-	} {
-		files := strings.Fields(c.files)
-		got := Replaced([]byte(strings.Join(strings.Fields(c.list), "\n")+"\n"), func(n string) bool { return slices.Contains(files, n) })
-		var names []string
-		for n := range got {
-			names = append(names, n)
-		}
-		slices.Sort(names)
-		if strings.Join(names, " ") != c.want {
-			t.Errorf("list %q, files %q: replaced %v, want %q", c.list, c.files, names, c.want)
 		}
 	}
 }
