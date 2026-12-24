@@ -19,8 +19,9 @@ the configured machines. Check health for freshness and incomplete syncs. Use it
 sessions.
 
 How to search well:
-- search ranks messages and summaries by relevance (all words must match). Use a few
-  distinctive words: names, identifiers, error text, file names. Quote phrases: "rate limit".
+- search ranks messages and summaries by relevance. Messages with every word come first, then
+  messages with some of them (the note says how many). Use a few distinctive words: names,
+  identifiers, error text, file names. Quote phrases: "rate limit".
 - Narrow with project (part of the folder path), since (7d, 2026-11-01), agent, branch.
 - Each hit has a session_id and a ref. Call context(session_id, ref) to read the messages
   around it, or session(session_id) to read the whole conversation a page at a time.
@@ -96,10 +97,10 @@ func clamp(v, def, max int) int {
 
 type searchIn struct {
 	SkipCounts bool   `json:"skip_counts,omitempty" jsonschema:"omit exact totals for faster broad searches"`
-	Query      string `json:"query" jsonschema:"words to find; all must match unless match_any. Quote phrases. A trailing * matches a prefix"`
+	Query      string `json:"query" jsonschema:"words to find; messages with all of them come first, then messages with some. Quote phrases. A trailing * matches a prefix"`
 	store.Filter
 	IncludeTools bool   `json:"include_tools,omitempty" jsonschema:"also search tool calls and tool output (first 1500 characters of each)"`
-	MatchAny     bool   `json:"match_any,omitempty" jsonschema:"match any of the words instead of all"`
+	MatchAny     bool   `json:"match_any,omitempty" jsonschema:"rank messages with any of the words together, not those with all first"`
 	Sort         string `json:"sort,omitempty" jsonschema:"hybrid (default: relevance with a mild boost for recent), relevance, or recent"`
 	SessionID    string `json:"session_id,omitempty" jsonschema:"only search this session (id or a prefix of at least 6 characters)"`
 	PerSession   int    `json:"per_session,omitempty" jsonschema:"hits shown per session, default 3"`
@@ -286,7 +287,7 @@ func New(root, stateDir, version string, opts Options) (*mcp.Server, func()) {
 		func(ctx context.Context, _ *mcp.CallToolRequest, in contextIn) (*mcp.CallToolResult, any, error) {
 			r := srv.index()
 			if r == nil {
-				return srv.result(nil, fmt.Errorf("no search index yet: run `agentlog index`"))
+				return srv.result(nil, index.ErrNotReady)
 			}
 			if in.SessionID == "" || in.Ref == "" {
 				return srv.result(nil, fmt.Errorf("session_id and ref are required (both come from search)"))
@@ -303,7 +304,7 @@ func New(root, stateDir, version string, opts Options) (*mcp.Server, func()) {
 		func(ctx context.Context, _ *mcp.CallToolRequest, in statsIn) (*mcp.CallToolResult, any, error) {
 			r := srv.index()
 			if r == nil {
-				return srv.result(nil, fmt.Errorf("no search index yet: run `agentlog index`"))
+				return srv.result(nil, index.ErrNotReady)
 			}
 			res, err := r.Stats(ctx, in.By, in.Filter)
 			if err == nil && len(res.Rows) > 500 {

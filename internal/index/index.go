@@ -9,6 +9,7 @@ package index
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io/fs"
@@ -269,6 +270,12 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 			return nil, err
 		}
 	}
+	if len(drop) > 0 && !st.Rebuilt {
+		// Until their replacements are in, the events of these files are missing.
+		if err := MarkDirty(stateDir); err != nil {
+			return nil, err
+		}
+	}
 	touched := map[int64]bool{}
 	if unfinished {
 		if err := allSessions(db, touched); err != nil {
@@ -340,7 +347,7 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		os.Chmod(final+s, 0o600)
 	}
 	st.Took = time.Since(start)
-	return st, nil
+	return st, MarkReady(stateDir)
 }
 
 // Building writes the full text in large pieces and merges them once at the end, instead of
@@ -581,7 +588,12 @@ func hashText(s string) int64 {
 	return int64(h.Sum64())
 }
 
-// A failed or interrupted writer must not leave an apparently current index.
+// ErrNotReady is returned while events are missing from the index or while it can hold text
+// that the store no longer has.
+var ErrNotReady = errors.New("the search index is not available: wait for the running sync, or run `agentlog sync`")
+
+// MarkDirty makes the index unavailable until an Update is complete. A sync that only adds
+// lines does not need it: the index is then complete up to the time it gives in its results.
 func MarkDirty(dir string) error { return os.WriteFile(filepath.Join(dir, "index.dirty"), nil, 0600) }
 func MarkReady(dir string) error {
 	err := os.Remove(filepath.Join(dir, "index.dirty"))

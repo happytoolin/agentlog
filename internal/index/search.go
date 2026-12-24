@@ -83,7 +83,7 @@ func (r *Reader) conn() (*sql.DB, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !Ready(filepath.Dir(r.path)) {
-		return nil, fmt.Errorf("index unavailable or outdated: run agentlog sync")
+		return nil, ErrNotReady
 	}
 	fi, err := os.Stat(r.path)
 	if err != nil {
@@ -119,6 +119,7 @@ func (r *Reader) Close() error {
 type Options struct {
 	Tools   bool   // also search tool calls and output
 	Any     bool   // match any word instead of all
+	Exact   bool   // only events with every word: do not fill the page with events that have some
 	Sort    string // hybrid (default), relevance, recent
 	Session string // only this session
 	Limit   int    // sessions (or events with PerEvent)
@@ -132,8 +133,34 @@ type Options struct {
 // a trailing * makes a prefix match. Punctuation inside a word (foo_bar.go, a-b) becomes a
 // phrase of its parts, so identifiers match exactly.
 func MatchExpr(q string, any bool) (string, error) {
-	var terms []string
+	terms := matchTerms(q)
+	if len(terms) == 0 {
+		return "", fmt.Errorf("query is empty")
+	}
+	op := " AND "
+	if any {
+		op = " OR "
+	}
+	return strings.Join(terms, op), nil
+}
+
+// stopWords say nothing about the subject, but nearly every long message has them. They are
+// left out of a query that has other words, unless they are part of a phrase.
+var stopWords = func() map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(`a an and are as at be been but by can could did do does for from had has have
+		how i in into is it its me my of on or our she he should so that the their them then there these they
+		this those to was we were what when where which who whose why will with would you your`) {
+		m[w] = true
+	}
+	return m
+}()
+
+// matchTerms returns the words and phrases of a query as FTS5 terms.
+func matchTerms(q string) []string {
+	var terms, stops []string
 	for _, t := range splitQuery(q) {
+		stop := stopWords[strings.ToLower(strings.TrimRight(t, "?!.,"))]
 		prefix := strings.HasSuffix(t, "*") && len(t) > 1
 		t = strings.TrimSuffix(t, "*")
 		if strings.TrimSpace(t) == "" {
@@ -143,16 +170,16 @@ func MatchExpr(q string, any bool) (string, error) {
 		if prefix {
 			p += "*"
 		}
+		if stop {
+			stops = append(stops, p)
+			continue
+		}
 		terms = append(terms, p)
 	}
 	if len(terms) == 0 {
-		return "", fmt.Errorf("query is empty")
+		return stops
 	}
-	op := " AND "
-	if any {
-		op = " OR "
-	}
-	return strings.Join(terms, op), nil
+	return terms
 }
 
 func splitQuery(q string) []string {
@@ -453,10 +480,42 @@ func (r *Reader) Search(ctx context.Context, query string, f store.Filter, o Opt
 	if !o.Tools {
 		res.Note += " (messages and summaries; set include_tools for tool calls and output)"
 	}
-	if len(all) == 0 && !o.Any && len(splitQuery(query)) > 1 {
-		res.Note += "; no event has every word: try match_any"
+	if !o.Any && !o.Exact && len(res.Rows) < limit && len(matchTerms(query)) > 1 {
+		return res, r.addPartial(ctx, res, query, f, o, limit)
 	}
 	return res, nil
+}
+
+// addPartial fills the page with events that have only some of the words, best first. A query
+// is what someone remembers: one word that the text does not have would hide everything.
+func (r *Reader) addPartial(ctx context.Context, res *store.Result, query string, f store.Filter, o Options, limit int) error {
+	full := len(res.Rows)
+	o.Any, o.SkipCounts, o.Limit = true, true, limit+full
+	if o.Sort == "recent" {
+		o.Sort = "" // the newest event with any of the words is mostly noise
+	}
+	some, err := r.Search(ctx, query, f, o)
+	if err != nil {
+		return err
+	}
+	session := func(row []any) string { return fmt.Sprint(row[1], "|", row[2], "|", row[3]) }
+	shown, seen := map[string]int{}, map[any]bool{}
+	for _, row := range res.Rows {
+		shown[session(row)]++
+		seen[row[7]] = true
+	}
+	for _, row := range some.Rows {
+		s := session(row)
+		if len(res.Rows) == limit || seen[row[7]] || o.PerSession > 0 && shown[s] >= o.PerSession {
+			continue
+		}
+		shown[s]++
+		res.Rows = append(res.Rows, row)
+	}
+	if n := len(res.Rows) - full; n > 0 {
+		res.Note += fmt.Sprintf("; the last %d rows have only some of the words", n)
+	}
+	return nil
 }
 
 func score(rel float64, kind int, ts, now int64, mode string) float64 {
@@ -466,10 +525,13 @@ func score(rel float64, kind int, ts, now int64, mode string) float64 {
 	case KindTool:
 		rel *= 0.7
 	}
-	if mode == "relevance" || ts <= 0 {
+	if mode == "relevance" {
 		return rel
 	}
-	days := math.Max(0, float64(now-ts)/86400000)
+	days := 365.0 // Cursor writes no times: such a message must not count as new
+	if ts > 0 {
+		days = math.Max(0, float64(now-ts)/86400000)
+	}
 	return rel / (1 + math.Log1p(days)/4)
 }
 

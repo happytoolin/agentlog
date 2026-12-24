@@ -47,6 +47,15 @@ func TestPartialRecovery(t *testing.T) {
 	if h := state.ReadHealth(config.StateDir()); h.Skipped != 0 || h.Outcome != "ok" {
 		t.Fatal(h)
 	}
+	// A sync that was killed right after its start: what was indexed stays searchable.
+	if err := beginWrite(c); err != nil {
+		t.Fatal(err)
+	}
+	if r := reader(); r == nil {
+		t.Fatal("no search during a sync")
+	} else {
+		r.Close()
+	}
 	if err := cmdInit(context.Background(), []string{"--store", t.TempDir()}); err == nil {
 		t.Fatal("changed store")
 	}

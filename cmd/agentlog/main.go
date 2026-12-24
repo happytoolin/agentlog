@@ -977,7 +977,7 @@ func doIndex(ctx context.Context, c *config.Config, rebuild, quiet bool) error {
 		fmt.Printf("%s index: %d store files added, %d dropped, %d events, %d new texts in %s\n",
 			stamp(), st.Added, st.Removed, st.Docs, st.Texts, st.Took.Round(time.Millisecond))
 	}
-	return index.MarkReady(config.StateDir())
+	return nil
 }
 
 // ---------------------------------------------------------------- schedule / skills

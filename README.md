@@ -189,7 +189,7 @@ retrievable behind the summary. agentlog brings that to the agents you already u
    > agentlog indexed 711 messages for this session. Recent turns may be pending. Redaction and text limits apply.
    > Use search with the session ID and then context with the hit reference.
 
-3. **When it needs a detail**, it calls `search` and `context` and reads the original messages. Most searches take 1–20 ms.
+3. **When it needs a detail**, it calls `search` and `context` and reads the original messages. Most searches take less than half a second.
 
 The same tools reach every other session in the archive, so one agent can continue where another one stopped.
 

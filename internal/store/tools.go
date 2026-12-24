@@ -154,6 +154,9 @@ func (q *Query) Scan(ctx context.Context, query string, f Filter, limit int, o S
 	r, err := q.Select(ctx, stmt, limit, 0)
 	if err == nil {
 		r.Note = "Parquet scan, newest first. Context windows require the index."
+		if !o.Any && len(terms) > 1 {
+			r.Note += " Only rows with every word are shown."
+		}
 	}
 	return r, err
 }

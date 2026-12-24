@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/happytoolin/agentlog/internal/config"
+	"github.com/happytoolin/agentlog/internal/index"
 	"github.com/happytoolin/agentlog/internal/redact"
 	"github.com/happytoolin/agentlog/internal/s3sync"
 	"github.com/happytoolin/agentlog/internal/slim"
@@ -64,6 +65,10 @@ func doRedact(c *config.Config, force, filters, quiet bool) (int, error) {
 	}
 	if !quiet {
 		fmt.Printf("%s redact: checking this machine's store files against the current rules\n", stamp())
+	}
+	// The index must not serve text that the store is about to lose.
+	if err := index.MarkDirty(config.StateDir()); err != nil {
+		return 0, err
 	}
 	n, err := store.Rewrite(store.OwnDirs(c.StoreDir(), c.Machine), filters, func(f string, a ...any) {
 		fmt.Printf(stamp()+" "+f+"\n", a...)
