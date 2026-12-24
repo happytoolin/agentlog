@@ -30,6 +30,10 @@ type Rule struct {
 	// Hints are literals one of which every match contains. Text without any of them is
 	// skipped without running the pattern. Empty means always run it.
 	Hints []string
+	// From says how many bytes before the end of a hint a match can start. With it, the
+	// pattern is only tried there and not on the whole text: short hints occur by chance all
+	// over base64 images, which are most of the bytes of some transcripts.
+	From []int
 
 	// The rest is for rules of the gitleaks and pii sets.
 
@@ -55,23 +59,23 @@ const wordStart = `(^|[^A-Za-z0-9_-]|\\[nrtbf])`
 // ordinary text and code rarely match.
 var Builtin = []Rule{
 	{Name: "private-key", Pattern: `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`, Hints: []string{"PRIVATE KEY-----"}},
-	{Name: "anthropic", Pattern: `sk-ant-[A-Za-z0-9_-]{20,}`, Word: true, Hints: []string{"sk-ant-"}},
+	{Name: "anthropic", Pattern: `sk-ant-[A-Za-z0-9_-]{20,}`, Word: true, Hints: []string{"sk-ant-"}, From: []int{7}},
 	// Project, service and admin keys, or a legacy key: letters and digits only, so
 	// kebab-case names such as sk-learn-... do not match.
-	{Name: "openai", Pattern: `sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|[A-Za-z0-9]{32,}\b)`, Word: true, Hints: []string{"sk-"}},
-	{Name: "github", Pattern: `(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})`, Word: true, Hints: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}},
-	{Name: "aws", Pattern: `(?:AKIA|ASIA)[0-9A-Z]{16}\b`, Word: true, Hints: []string{"AKIA", "ASIA"}},
+	{Name: "openai", Pattern: `sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|[A-Za-z0-9]{32,}\b)`, Word: true, Hints: []string{"sk-"}, From: []int{3}},
+	{Name: "github", Pattern: `(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})`, Word: true, Hints: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}, From: []int{4, 11}},
+	{Name: "aws", Pattern: `(?:AKIA|ASIA)[0-9A-Z]{16}\b`, Word: true, Hints: []string{"AKIA", "ASIA"}, From: []int{4}},
 	{Name: "aws-secret", Pattern: `((?i:aws_secret_access_key|secret_access_key|secretaccesskey)\\?["']?\s*[:=]\s*\\?["']?)[A-Za-z0-9/+]{40}\b`, Keep: true,
-		Hints: []string{"ecret_access_key", "ECRET_ACCESS_KEY", "ecretAccessKey"}},
+		Hints: []string{"ecret_access_key", "ECRET_ACCESS_KEY", "ecretAccessKey"}, From: []int{17, 15}},
 	// Exactly 39 characters: "AIza" also occurs by chance in longer base64 data.
-	{Name: "google", Pattern: `AIza[0-9A-Za-z_-]{34}(?:[0-9A-Za-z_]\b|-\B)`, Word: true, Hints: []string{"AIza"}},
-	{Name: "slack", Pattern: `xox[abposr]-[0-9][A-Za-z0-9-]{9,}`, Word: true, Hints: []string{"xox"}},
-	{Name: "stripe", Pattern: `[rs]k_live_[A-Za-z0-9]{20,}`, Word: true, Hints: []string{"k_live_"}},
-	{Name: "npm", Pattern: `npm_[A-Za-z0-9]{36}\b`, Word: true, Hints: []string{"npm_"}},
-	{Name: "huggingface", Pattern: `hf_[A-Za-z0-9]{34,}`, Word: true, Hints: []string{"hf_"}},
-	{Name: "jwt", Pattern: `eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, Word: true, Hints: []string{"eyJ"}},
+	{Name: "google", Pattern: `AIza[0-9A-Za-z_-]{34}(?:[0-9A-Za-z_]\b|-\B)`, Word: true, Hints: []string{"AIza"}, From: []int{4}},
+	{Name: "slack", Pattern: `xox[abposr]-[0-9][A-Za-z0-9-]{9,}`, Word: true, Hints: []string{"xox"}, From: []int{3}},
+	{Name: "stripe", Pattern: `[rs]k_live_[A-Za-z0-9]{20,}`, Word: true, Hints: []string{"k_live_"}, From: []int{8}},
+	{Name: "npm", Pattern: `npm_[A-Za-z0-9]{36}\b`, Word: true, Hints: []string{"npm_"}, From: []int{4}},
+	{Name: "huggingface", Pattern: `hf_[A-Za-z0-9]{34,}`, Word: true, Hints: []string{"hf_"}, From: []int{3}},
+	{Name: "jwt", Pattern: `eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, Word: true, Hints: []string{"eyJ"}, From: []int{3}},
 	{Name: "bearer", Pattern: `((?i:authorization)\\?["']?\s*[:=]\s*\\?["']?(?i:bearer)\s+)[A-Za-z0-9._~+/=-]{20,}`, Keep: true,
-		Hints: []string{"uthorization", "UTHORIZATION"}},
+		Hints: []string{"uthorization", "UTHORIZATION"}, From: []int{13}},
 }
 
 type compiled struct {
@@ -80,6 +84,8 @@ type compiled struct {
 	re   func() *regexp.Regexp
 	// reach is the length of the longest match, or 0 to search the whole text.
 	reach int
+	// at is the pattern anchored to the start of the text, for rules with From.
+	at *regexp.Regexp
 }
 
 // Options choose the rules.
@@ -189,6 +195,9 @@ func Configure(o Options) error {
 				return fmt.Errorf("redact rule %s keeps group 1 but has no group", c.Name)
 			}
 			c.re = func() *regexp.Regexp { return re }
+			if len(r.From) > 0 {
+				c.at = regexp.MustCompile("^(?:" + r.Pattern + ")")
+			}
 		}
 		if r.deep && len(r.Hints) > 0 || r.inStrings {
 			c.reach = maxLen(c.Pattern)
