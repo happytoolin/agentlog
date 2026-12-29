@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/happytoolin/agentlog/internal/deletions"
+	"github.com/happytoolin/agentlog/internal/prices"
 	"github.com/happytoolin/agentlog/internal/store"
 )
 
@@ -30,12 +31,30 @@ type Reader struct {
 	stamp string
 	links bool // the index has the links table (built by an older version: no)
 	usage bool // it has models and context use
+
+	dir    string // the state folder, for the prices
+	prices *prices.History
+	priced time.Time // when they were read
 }
 
 // NewReader returns a reader for the index in stateDir over the store at root. The index
 // must exist. Sessions the user deleted are left out of every result.
 func NewReader(stateDir, root string) *Reader {
-	return &Reader{path: Path(stateDir), root: root, stamp: "-"}
+	return &Reader{path: Path(stateDir), dir: stateDir, root: root, stamp: "-"}
+}
+
+// priceList returns the prices, read again after an hour: a server can run for weeks.
+func (r *Reader) priceList() (*prices.History, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.prices == nil || time.Since(r.priced) > time.Hour {
+		h, err := prices.Load(r.dir)
+		if err != nil {
+			return nil, err
+		}
+		r.prices, r.priced = h, time.Now()
+	}
+	return r.prices, nil
 }
 
 // deleted returns the deleted sessions, loaded again when a list changed.

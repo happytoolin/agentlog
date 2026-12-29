@@ -3,6 +3,9 @@
 1. Run vet, race tests, module verification and govulncheck. Check that the release notes describe migration,
    credential priority and redaction. Confirm all clients support the CLI features they reference.
    The Codex plugin has a separate version sequence. Its 0.1.4 guide requires the preview and health commands.
+   Update the prices that agentlog contains: save LiteLLM's `model_prices_and_context_window.json` as
+   `<today>.json` and `https://models.dev/api.json` as `models.dev.json` in a folder, then run
+   `go run ./internal/prices/gen <folder>`.
 2. Tag a clean, reviewed commit. The release workflow builds and runs the native executable on Linux and macOS
    (arm64 and amd64) and Windows amd64. Each archive contains a CycloneDX SBOM and license notices.
    A failure on any runner blocks the draft. The native macOS script is a local rehearsal only.

@@ -158,9 +158,11 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 				typ = gjson.Get(r.Raw, "type").String()
 			}
 			for _, o := range used.Parts() {
-				if _, dup := haveRaw[rawKey(o.Line(r.Agent, typ, r.Raw))]; dup {
-					st.Skipped++
-					return nil
+				for _, form := range o.Forms(r.Agent, typ, r.Raw) {
+					if _, dup := haveRaw[rawKey(form)]; dup {
+						st.Skipped++
+						return nil
+					}
 				}
 			}
 			haveRaw[rawKey(r.Raw)] = struct{}{}

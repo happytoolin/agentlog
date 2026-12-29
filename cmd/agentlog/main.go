@@ -62,7 +62,9 @@ Query:
   agentlog sessions [words] [flags]   list sessions, or the sessions that match words
   agentlog session <id>               print one session's messages (an id prefix is enough)
   agentlog context <id> <ref>         the messages around a search hit (ref from search)
-  agentlog stats [--by day,model]     sessions, prompts, tool calls and tokens (--csv and --json to export)
+  agentlog stats [--by day,model]     sessions, prompts, tool calls, tokens and cost (--csv and --json to export)
+  agentlog stats --show cost          other numbers: cost, turns, tools, errors, context, limits, runs, threads, requests
+  agentlog prices [model...]          what models cost and since when (--update to download the prices now)
   agentlog sql "<select>"             run read-only DuckDB SQL over view t (t_raw adds the raw line)
   agentlog mcp [--no-sql | --project <cwd>]  read-only MCP server on stdio
   agentlog hook                       for the hooks of the agentlog plugin (reads the event on stdin)
@@ -152,6 +154,8 @@ func main() {
 		err = cmdSession(ctx, args)
 	case "stats":
 		err = cmdStats(ctx, args)
+	case "prices":
+		err = cmdPrices(ctx, args)
 	case "sql":
 		err = cmdSQL(ctx, args)
 	case "mcp":
@@ -804,7 +808,8 @@ func cmdSessions(ctx context.Context, args []string) error {
 func cmdStats(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("stats", flag.ExitOnError)
 	f := filterFlags(fs)
-	by := fs.String("by", "agent", "group by, comma-separated: "+strings.Join(index.Dimensions, ", "))
+	by := fs.String("by", "", "group by, comma-separated: "+strings.Join(index.Dimensions, ", ")+". root is the session of yours that started the others, origin what created a T3 Code thread, source what a request was for (default depends on --show)")
+	show := fs.String("show", "usage", "what to count: "+strings.Join(index.ReportNames, ", "))
 	asCSV := fs.Bool("csv", false, "print CSV")
 	asJSON := fs.Bool("json", false, "print JSON")
 	fs.Parse(args)
@@ -813,7 +818,13 @@ func cmdStats(ctx context.Context, args []string) error {
 		return errors.New("no search index yet: run `agentlog sync` or `agentlog index`")
 	}
 	defer r.Close()
-	res, err := r.Stats(ctx, strings.Split(*by, ","), *f)
+	var dims []string
+	if *by != "" {
+		dims = strings.Split(*by, ",")
+	} else if *show == "usage" {
+		dims = []string{"agent"}
+	}
+	res, err := r.Report(ctx, *show, dims, *f)
 	if err == nil && *asCSV {
 		return index.WriteCSV(os.Stdout, res)
 	}

@@ -52,6 +52,9 @@ webp_images = false                       # store PNG and JPEG images as WebP
 [search]
 index = true                              # false: no index, search scans the store (seconds)
 
+[prices]
+update = true                             # false: sync does not download model prices; see "Statistics and prices"
+
 [[charts]]                                # a chart of your own on the Insights page
 title = "Sessions per machine"
 sql = "SELECT machine, count(DISTINCT session_id) FROM t GROUP BY 1 ORDER BY 2 DESC"
@@ -114,7 +117,8 @@ they are, but in the archive this cannot be undone after `agentlog trash empty`.
   It becomes `[REMOVED:encrypted <length> <hash>]`. Readable summaries stay. A session cannot be resumed from the archive without
   it. Only the fields in which these agents keep it are touched, not a `signature` in the output of a tool.
 - `drop_request_logs`: Claude Code logs its API requests (`api-request*`, `call-started`, `data-flow-*`), which repeat the
-  conversation, along with system prompts and tool definitions. Their rows stay, with only the type of the line.
+  conversation, along with system prompts and tool definitions. Their rows stay, with the type of the line and the
+  small fields that statistics use: ids, the model, the effort, the name of the tool and what the request was for.
 - `webp_images`: PNG and JPEG images become WebP with quality 75 at their full size, in data URLs and in objects with one image
   and its media type. An image stays as it is if WebP is not smaller, if it is animated or rotated by its Exif data, or if it
   cannot be read. Each result is decoded again and compared with the original. Color profiles are not kept. The line gets
@@ -138,6 +142,44 @@ SELECT * FROM read_parquet('~/.agentlog/store/**/*.parquet', hive_partitioning =
 ```
 
 For token counts use `agentlog stats`: agents repeat the tokens of one model call on several lines.
+
+The rows with `type = 't3/thread'`, `'t3/run'` and `'t3/wait'` come from T3 Code's database: its threads, how each run of an
+agent ended and how long it was queued, and each time it waited for an approval or an answer.
+
+## Statistics and prices
+
+`agentlog stats --show <report>`, the `stats` tool and the *Insights* page count these things:
+
+| Report | What it shows |
+|---|---|
+| `usage` | Sessions, prompts, tool calls, model calls, tokens and cost (the default) |
+| `cost` | Cost, cache writes for 5 minutes and 1 hour, reasoning tokens, what caches saved, web searches, the cost that the agent recorded itself |
+| `turns` | How long turns take, the time to the first token, and how many failed or were stopped |
+| `tools` | Failures and duration of each tool |
+| `errors` | Failed requests, retries and fallbacks |
+| `context` | Compactions, and the fullest context |
+| `limits` | How much of each Codex rate limit was used |
+| `runs`, `threads` | T3 Code: outcomes, time in the queue, waits for you; what created each thread, and its state |
+| `requests` | What Claude Code's requests were for |
+
+Next to agent, model, project and time, `--by` accepts `root` (the session of yours that started the others, so that helpers
+count for it), `pr`, `effort`, `tier`, `origin` and `source`. A call counts for the next pull request that its session links to, or
+for the last one if none follows.
+
+What to know about the numbers:
+
+- A cost is an estimate at API prices. Tokens of models without a known price are left out, and `unpriced_tokens` counts them.
+- Agents record different things. Only Codex records its limits and the size of its context window.
+- If Claude Code recorded no start for a tool call, its duration includes the time it waited for your approval.
+- Threads have no time, so `--since` leaves them out.
+
+Prices come from [LiteLLM](https://github.com/BerriAI/litellm) and, for models it does not have, [models.dev](https://models.dev).
+agentlog contains their history since January 2026, so older calls keep the price of their day; calls before that use the
+oldest known price. Once a day, `sync` downloads both lists and adds what changed to `prices.json` in the state folder. The requests
+contain nothing about you or your sessions, and a failed download does not stop a sync. `agentlog prices <model>` shows what a
+model costs and since when.
+
+With `[prices] update = false`, only the prices in agentlog are used.
 
 ## Search index
 

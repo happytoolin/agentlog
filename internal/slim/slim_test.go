@@ -268,6 +268,11 @@ func TestRequestLogs(t *testing.T) {
 	if got != want || !gjson.Valid(got) || active.Line("claude", typ, got) != got || active.Text("claude", typ, "text") != "" {
 		t.Errorf("got %s", got)
 	}
+	// What nothing else records stays, and the result does not change again.
+	call := active.Line("claude", "call-started", `{"type":"call-started","toolUseId":"t1","name":"Bash","input":{"command":"ls"}}`)
+	if call != `{"removed":"request log","type":"call-started","toolUseId":"t1","name":"Bash"}` || active.Line("claude", "call-started", call) != call {
+		t.Errorf("got %s", call)
+	}
 	if active.Line("claude", "user", line) != line || active.Line("codex", typ, line) != line || active.Text("claude", "user", "text") != "text" {
 		t.Error("another line was dropped")
 	}

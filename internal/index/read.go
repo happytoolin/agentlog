@@ -22,6 +22,10 @@ type stored struct {
 	size                                                     sql.NullInt64
 	title, parentAgent, parent, call                         sql.NullString
 	items                                                    []item
+	role                                                     string
+	plain                                                    bool // it is there for its facts only
+	facts                                                    []fact
+	billed
 }
 
 // item is a text to index: an event can hold several.
@@ -102,6 +106,9 @@ func readFiles(ctx context.Context, duck *sql.DB, root string, files []file) <-c
 	return parts
 }
 
+// searched is true for the lines that are more than facts.
+const searched = `(text IS NOT NULL OR input_tokens IS NOT NULL OR type IN (%[2]s, 'session_meta', 'event_msg/token_count'))`
+
 func eventQuery(file string, r store.RowRange) string {
 	// Some stored lines are not valid JSON (cut off or damaged transcripts): a condition that
 	// reads raw must sit inside a CASE on type, because DuckDB evaluates both sides of an AND.
@@ -139,9 +146,12 @@ func eventQuery(file string, r store.RowRange) string {
 				WHEN 'pi' THEN coalesce(TRY_CAST(raw->>'$.message.usage.cacheWrite' AS BIGINT), 0) ELSE 0 END END, 0),
 		coalesce(CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.last_token_usage.cached_input_tokens' AS BIGINT) ELSE cache_read_tokens END, 0),
 		coalesce(CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.last_token_usage.output_tokens' AS BIGINT)
-			WHEN agent = 'opencode' THEN output_tokens + coalesce(TRY_CAST(raw->>'$.data.tokens.reasoning' AS BIGINT), 0) ELSE output_tokens END, 0)
+			WHEN agent = 'opencode' THEN output_tokens + coalesce(TRY_CAST(raw->>'$.data.tokens.reasoning' AS BIGINT), 0) ELSE output_tokens END, 0),
+		`+factSQL+`,
+		`+searched+`
 		FROM read_parquet(%[1]s, hive_partitioning = true, union_by_name = true, file_row_number = true)
-		WHERE file_row_number >= %[3]d AND file_row_number < %[4]d AND (text IS NOT NULL OR input_tokens IS NOT NULL OR type IN (%[2]s, 'session_meta', 'event_msg/token_count'))`, store.Quote(file), titleList, r.From, r.To)
+		WHERE file_row_number >= %[3]d AND file_row_number < %[4]d AND (`+searched+`
+			OR type IN (`+factTypes+`) OR type IN ('user', 'assistant') OR type = 'event_msg/item_completed' AND `+toolItem+`)`, store.Quote(file), titleList, r.From, r.To)
 }
 
 func readRows(ctx context.Context, duck *sql.DB, q string, out chan<- []stored) error {
@@ -163,13 +173,21 @@ func readRows(ctx context.Context, duck *sql.DB, q string, out chan<- []stored) 
 		var e stored
 		var role, tool, text string
 		var toolResult, compact bool
-		var content sql.NullString
+		var content, part sql.NullString
+		var isSearched bool
 		if err := rows.Scan(&e.agent, &e.machine, &e.session, &e.sub, &e.ts, &e.typ, &role, &tool, &e.cwd, &e.branch,
 			&text, &e.source, &e.line, &toolResult, &compact, &e.title, &content, &e.parentAgent, &e.parent,
-			&e.model, &e.used, &e.size, &e.call, &e.input, &e.cached, &e.output); err != nil {
+			&e.model, &e.used, &e.size, &e.call, &e.input, &e.cached, &e.output, &part, &isSearched); err != nil {
 			return err
 		}
-		if _, ok := trace.TitleTypes[e.typ]; !ok {
+		e.role, e.plain = role, !isSearched
+		if part.String != "" || content.String != "" || e.typ == "compacted" {
+			e.readFacts(part.String, content.String)
+		}
+		if e.plain && len(e.facts) == 0 {
+			continue
+		}
+		if _, ok := trace.TitleTypes[e.typ]; !ok && !e.plain {
 			e.items = items(&e, role, tool, text, content, toolResult, compact)
 		}
 		if es = append(es, e); len(es) == batch {

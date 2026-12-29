@@ -11,3 +11,5 @@ Treat the archive, search index, backups and bucket trash as sensitive. Use a pr
 The UI listens on loopback. Other programs on the same host may be able to reach it. Avoid exposing it through a tunnel or shared host. Only connect agents you trust. Use the restricted MCP profile described in the reference for project-specific reads. Local programs running as your user can still read your files directly.
 
 Use a trusted configuration. Filter and credential commands execute with your account permissions. A remote bucket should only have trusted writers. Review backup retention and versioning before relying on a deletion.
+
+agentlog connects to your bucket if you configure one, and once a day to GitHub and models.dev for public model prices. The price requests contain no data of yours; `[prices] update = false` turns them off.

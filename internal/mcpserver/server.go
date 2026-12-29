@@ -132,7 +132,8 @@ type contextIn struct {
 }
 
 type statsIn struct {
-	By []string `json:"by,omitempty" jsonschema:"group by any of: agent, machine, model, project, branch, tool, day, week, month, weekday (1 is Monday), hour, session"`
+	By   []string `json:"by,omitempty" jsonschema:"group by any of: agent, machine, model, project, branch, tool, day, week, month, weekday (1 is Monday), hour, session, root (the session of the user that started the others), pr (pull request), effort, tier (service tier), origin (what created a T3 Code thread), source (what a request of Claude Code was for)"`
+	Show string   `json:"show,omitempty" jsonschema:"what to count: usage (default), cost (cache writes, reasoning, cache savings, web searches), turns (duration, time to first token), tools (failures, duration), errors, context (compactions, fullest context), limits (how much of a rate limit was used), runs (T3 Code: outcome, queue, waits for the user), threads (T3 Code), requests"`
 	store.Filter
 }
 
@@ -300,13 +301,13 @@ func New(root, stateDir, version string, opts Options) (*mcp.Server, func()) {
 		})
 
 	mcp.AddTool(s, &mcp.Tool{Name: "stats", Annotations: ro,
-		Description: "How the agents are used: sessions, prompts of the user, tool calls, model calls and tokens, grouped by agent, model, project, tool, day and more. Each model call counts once; use this for token counts, not sql, because agents write one call on several lines."},
+		Description: "How the agents are used: sessions, prompts of the user, tool calls, model calls, tokens and what they cost, grouped by agent, model, project, tool, day and more. With show: also failures, durations, errors, compactions and limits. Costs are estimates at API prices, not what a subscription costs. Each model call counts once; use this for token counts, not sql, because agents write one call on several lines."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in statsIn) (*mcp.CallToolResult, any, error) {
 			r := srv.index()
 			if r == nil {
 				return srv.result(nil, index.ErrNotReady)
 			}
-			res, err := r.Stats(ctx, in.By, in.Filter)
+			res, err := r.Report(ctx, in.Show, in.By, in.Filter)
 			if err == nil && len(res.Rows) > 500 {
 				res.Rows, res.Truncated = res.Rows[:500], true
 			}

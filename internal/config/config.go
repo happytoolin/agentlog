@@ -34,10 +34,18 @@ type Config struct {
 	Search Search `toml:"search"`
 	Redact Redact `toml:"redact"`
 	Slim   Slim   `toml:"slim,omitempty"`
+	Prices Prices `toml:"prices,omitempty"`
 
 	Charts []Chart `toml:"charts,omitempty"`
 
 	path string
+}
+
+// Prices configures what model calls are priced with.
+type Prices struct {
+	// Update is on unless set to false: sync downloads the public price lists of LiteLLM and
+	// models.dev once a day. The request says nothing about you or your sessions.
+	Update *bool `toml:"update,omitempty"`
 }
 
 // Search configures the local full-text index (SQLite, in the state folder, never synced).
@@ -106,6 +114,9 @@ type Chart struct {
 
 // SearchIndexDisabled reports whether sync should skip the search index.
 func (c *Config) SearchIndexDisabled() bool { return c.Search.Index != nil && !*c.Search.Index }
+
+// PriceUpdateDisabled reports whether sync should not download prices.
+func (c *Config) PriceUpdateDisabled() bool { return c.Prices.Update != nil && !*c.Prices.Update }
 
 // S3 is an S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, Backblaze B2, ...).
 type S3 struct {

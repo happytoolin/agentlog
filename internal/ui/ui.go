@@ -103,6 +103,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/tools", s.api(s.tools))
 	mux.HandleFunc("GET /api/related", s.api(s.related))
 	mux.HandleFunc("GET /api/metrics", s.api(s.metrics))
+	mux.HandleFunc("GET /api/report", s.api(s.report))
 	mux.HandleFunc("GET /api/chart", s.api(s.chart))
 	mux.HandleFunc("GET /api/event", s.api(s.event))
 	mux.HandleFunc("POST /api/delete", s.api(func(r *http.Request) (any, error) { return s.change(r, false) }))
@@ -301,6 +302,7 @@ func (s *server) metrics(r *http.Request) (any, error) {
 			"output_tokens": func(g *index.Group) int64 { return g.Output },
 			"prompts":       func(g *index.Group) int64 { return g.Prompts },
 			"tool_calls":    func(g *index.Group) int64 { return g.ToolCalls },
+			"cost_usd":      func(g *index.Group) int64 { return int64(g.Cost * 1e6) },
 		} {
 			infos, groups, err := s.idx.Top(r.Context(), out[i], measure, 10)
 			if err != nil {
@@ -311,6 +313,16 @@ func (s *server) metrics(r *http.Request) (any, error) {
 		res["top"], out[i] = top, []*index.Group{}
 	}
 	return res, nil
+}
+
+// report returns one of the tables of index.Report.
+func (s *server) report(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	var by []string
+	if b := q.Get("by"); b != "" {
+		by = strings.Split(b, ",")
+	}
+	return s.idx.Report(r.Context(), q.Get("show"), by, store.Filter{Agent: q.Get("agent"), Machine: q.Get("machine"), Project: q.Get("project"), Since: q.Get("since"), Until: q.Get("until")})
 }
 
 // chart runs one of the user's own charts from the config.

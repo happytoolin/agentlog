@@ -52,6 +52,12 @@ func (w *writer) addFiles(ctx context.Context, root string, files []file) error 
 	return nil
 }
 
+// quotaHour is how much of a limit was used at most in an hour.
+type quotaHour struct {
+	fact
+	sid, ts int64
+}
+
 // addFile indexes the events of one store file, which read hands to its argument.
 func (w *writer) addFile(f file, read func(add func(*stored) error) error) error {
 	tx := w.tx
@@ -77,7 +83,9 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 	insTitle := prepare("INSERT INTO titles(file, sid, title, prio, ts) VALUES(?,?,?,?,?)")
 	insPlace := prepare("INSERT INTO places VALUES(?,?,?,?,?,?)")
 	insLink := prepare("INSERT INTO links(file, sid, parent_agent, parent) VALUES(?,?,?,?)")
-	insUsage := prepare("INSERT INTO usage(file, sid, ts, src, line, sub, used, size, call, running, model, input, cached, output) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+	insUsage := prepare(`INSERT INTO usage(file, sid, ts, src, line, sub, used, size, call, running, model, input, cached, output,
+		written, written1, reasoning, searches, fetches, recorded, effort, fast, request) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,nullif(?, ''),?,nullif(?, 0))`)
+	insFact := prepare("INSERT INTO facts(file, sid, ts, kind, key, name, ok, a, b, c, note) VALUES(?,?,?,?,?,nullif(?, ''),nullif(?, -1),nullif(?, -1),nullif(?, -1),?,nullif(?, ''))")
 	w.blocks.ins = prepare("INSERT INTO blocks(id, data) VALUES(?, ?)")
 	if stmtErr != nil {
 		return stmtErr
@@ -117,6 +125,7 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 		return id, nil
 	}
 	linked := map[string]bool{}
+	quota := map[int64]quotaHour{}
 	places := map[int64]place{}
 	err = read(func(e *stored) error {
 		sid, err := w.sid(tx, sessionKey{e.agent, e.machine, e.session})
@@ -124,6 +133,23 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 			return err
 		}
 		w.touched[sid] = true
+		for i := range e.facts {
+			f := &e.facts[i]
+			if f.kind == factQuota { // every model call repeats it: keep the most of each hour
+				k := hashText(fmt.Sprint(e.machine, "|", f.name, "|", f.b, "|", e.ts/3_600_000))
+				if q, ok := quota[k]; !ok || f.a > q.a {
+					f.key = k
+					quota[k] = quotaHour{*f, sid, e.ts}
+				}
+				continue
+			}
+			if _, err := insFact.Exec(fid, sid, e.ts, int(f.kind), f.key, f.name, f.ok, f.a, f.b, f.c, f.note); err != nil {
+				return err
+			}
+		}
+		if e.plain {
+			return nil
+		}
 		if e.cwd != "" || e.branch != "" {
 			pl := places[sid]
 			if e.cwd != "" && e.ts >= pl.cwdTS {
@@ -166,7 +192,7 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 			h := fnv.New64a()
 			h.Write([]byte(e.agent + "|" + e.call.String))
 			if _, err := insUsage.Exec(fid, sid, e.ts, srcID, e.line, e.sub, e.used, e.size, int64(h.Sum64()), e.typ == "event_msg/token_count",
-				modelID, input, e.cached, e.output); err != nil {
+				modelID, input, e.cached, e.output, min(input, e.written), e.written1, e.reasoning, e.searches, e.fetches, e.recorded, e.effort, e.fast, e.request); err != nil {
 				return err
 			}
 		}
@@ -193,6 +219,11 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 	})
 	if err != nil {
 		return err
+	}
+	for _, q := range quota {
+		if _, err := insFact.Exec(fid, q.sid, q.ts, int(q.kind), q.key, q.name, q.ok, q.a, q.b, q.c, q.note); err != nil {
+			return err
+		}
 	}
 	for sid, p := range places {
 		if _, err := insPlace.Exec(fid, sid, p.cwd, p.cwdTS, p.branch, p.branchTS); err != nil {

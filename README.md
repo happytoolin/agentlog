@@ -249,7 +249,7 @@ The hooks need `sh`; on Windows that is Git Bash. Keep the scheduled sync: it co
 | `context` | The messages around a hit |
 | `session` | One conversation, paged |
 | `sessions` | Recent sessions, or the ones that match a query |
-| `stats` | Sessions, prompts, tool calls and tokens by agent, model, project, tool, day and more |
+| `stats` | Sessions, prompts, tool calls, tokens and cost by agent, model, project, pull request, tool, day and more; also failures, durations, errors, compactions and limits |
 | `sql` | One read-only DuckDB SELECT over every stored event |
 
 Tools are read-only. Search, sessions and stats accept filters. Session pages include a next offset when more events remain.
@@ -323,7 +323,13 @@ the list, and a click on an agent or project narrows it further.
 ```sh
 agentlog stats --by day,model --since 30d
 agentlog stats --by project,agent --since 2026-01-01 --csv > usage.csv
+agentlog stats --show cost --by pr --since 30d      # what each pull request cost
+agentlog stats --show tools                         # which tools fail, and which are slow
 ```
+
+The cost is what the same calls would cost through the API, at the prices of the day of each call. It is not what a
+subscription costs. Once a day, `sync` downloads public price lists; `[prices] update = false` stops that.
+[All the numbers, and where the prices come from](docs/reference.md#statistics-and-prices).
 
 Agents write one model call on several lines and copy lines into resumed sessions. Insights and `stats` count each call
 once; a plain `sum(output_tokens)` in SQL does not, and can be several times too high.

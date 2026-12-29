@@ -116,6 +116,7 @@ func runSync(ctx context.Context, c *config.Config, quiet bool) error {
 			index() // what pull and compaction changed
 		}
 	}
+	updatePrices(ctx, c, quiet)
 	h.Outcome, h.Stage = outcome, strings.Join(failed, ", ")
 	return errors.Join(append(errs, h.Save(dir))...)
 }

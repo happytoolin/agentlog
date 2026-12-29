@@ -50,16 +50,22 @@ the session itself before you guess or ask again: `agentlog search <words> --ses
 <session-id> [--tools]`, then `context` with the ref. Search `--since 1d` with
 words from the summary if you do not know the session id.
 
-## Usage: sessions, prompts, tool calls and tokens
+## Usage: sessions, prompts, tool calls, tokens and cost
 
 ```sh
 agentlog stats --by day,model --since 30d [--agent codex] [--project tidepool] [--csv]
 agentlog stats --by session --since 7d        # totals for each session
+agentlog stats --show cost --by root --since 7d   # helpers count for the session that started them
+agentlog stats --show tools --since 7d        # failures and duration of each tool
 ```
 
 Group by any of: agent, machine, model, project, branch, tool, day, week, month,
-weekday, hour, session. Each model call counts once. For charts, point the user to the
+weekday, hour, session, root, pr, effort, tier, origin, source. Each model call counts once. For charts, point the user to the
 Insights page of `agentlog ui`. Cursor and goose record no tokens.
+
+`show` can be usage, cost, turns, tools, errors, context, limits, runs, threads or
+requests. Costs are estimates at API prices: say so, a subscription costs something
+else. Mention `unpriced_tokens` when it is a large part.
 
 When the user wants to improve how they work with agents, start here: compare
 tokens and tool calls by project, model and tool, then read the sessions behind

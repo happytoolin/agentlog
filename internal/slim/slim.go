@@ -95,10 +95,42 @@ func (o Options) Dropped(agent, typ string) bool {
 
 const removedLine = `{"removed":"request log","type":`
 
+// kept are the fields of request logs that nothing else has: what a request was for, and when a
+// tool really started. The names are those in the smaller form, the paths those in the log.
+var kept = map[string][][2]string{
+	"api-request":  {{"id", "id"}, {"querySource", "querySource"}, {"agentId", "agentId"}, {"model", "params.model"}, {"effort", "params.output_config.effort"}},
+	"call-started": {{"toolUseId", "toolUseId"}, {"name", "name"}},
+}
+
+func removed(typ, raw string) string {
+	if strings.HasPrefix(raw, removedLine) {
+		return raw
+	}
+	out := fmt.Sprintf(removedLine+"%q", typ)
+	if fields := kept[typ]; fields != nil && gjson.Valid(raw) {
+		for _, f := range fields {
+			if v := gjson.Get(raw, f[1]); v.Type == gjson.String && len(v.Raw) <= 200 {
+				out += fmt.Sprintf(",%q:%s", f[0], v.Raw)
+			}
+		}
+	}
+	return out + "}"
+}
+
+// Forms returns the forms in which a line can be stored with these settings. Until December 2026
+// nothing of a request log was kept.
+func (o Options) Forms(agent, typ, raw string) []string {
+	out := []string{o.Line(agent, typ, raw)}
+	if o.Dropped(agent, typ) && kept[typ] != nil {
+		out = append(out, fmt.Sprintf(removedLine+"%q}", typ))
+	}
+	return out
+}
+
 // Line returns the smaller form of a raw line.
 func (o Options) Line(agent, typ, raw string) string {
 	if o.Dropped(agent, typ) {
-		return fmt.Sprintf(removedLine+"%q}", typ)
+		return removed(typ, raw)
 	}
 	sealed, images := o.Encrypted && hasSealed(raw), o.Images && hasImage(raw) && canList(raw)
 	if !sealed && !images || !gjson.Valid(raw) {

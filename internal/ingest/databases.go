@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/happytoolin/agentlog/internal/config"
+	"github.com/happytoolin/agentlog/internal/extract"
 	"github.com/happytoolin/agentlog/internal/sources"
 	"github.com/happytoolin/agentlog/internal/state"
 	"github.com/happytoolin/agentlog/internal/store"
@@ -45,6 +46,11 @@ func Databases(c *config.Config) (int64, error) {
 		var n int64
 		if l, ok := linkers[name]; ok {
 			n, err = links(c, st, name, l)
+			if err == nil && name == "t3" {
+				var more int64
+				more, err = t3Events(c, st)
+				n += more
+			}
 		} else {
 			var res []ImportStats
 			if res, err = Import(c, []string{name}, func(string, ...any) {}); err == nil {
@@ -87,6 +93,47 @@ type linker struct {
 var linkers = map[string]linker{
 	"t3":   {sources.T3Links, sources.T3Type, sources.T3Source},
 	"orca": {sources.OrcaLinks, sources.OrcaType, sources.OrcaSource},
+}
+
+// t3Events stores a row for each run and question of T3 Code that ended since the last time, in
+// the month in which it ended. The caller saves st after the rows are written.
+func t3Events(c *config.Config, st *state.State) (int64, error) {
+	events, err := sources.T3Events(config.Home())
+	if err != nil || len(events) == 0 {
+		return 0, err
+	}
+	w, err := store.NewWriter(c.StoreDir(), "t3-runs-"+time.Now().UTC().Format("20060102T150405"))
+	if err != nil {
+		return 0, err
+	}
+	defer w.Close()
+	done := map[string]*state.File{}
+	for _, e := range events {
+		key := "t3|" + e.ID()
+		if old := st.Files[key]; old != nil && old.Path == e.Status { // a run can be rolled back later
+			continue
+		}
+		raw, err := json.Marshal(e)
+		if err != nil {
+			return 0, err
+		}
+		row := trace.Row{Agent: e.Agent, Machine: c.Machine, SessionID: e.Session.ID, Type: e.Type, Source: sources.T3Source, Raw: string(raw)}
+		if at, ok := extract.ParseTime(e.Completed); ok {
+			at = at.UTC().Truncate(time.Millisecond)
+			row.TS = &at
+		}
+		if err := w.Add(store.Partition{Agent: e.Agent, Machine: c.Machine, Month: row.Month(time.Now().UTC().Format("2006-01"))}, &row); err != nil {
+			return 0, err
+		}
+		done[key] = &state.File{Path: e.Status}
+	}
+	if err := w.Flush(); err != nil {
+		return 0, err
+	}
+	for k, f := range done {
+		st.Files[k] = f
+	}
+	return w.Rows, nil
 }
 
 // links stores one row per session that a linker knows, and a new one when it changes. The

@@ -233,6 +233,40 @@ func TestT3Links(t *testing.T) {
 	same(t, "descendants (not the fork)", fmt.Sprint(len(got)), "2")
 }
 
+// A finished run of T3 Code is stored once, with its time in the queue; one that still runs is not stored.
+func TestT3Runs(t *testing.T) {
+	home, c := setup(t, "t3")
+	const p = "orchestration_v2_projection_"
+	run := func(id, status, completed string) string {
+		return fmt.Sprintf(`INSERT INTO %sruns VALUES ('%s','top','pt1','%s','2026-03-04T10:00:00Z',%s,'{"startedAt":"2026-03-04T10:00:05Z"}')`, p, id, status, completed)
+	}
+	database(t, home, ".t3/userdata/statev2.sqlite",
+		`CREATE TABLE `+p+`threads(thread_id text, title text, payload_json text)`,
+		`CREATE TABLE `+p+`provider_threads(provider_thread_id text, thread_id text, driver text, updated_at int, payload_json text)`,
+		`CREATE TABLE `+p+`subagents(child_thread_id text, run_id text, started_at int)`,
+		`CREATE TABLE `+p+`runs(run_id text, thread_id text, provider_thread_id text, status text, requested_at text, completed_at text, payload_json text)`,
+		`INSERT INTO `+p+`threads VALUES ('top','Main','{"lineage":{}}')`,
+		`INSERT INTO `+p+`provider_threads VALUES ('pt1','top','claudeAgent',1,'{"nativeThreadRef":{"nativeId":"ses"}}')`,
+		run("r1", "completed", "'2026-03-04T10:01:05Z'"), run("r2", "failed", "'2026-03-04T10:02:05Z'"), run("r3", "running", "NULL"))
+	read(t, c, 3) // the thread and two runs
+	read(t, c, 0)
+	ctx := context.Background()
+	if _, err := index.Update(ctx, c.StoreDir(), config.StateDir(), false); err != nil {
+		t.Fatal(err)
+	}
+	r := index.NewReader(config.StateDir(), c.StoreDir())
+	defer r.Close()
+	res, err := r.Report(ctx, "runs", nil, store.Filter{})
+	if err != nil || len(res.Rows) != 1 {
+		t.Fatal(res, err)
+	}
+	got := map[string]any{}
+	for i, name := range res.Columns {
+		got[name] = res.Rows[0][i]
+	}
+	same(t, "runs", fmt.Sprint([]any{got["agent"], got["completed"], got["failed"], got["queued_median_s"]}), "[claude 1 1 5]")
+}
+
 // Orca's layout as of December 2026 (columns that agentlog does not read are left out).
 func TestOrca(t *testing.T) {
 	home, c := setup(t, "claude", "codex", "orca")

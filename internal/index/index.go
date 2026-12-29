@@ -28,7 +28,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "15" // 15: the full text overwrites deleted words, and texts differ by their whitespace too
+const version = "16" // 16: facts, and what else a model call used
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -58,7 +58,12 @@ CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT N
 -- come from the running totals of Codex: they count only in sessions without exact ones.
 CREATE TABLE IF NOT EXISTS usage(file INTEGER NOT NULL, sid INTEGER NOT NULL, ts INTEGER, src INTEGER, line INTEGER,
 	sub INTEGER NOT NULL, used INTEGER NOT NULL, size INTEGER, call INTEGER, running INTEGER NOT NULL DEFAULT 0,
-	model INTEGER, input INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0);
+	model INTEGER, input INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+	written INTEGER NOT NULL DEFAULT 0, written1 INTEGER NOT NULL DEFAULT 0, reasoning INTEGER NOT NULL DEFAULT 0, searches INTEGER NOT NULL DEFAULT 0, fetches INTEGER NOT NULL DEFAULT 0,
+	recorded REAL NOT NULL DEFAULT 0, effort TEXT, fast INTEGER NOT NULL DEFAULT 0, request INTEGER);
+-- What happened besides messages. See facts.go for the kinds and what a, b and c are.
+CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY, file INTEGER NOT NULL, sid INTEGER NOT NULL, ts INTEGER, kind INTEGER NOT NULL, key INTEGER NOT NULL,
+	name TEXT, ok INTEGER, a INTEGER, b INTEGER, c INTEGER, note TEXT);
 `
 
 // indexes are made after the tables are filled when the index is built, which is faster and
@@ -79,6 +84,9 @@ CREATE INDEX IF NOT EXISTS links_file ON links(file);
 CREATE INDEX IF NOT EXISTS usage_sid ON usage(sid, ts, src, line);
 CREATE INDEX IF NOT EXISTS usage_file ON usage(file);
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
+CREATE INDEX IF NOT EXISTS facts_kind ON facts(kind, ts);
+CREATE INDEX IF NOT EXISTS facts_sid ON facts(sid);
+CREATE INDEX IF NOT EXISTS facts_file ON facts(file);
 CREATE INDEX IF NOT EXISTS docs_ts ON docs(ts);
 CREATE INDEX IF NOT EXISTS bodies_block ON bodies(block);
 `
@@ -377,7 +385,7 @@ func touchedBy(db *sql.Tx, files []int64, out map[int64]bool) error {
 	for _, id := range files {
 		rows, err := db.Query(`SELECT DISTINCT sid FROM docs WHERE file = ? UNION SELECT DISTINCT sid FROM titles WHERE file = ?
 			UNION SELECT DISTINCT sid FROM links WHERE file = ? UNION SELECT DISTINCT sid FROM places WHERE file = ?
-			UNION SELECT DISTINCT sid FROM usage WHERE file = ?`, id, id, id, id, id)
+			UNION SELECT DISTINCT sid FROM usage WHERE file = ? UNION SELECT DISTINCT sid FROM facts WHERE file = ?`, id, id, id, id, id, id)
 		if err != nil {
 			return err
 		}
@@ -395,7 +403,7 @@ func touchedBy(db *sql.Tx, files []int64, out map[int64]bool) error {
 // often hold the same ones. dropTexts removes the rest later.
 func dropFiles(tx *sql.Tx, ids []int64) error {
 	for _, id := range ids {
-		for _, q := range []string{"DELETE FROM docs WHERE file=?", "DELETE FROM titles WHERE file=?", "DELETE FROM links WHERE file=?", "DELETE FROM places WHERE file=?", "DELETE FROM usage WHERE file=?", "DELETE FROM files WHERE id=?"} {
+		for _, q := range []string{"DELETE FROM docs WHERE file=?", "DELETE FROM titles WHERE file=?", "DELETE FROM links WHERE file=?", "DELETE FROM places WHERE file=?", "DELETE FROM usage WHERE file=?", "DELETE FROM facts WHERE file=?", "DELETE FROM files WHERE id=?"} {
 			if _, err := tx.Exec(q, id); err != nil {
 				return err
 			}
@@ -517,7 +525,8 @@ func (w *writer) refreshSessions() error {
 		AND NOT EXISTS (SELECT 1 FROM titles WHERE titles.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM links WHERE links.sid = ses.id)
 		AND NOT EXISTS (SELECT 1 FROM places WHERE places.sid = ses.id)
-		AND NOT EXISTS (SELECT 1 FROM usage WHERE usage.sid = ses.id)`)
+		AND NOT EXISTS (SELECT 1 FROM usage WHERE usage.sid = ses.id)
+		AND NOT EXISTS (SELECT 1 FROM facts WHERE facts.sid = ses.id)`)
 	return err
 }
 

@@ -22,6 +22,7 @@ func TestPartialRecovery(t *testing.T) {
 	c := config.Default()
 	c.Machine = "test"
 	c.Sources = []string{"claude"}
+	c.Prices.Update = new(bool) // no downloads
 	c.RootDirs = []string{filepath.Join(home, "missing")}
 	if err := c.Save(); err != nil {
 		t.Fatal(err)

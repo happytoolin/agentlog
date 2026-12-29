@@ -47,8 +47,8 @@ func TestMetricsCountRepeatsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// day, model, sessions, prompts, tool calls, model calls, input, cached, output
-	want := "[[2026-03-04 claude-x 2 0 3 2 110 0 55]]"
+	// day, model, sessions, prompts, tool calls, model calls, input, cached, output, cost (not known)
+	want := "[[2026-03-04 claude-x 2 0 3 2 110 0 55 <nil>]]"
 	if got := fmt.Sprint(res.Rows); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
@@ -56,7 +56,7 @@ func TestMetricsCountRepeatsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = "[[first 1 0 2 2 110 0 55] [copy 1 0 1 0 0 0 0]]"
+	want = "[[first 1 0 2 2 110 0 55 <nil>] [copy 1 0 1 0 0 0 0 <nil>]]"
 	if got := fmt.Sprint(res.Rows); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
