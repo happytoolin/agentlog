@@ -267,6 +267,28 @@ func TestT3Runs(t *testing.T) {
 	same(t, "runs", fmt.Sprint([]any{got["agent"], got["completed"], got["failed"], got["queued_median_s"]}), "[claude 1 1 5]")
 }
 
+// Claude Code's long tool results are stored once, in the session of their folder, and not while
+// a command can still be writing them.
+func TestToolOutputs(t *testing.T) {
+	home, c := setup(t, "claude")
+	dir := filepath.Join(home, ".claude/projects/p/ses/tool-results")
+	os.MkdirAll(dir, 0o755)
+	old := time.Now().Add(-time.Hour)
+	for name, data := range map[string]string{"a.txt": "one <two>\n", "b.bin": "\xff\x00", "new.txt": "now"} {
+		os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644)
+		if name != "new.txt" {
+			os.Chtimes(filepath.Join(dir, name), old, old)
+		}
+	}
+	for _, want := range []int64{2, 0} {
+		if n, err := ToolOutputs(c); err != nil || n != want {
+			t.Fatalf("%d rows, want %d: %v", n, want, err)
+		}
+	}
+	same(t, "outputs", rows(t, c, `SELECT agent, session_id, type, raw->>'$.file', raw->>'$.text', raw->>'$.data' FROM t_raw ORDER BY 4`),
+		"[[claude ses tool-output a.txt one <two>\n <nil>] [claude ses tool-output b.bin <nil> /wA=]]")
+}
+
 // Orca's layout as of December 2026 (columns that agentlog does not read are left out).
 func TestOrca(t *testing.T) {
 	home, c := setup(t, "claude", "codex", "orca")

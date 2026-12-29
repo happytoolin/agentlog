@@ -270,7 +270,9 @@ func detectCursorIDE(home string) string {
 	return fmt.Sprintf("%d chats", n)
 }
 
-func importCursorIDE(home string, _ map[string]bool, yield func(Event) error) error {
+// A message that is stored is skipped by its key, because the first importer wrote the same JSON
+// with other spaces.
+func importCursorIDE(home string, have map[string]bool, yield func(Event) error) error {
 	rel := cursorDB(home)
 	if rel == "" {
 		return nil
@@ -291,6 +293,9 @@ func importCursorIDE(home string, _ map[string]bool, yield func(Event) error) er
 	var n int64
 	return rowMaps(db, "select key, value from cursorDiskKV where key like 'bubbleId:%'", nil, func(m map[string]any) error {
 		key, raw := s(m["key"]), extract.Line([]byte(s(m["value"])))
+		if have[filepath.ToSlash(rel)+"#"+key] {
+			return nil
+		}
 		v := gjson.Parse(raw)
 		if !v.IsObject() {
 			return nil

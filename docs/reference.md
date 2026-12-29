@@ -146,6 +146,17 @@ For token counts use `agentlog stats`: agents repeat the tokens of one model cal
 The rows with `type = 't3/thread'`, `'t3/run'` and `'t3/wait'` come from T3 Code's database: its threads, how each run of an
 agent ended and how long it was queued, and each time it waited for an approval or an answer.
 
+Claude Code writes long tool results to files of their own (`tool-results/`) and keeps only their beginning in the transcript.
+Each file is a row with `type = 'tool-output'`, 10 minutes after its last change. Search finds only the beginning; read the
+rest with SQL:
+
+```sql
+SELECT raw->>'$.text' FROM t_raw WHERE type = 'tool-output' AND session_id = '<session>' AND raw->>'$.file' = '<name>';
+```
+
+A file that is not text has its type in `media_type` and its content in `data`, as base64. Of a file over 64 MiB, only the name
+and size are stored.
+
 ## Statistics and prices
 
 `agentlog stats --show <report>`, the `stats` tool and the *Insights* page count these things:

@@ -121,6 +121,9 @@ func Import(c *config.Config, names []string, logf func(string, ...any)) ([]Impo
 				return nil, err
 			}
 			have[sid.String] = true
+			if strings.Contains(src.String, "#bubbleId:") { // see importCursorIDE
+				have[src.String] = true
+			}
 			have[strings.SplitN(filepath.Base(strings.SplitN(src.String, "#", 2)[0]), ".", 2)[0]] = true
 		}
 		if err := rows.Err(); err != nil {

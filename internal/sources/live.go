@@ -107,8 +107,24 @@ func Key(machine, agent, rel string) string {
 // Root is a home-like folder and the machine id its data is stored under.
 type Root struct{ Machine, Dir string }
 
+// ToolOutputs lists the files in which Claude Code keeps long tool results.
+func ToolOutputs(roots []Root) ([]File, []error) {
+	return discover(roots, []Live{{Name: "claude", Globs: append([]string{".claude/projects/*/*/tool-results/*"},
+		orcaGlobs("claude-profiles/*/home/projects/*/*/tool-results/*")...)}})
+}
+
 // Discover lists the files of the given sources under each root, in a stable order.
 func Discover(roots []Root, names []string) ([]File, []error) {
+	var srcs []Live
+	for _, n := range names {
+		if src, ok := LiveByName(n); ok {
+			srcs = append(srcs, src)
+		}
+	}
+	return discover(roots, srcs)
+}
+
+func discover(roots []Root, srcs []Live) ([]File, []error) {
 	var errs []error
 	record := func(err error) {
 		if err != nil && !os.IsNotExist(err) {
@@ -117,17 +133,13 @@ func Discover(roots []Root, names []string) ([]File, []error) {
 	}
 	var out []File
 	for _, r := range roots {
-		for _, n := range names {
-			src, ok := LiveByName(n)
-			if !ok {
-				continue
-			}
+		for _, src := range srcs {
 			for _, g := range src.Globs {
 				for _, p := range glob(r.Dir, g, record) {
 					if fi, err := os.Stat(p); err != nil {
 						record(err)
 					} else if fi.Mode().IsRegular() {
-						out = append(out, File{Agent: n, Machine: r.Machine, Root: r.Dir, Path: p})
+						out = append(out, File{Agent: src.Name, Machine: r.Machine, Root: r.Dir, Path: p})
 					}
 				}
 			}

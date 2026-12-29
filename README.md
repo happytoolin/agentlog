@@ -72,7 +72,7 @@ reads which session started which, so helpers are listed under the session that 
 
 | Source | Reads |
 |---|---|
-| `claude` | `~/.claude/projects/**/*.jsonl` (sessions and subagents), and the accounts Orca keeps |
+| `claude` | `~/.claude/projects/**/*.jsonl` (sessions and subagents), the full tool outputs next to them, and the accounts Orca keeps |
 | `codex` | `~/.codex/sessions`, `~/.codex/archived_sessions` (also `.zst`), and the accounts Orca keeps |
 | `cursor` | `~/.cursor/projects/*/agent-transcripts` |
 | `pi` | `~/.pi/agent/sessions` |
