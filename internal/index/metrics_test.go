@@ -47,8 +47,8 @@ func TestMetricsCountRepeatsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// day, model, sessions, prompts, tool calls, model calls, input, cached, output, cost (not known)
-	want := "[[2026-03-04 claude-x 2 0 3 2 110 0 55 <nil>]]"
+	// day, model, sessions, prompts, tool calls, model calls, input, cached, output, total, cost (not known)
+	want := "[[2026-03-04 claude-x 2 0 3 2 110 0 55 165 <nil>]]"
 	if got := fmt.Sprint(res.Rows); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
@@ -56,7 +56,7 @@ func TestMetricsCountRepeatsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = "[[first 1 0 2 2 110 0 55 <nil>] [copy 1 0 1 0 0 0 0 <nil>]]"
+	want = "[[first 1 0 2 2 110 0 55 165 <nil>] [copy 1 0 1 0 0 0 0 0 <nil>]]"
 	if got := fmt.Sprint(res.Rows); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
@@ -79,6 +79,48 @@ func TestMetricsCountRepeatsOnce(t *testing.T) {
 
 // Rows of a merged file are not in the order of time: the folder and the branch of a session
 // are the latest that any row names, also when that row comes first.
+// Codex was updated during a session and began to write exact records next to its running
+// totals: the calls before that count too, and later ones count once. Days are local.
+func TestCallsBeforeExactRecords(t *testing.T) {
+	local := time.Local
+	time.Local = time.FixedZone("", 5*3600)
+	defer func() { time.Local = local }()
+	root, dir := t.TempDir(), t.TempDir()
+	w, err := store.NewWriter(root, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	add := func(line int64, ts time.Time, typ, raw string, in, out int64) {
+		r := trace.Row{Agent: "codex", Machine: "m", SessionID: "s", Source: "s.jsonl", LineNo: line, TS: &ts, Type: typ, Model: "x", Raw: raw}
+		if typ == "token_usage_record" {
+			r.InputTokens, r.OutputTokens = &in, &out
+		}
+		if err := w.Add(store.Partition{Agent: "codex", Machine: "m", Month: "2026-03"}, &r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func(in, out, total int64) string {
+		return fmt.Sprintf(`{"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":%d},"last_token_usage":{"input_tokens":%d,"cached_input_tokens":0,"output_tokens":%d,"total_tokens":%d}}}}`, total, in, out, in+out)
+	}
+	at := time.Date(2026, 3, 4, 0, 30, 0, 0, time.Local) // the day before in UTC
+	add(1, at, "event_msg/token_count", count(100, 1, 101), 0, 0)
+	add(2, at.Add(time.Hour), "token_usage_record", `{"payload":{"response_id":"r","usage":{"input_tokens":10,"output_tokens":2}}}`, 10, 2)
+	add(3, at.Add(time.Hour+time.Second), "event_msg/token_count", count(10, 2, 113), 0, 0)
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Update(t.Context(), root, dir, false); err != nil {
+		t.Fatal(err)
+	}
+	r := NewReader(dir, root)
+	defer r.Close()
+	gs, err := r.Metrics(t.Context(), store.Filter{Since: "2026-03-04", Until: "2026-03-04"}, [][]string{{"day"}})
+	if err != nil || len(gs[0]) != 1 || gs[0][0].Calls != 2 || gs[0][0].Input != 110 || gs[0][0].Output != 3 {
+		t.Errorf("want 2 calls with 110 and 3 tokens: %+v, %v", gs[0], err)
+	}
+}
+
 func TestPlaceByTime(t *testing.T) {
 	root, dir := t.TempDir(), t.TempDir()
 	w, err := store.NewWriter(root, "p")

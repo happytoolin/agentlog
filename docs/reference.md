@@ -169,6 +169,8 @@ for the last one if none follows.
 What to know about the numbers:
 
 - A cost is an estimate at API prices. Tokens of models without a known price are left out, and `unpriced_tokens` counts them.
+- `input_tokens` leaves out what was read from a cache; `total_tokens` has everything. ccusage's total is the latter.
+- A date in `--since` or `--until` means that day in your time zone, as in the `day` column.
 - Agents record different things. Only Codex records its limits and the size of its context window.
 - If Claude Code recorded no start for a tool call, its duration includes the time it waited for your approval.
 - Threads have no time, so `--since` leaves them out.

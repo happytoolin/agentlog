@@ -194,6 +194,7 @@ func (r *Reader) scope(ctx context.Context, f store.Filter, dims []string) (*sco
 		return nil, fmt.Errorf("the search index is from another version of agentlog: run `agentlog sync` or `agentlog index`")
 	}
 	f.Subagents = true
+	f.Since, f.Until = localDay(f.Since, false), localDay(f.Until, true)
 	w, args, err := filterSQL(f, false)
 	if err != nil {
 		return nil, err
@@ -208,6 +209,19 @@ func (r *Reader) scope(ctx context.Context, f store.Filter, dims []string) (*sco
 	}
 	c.models, err = modelNames(ctx, db)
 	return c, err
+}
+
+// localDay makes a date the start or the end of that day here, because the days of the
+// statistics are local too. It leaves all other times as they are.
+func localDay(s string, end bool) string {
+	t, err := time.ParseInLocation(time.DateOnly, strings.TrimSpace(s), time.Local)
+	if err != nil {
+		return s
+	}
+	if end {
+		t = t.AddDate(0, 0, 1).Add(-time.Millisecond)
+	}
+	return t.Format(time.RFC3339Nano)
 }
 
 // readSessions reads the sessions, with what the dimensions need to know about them.
@@ -450,7 +464,7 @@ func (c *scope) modelCalls(ctx context.Context, known *prices.History) (map[buck
 	seen := map[int64]int32{} // position in calls
 	err = eachRow(ctx, c.db, `SELECT d.call, d.ts, d.sid, d.model, d.input, d.cached, d.output, d.written, d.written1, d.reasoning, d.searches, d.fetches, d.request, d.recorded, d.effort, d.fast
 		FROM usage d JOIN ses s ON s.id = d.sid
-		WHERE d.input + d.cached + d.output > 0 AND NOT (d.running AND s.exact) AND `+c.where, c.args, func(v []driver.Value) {
+		WHERE d.input + d.cached + d.output > 0 AND NOT (d.running AND s.exact > 0 AND d.ts >= s.exact) AND `+c.where, c.args, func(v []driver.Value) {
 		paid, _ := v[13].(float64)
 		x := call{num(v[1]), num(v[2]), num(v[3]), num(v[4]), num(v[5]), num(v[6]), num(v[7]), num(v[8]), num(v[9]), num(v[10]), num(v[11]), num(v[12]), paid, same(v[14]), num(v[15]) > 0}
 		i, ok := seen[num(v[0])]

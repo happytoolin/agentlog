@@ -266,7 +266,7 @@ export function insights({ root, setProject, setAgent, open }) {
         tile("Sessions", short(all.sessions || 0), "Sessions you started. The ones that agents start count in the numbers below, but not here.", "sessions"),
         tile("Prompts", short(all.prompts || 0), "Messages you sent", "prompts"),
         tile("Tool calls", short(all.tool_calls || 0), "", "tool_calls"),
-        tile("Output tokens", short(all.output_tokens || 0), "Each model call counts once. Cursor and some other agents do not record tokens.", "output_tokens"),
+        tile("Output tokens", short(all.output_tokens || 0), "Each model call counts once. Cursor and some other agents do not record tokens.", "output_tokens", input ? `${short(input + all.output_tokens)} with input` : ""),
         tile("API cost", all.cost_usd ? money(all.cost_usd) : "–", `What this would cost through the API, at the prices of each day. A subscription costs something else.${all.unpriced_tokens ? ` ${short(all.unpriced_tokens)} tokens are of models without a known price.` : ""}`, "cost_usd"),
         tile("Input from cache", input ? `${Math.round((100 * all.cached_input_tokens) / input)}%` : "–", `${input.toLocaleString()} input tokens in total. Without caches, the API would cost this much more.`, "", all.cache_saved_usd > 0 ? `saves ${money(all.cache_saved_usd)}` : ""),
         parseInt(params.since) ? h("p", { className: "than" }, before ? `Arrows compare with the ${before.name} before.` : "") : null);

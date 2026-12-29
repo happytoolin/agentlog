@@ -28,7 +28,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "16" // 16: facts, and what else a model call used
+const version = "17" // 16: facts, and what else a model call used
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT N
 -- Model calls. used is how many tokens the context held afterwards (0 if the line does not say),
 -- size is the size of the context if the agent says so. call identifies the call, because agents
 -- write one call on several lines and copy lines into other sessions. running marks rows that
--- come from the running totals of Codex: they count only in sessions without exact ones.
+-- come from the running totals of Codex: they count only before ses.exact, the time of the first
+-- exact one of the session, because Codex began to write those in the middle of some sessions.
 CREATE TABLE IF NOT EXISTS usage(file INTEGER NOT NULL, sid INTEGER NOT NULL, ts INTEGER, src INTEGER, line INTEGER,
 	sub INTEGER NOT NULL, used INTEGER NOT NULL, size INTEGER, call INTEGER, running INTEGER NOT NULL DEFAULT 0,
 	model INTEGER, input INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
@@ -506,7 +507,7 @@ func (w *writer) refreshSessions() error {
 			AND sub <= (SELECT min(sub) FROM docs WHERE sid = ?1)),
 		sub = coalesce((SELECT min(sub) FROM docs WHERE sid = ?1), 0),
 		model = (SELECT model FROM docs WHERE sid = ?1 AND model IS NOT NULL ORDER BY sub, ts DESC, src DESC, line DESC LIMIT 1),
-		exact = EXISTS (SELECT 1 FROM usage WHERE sid = ?1 AND running = 0 AND output > 0),
+		exact = coalesce((SELECT min(ts) FROM usage WHERE sid = ?1 AND running = 0 AND output > 0), 0),
 		title = (SELECT title FROM titles t JOIN files f ON f.id = t.file WHERE sid = ?1 ORDER BY prio DESC, ts DESC, path DESC, t.rowid DESC LIMIT 1),
 		cwd = (SELECT cwd FROM places p JOIN files f ON f.id = p.file WHERE sid = ?1 AND cwd <> '' ORDER BY cwd_ts DESC, path DESC LIMIT 1),
 		branch = (SELECT branch FROM places p JOIN files f ON f.id = p.file WHERE sid = ?1 AND branch <> '' ORDER BY branch_ts DESC, path DESC LIMIT 1),

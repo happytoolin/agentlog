@@ -108,9 +108,9 @@ func (r *Reader) amounts(ctx context.Context, show string, by []string, f store.
 			return gs[a].ToolCalls > gs[b].ToolCalls
 		})
 	}
-	cols := []string{"sessions", "prompts", "tool_calls", "model_calls", "input_tokens", "cached_input_tokens", "output_tokens", "cost_usd"}
+	cols := []string{"sessions", "prompts", "tool_calls", "model_calls", "input_tokens", "cached_input_tokens", "output_tokens", "total_tokens", "cost_usd"}
 	if show == "cost" {
-		cols = []string{"model_calls", "input_tokens", "cache_write_tokens", "cache_write_1h_tokens", "cached_input_tokens", "cache_hit_pct", "output_tokens", "reasoning_tokens",
+		cols = []string{"model_calls", "input_tokens", "cache_write_tokens", "cache_write_1h_tokens", "cached_input_tokens", "cache_hit_pct", "output_tokens", "total_tokens", "reasoning_tokens",
 			"web_searches", "web_fetches", "cost_usd", "cache_saved_usd", "recorded_usd", "unpriced_tokens"}
 	}
 	out := &store.Result{Columns: append(slices.Clone(by), cols...), Rows: [][]any{}}
@@ -127,10 +127,10 @@ func (r *Reader) amounts(ctx context.Context, show string, by []string, f store.
 			cost, saved = nil, nil // not known, which is not the same as free
 		}
 		if show == "cost" {
-			row = append(row, g.Calls, g.Input, g.Written, g.Written1, g.Cached, percent(g.Cached, g.Cached+g.Input), g.Output, g.Reasoning, g.Searches, g.Fetches,
+			row = append(row, g.Calls, g.Input, g.Written, g.Written1, g.Cached, percent(g.Cached, g.Cached+g.Input), g.Output, g.Input+g.Cached+g.Output, g.Reasoning, g.Searches, g.Fetches,
 				cost, saved, round(g.Recorded, 4), g.Unpriced)
 		} else {
-			row = append(row, g.Sessions, g.Prompts, g.ToolCalls, g.Calls, g.Input, g.Cached, g.Output, cost)
+			row = append(row, g.Sessions, g.Prompts, g.ToolCalls, g.Calls, g.Input, g.Cached, g.Output, g.Input+g.Cached+g.Output, cost)
 		}
 		out.Rows = append(out.Rows, row)
 	}
