@@ -12,7 +12,7 @@ import (
 )
 
 // addFiles indexes store files, each in a transaction of its own.
-func (w *writer) addFiles(ctx context.Context, root string, files []file) error {
+func (w *writer) addFiles(ctx context.Context, root string, files []file, readers int) error {
 	duck, err := sql.Open("duckdb", "")
 	if err != nil {
 		return err
@@ -26,7 +26,7 @@ func (w *writer) addFiles(ctx context.Context, root string, files []file) error 
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	parts := readFiles(ctx, duck, root, files)
+	parts := readFiles(ctx, duck, root, files, readers)
 	next, more := <-parts
 	for i, f := range files {
 		// A file without rows has no parts, but it is indexed too.

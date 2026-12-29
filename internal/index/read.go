@@ -56,7 +56,7 @@ type part struct {
 
 // readFiles reads files with several readers and returns their row groups in order. The
 // caller has to read each part to its end, or cancel ctx.
-func readFiles(ctx context.Context, duck *sql.DB, root string, files []file) <-chan *part {
+func readFiles(ctx context.Context, duck *sql.DB, root string, files []file, readers int) <-chan *part {
 	parts := make(chan *part, readers)
 	free := make(chan struct{}, readers)
 	go func() {
@@ -135,7 +135,9 @@ func eventQuery(file string, r store.RowRange) string {
 				input_tokens + coalesce(output_tokens, 0) + coalesce(cache_read_tokens, 0)
 				+ coalesce(TRY_CAST(raw->>'$.message.usage.cache_creation_input_tokens' AS BIGINT), TRY_CAST(raw->>'$.data.tokens.cache.write' AS BIGINT), 0)) END, 0),
 		CASE WHEN type = 'event_msg/token_count' THEN TRY_CAST(raw->>'$.payload.info.model_context_window' AS BIGINT) END,
-		CASE WHEN type = 'event_msg/token_count' THEN (raw->'$.payload.info.total_token_usage')::VARCHAR
+		CASE WHEN type = 'event_msg/token_count' THEN array_to_string(json_extract_string(raw, ['$.payload.info.total_token_usage.input_tokens',
+				'$.payload.info.total_token_usage.cached_input_tokens', '$.payload.info.total_token_usage.output_tokens',
+				'$.payload.info.total_token_usage.reasoning_output_tokens', '$.payload.info.total_token_usage.total_tokens']), '|')
 			WHEN input_tokens IS NULL THEN NULL
 			WHEN agent = 'claude' THEN raw->>'$.message.id'
 			WHEN agent = 'codex' THEN raw->>'$.payload.response_id'

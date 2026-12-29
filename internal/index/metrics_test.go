@@ -2,6 +2,7 @@ package index
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,6 +106,8 @@ func TestCallsBeforeExactRecords(t *testing.T) {
 	}
 	at := time.Date(2026, 3, 4, 0, 30, 0, 0, time.Local) // the day before in UTC
 	add(1, at, "event_msg/token_count", count(100, 1, 101), 0, 0)
+	// A copy of the same line that a newer Codex wrote, with one more field.
+	add(9, at, "event_msg/token_count", strings.Replace(count(100, 1, 101), `"total_tokens":101`, `"cache_write_input_tokens":0,"total_tokens":101`, 1), 0, 0)
 	add(2, at.Add(time.Hour), "token_usage_record", `{"payload":{"response_id":"r","usage":{"input_tokens":10,"output_tokens":2}}}`, 10, 2)
 	add(3, at.Add(time.Hour+time.Second), "event_msg/token_count", count(10, 2, 113), 0, 0)
 	if err := w.Flush(); err != nil {

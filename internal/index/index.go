@@ -28,7 +28,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "17" // 16: facts, and what else a model call used
+const version = "18" // 16: facts, and what else a model call used
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -185,6 +185,14 @@ func storeFiles(root string) ([]file, error) {
 // Update brings the index in line with the store: it indexes new Parquet files and drops
 // the docs of files that were removed or replaced (for example by compaction).
 func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, error) {
+	st, err := update(ctx, root, stateDir, rebuild, readers)
+	if err != nil && readers > 1 && strings.Contains(err.Error(), "Out of Memory Error") {
+		return update(ctx, root, stateDir, rebuild, 1) // which large lines meet in memory is chance
+	}
+	return st, err
+}
+
+func update(ctx context.Context, root, stateDir string, rebuild bool, readers int) (*Stats, error) {
 	start := time.Now()
 	st := &Stats{}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
@@ -289,7 +297,7 @@ func Update(ctx context.Context, root, stateDir string, rebuild bool) (*Stats, e
 		if w.blocks, err = newBlockWriter(tx); err != nil {
 			return nil, err
 		}
-		if err := w.addFiles(ctx, root, add); err != nil {
+		if err := w.addFiles(ctx, root, add, readers); err != nil {
 			return nil, err
 		}
 		st.Docs, st.Texts = w.nDocs, w.nTexts
