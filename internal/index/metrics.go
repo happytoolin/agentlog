@@ -464,7 +464,7 @@ func (c *scope) modelCalls(ctx context.Context, known *prices.History) (map[buck
 	seen := map[int64]int32{} // position in calls
 	err = eachRow(ctx, c.db, `SELECT d.call, d.ts, d.sid, d.model, d.input, d.cached, d.output, d.written, d.written1, d.reasoning, d.searches, d.fetches, d.request, d.recorded, d.effort, d.fast
 		FROM usage d JOIN ses s ON s.id = d.sid
-		WHERE d.input + d.cached + d.output > 0 AND NOT (d.running AND s.exact > 0 AND d.ts >= s.exact) AND `+c.where, c.args, func(v []driver.Value) {
+		WHERE d.input + d.cached + d.output > 0 AND NOT (d.running AND s.exact > 0 AND CASE s.agent WHEN 'cursor' THEN d.ts <= s.exact ELSE d.ts >= s.exact END) AND `+c.where, c.args, func(v []driver.Value) {
 		paid, _ := v[13].(float64)
 		x := call{num(v[1]), num(v[2]), num(v[3]), num(v[4]), num(v[5]), num(v[6]), num(v[7]), num(v[8]), num(v[9]), num(v[10]), num(v[11]), num(v[12]), paid, same(v[14]), num(v[15]) > 0}
 		i, ok := seen[num(v[0])]
@@ -501,17 +501,25 @@ func (c *scope) modelCalls(ctx context.Context, known *prices.History) (map[buck
 		g := inBucket(out, b, x.ts)
 		g.add(&Group{Calls: 1, Input: x.input, Cached: x.cached, Output: x.output, Written: x.written, Written1: x.written1, Reasoning: x.reasoning,
 			Searches: x.searches, Fetches: x.fetches, Recorded: x.recorded})
+		many := c.sessions[x.sid] != nil && c.sessions[x.sid].agent == "cursor" // it counts requests, not calls
 		at := dated{x.model, x.ts / 86_400_000}
 		p, ok := price[at]
 		if !ok {
 			p = known.At(c.models[x.model], time.UnixMilli(x.ts).UTC().Format("2006-01-02"))
 			price[at] = p
 		}
+		if p == nil && many && x.recorded > 0 {
+			g.Cost += x.recorded
+			continue
+		}
 		if p == nil {
 			g.Unpriced += x.input + x.cached + x.output
 			continue
 		}
-		cost, saved := p.Cost(prices.Call{Input: x.input, Cached: x.cached, Written: x.written, Written1: x.written1, Output: x.output, Priority: priority, Fast: x.fast})
+		cost, saved := p.Cost(prices.Call{Input: x.input, Cached: x.cached, Written: x.written, Written1: x.written1, Output: x.output, Priority: priority, Fast: x.fast, Many: many})
+		if many && x.recorded > 0 {
+			cost = x.recorded
+		}
 		g.Cost += cost + float64(x.searches)*webSearch
 		g.Saved += saved
 	}

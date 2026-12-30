@@ -85,6 +85,7 @@ type Call struct {
 	Output   int64
 	Priority bool
 	Fast     bool
+	Many     bool // the tokens are of several calls, so they say nothing about a long context
 }
 
 // Cost returns the dollars for a call, and how many fewer they are than without a cache.
@@ -94,7 +95,7 @@ func (p *Price) Cost(c Call) (cost, saved float64) {
 		r = r.over(p.Priority)
 	}
 	for _, l := range p.Long {
-		if c.Input+c.Cached > l.From {
+		if c.Input+c.Cached > l.From && !c.Many {
 			r = r.over(&l.Rates)
 			if c.Priority {
 				r = r.over(l.Priority)

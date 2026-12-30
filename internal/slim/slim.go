@@ -204,10 +204,11 @@ func (o Options) Candidate() string {
 }
 
 // sealedNames are the names of fields with data that only the provider can read.
-var sealedNames = []string{"encrypted_content", "signature", "data"}
+var sealedNames = []string{"encrypted_content", "signature", "data", "geminiThoughtSignature"}
 
 func hasSealed(raw string) bool {
 	return strings.Contains(raw, `"encrypted_content"`) || strings.Contains(raw, `"redacted_thinking"`) ||
+		strings.Contains(raw, `"geminiThoughtSignature"`) || strings.Contains(raw, `"redacted-reasoning"`) || strings.Contains(raw, `"signature"`) && strings.Contains(raw, `"reasoning"`) ||
 		strings.Contains(raw, `ignature"`) && strings.Contains(raw, `"thinking"`)
 }
 
@@ -250,9 +251,11 @@ func (e *edits) sealed(s, agent string, fields []field) {
 		case "encrypted_content": // Codex
 			ok = random(v) && token.MatchString(v)
 		case "signature": // Claude Code, and agents that use its format
-			ok = typ == "thinking" && random(v) && blob.MatchString(v)
+			ok = (typ == "thinking" || typ == "reasoning" && agent == "cursor") && random(v) && blob.MatchString(v)
 		case "data":
-			ok = typ == "redacted_thinking" && random(v) && blob.MatchString(v)
+			ok = (typ == "redacted_thinking" || typ == "redacted-reasoning" && agent == "cursor") && random(v) && blob.MatchString(v)
+		case "geminiThoughtSignature":
+			ok = agent == "cursor" && random(v) && blob.MatchString(v)
 		case "thinkingSignature": // pi keeps the whole reasoning item of Codex here, with its summary
 			if typ == "thinking" && agent == "pi" {
 				for _, m := range inside.FindAllStringSubmatchIndex(v, -1) {

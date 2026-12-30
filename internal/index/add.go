@@ -183,7 +183,7 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 		}
 		if e.used > 0 || e.input+e.cached+e.output > 0 {
 			input := e.input
-			if e.agent == "codex" || e.agent == "zcode" {
+			if e.agent == "codex" || e.agent == "zcode" || e.agent == "cursor" {
 				input = max(0, input-e.cached) // their input counts the cached part too
 			}
 			if e.call.String == "" {
@@ -191,7 +191,7 @@ func (w *writer) addFile(f file, read func(add func(*stored) error) error) error
 			}
 			h := fnv.New64a()
 			h.Write([]byte(e.agent + "|" + e.call.String))
-			if _, err := insUsage.Exec(fid, sid, e.ts, srcID, e.line, e.sub, e.used, e.size, int64(h.Sum64()), e.typ == "event_msg/token_count",
+			if _, err := insUsage.Exec(fid, sid, e.ts, srcID, e.line, e.sub, e.used, e.size, int64(h.Sum64()), e.typ == "event_msg/token_count" || e.typ == "cursor/run",
 				modelID, input, e.cached, e.output, min(input, e.written), e.written1, e.reasoning, e.searches, e.fetches, e.recorded, e.effort, e.fast, e.request); err != nil {
 				return err
 			}

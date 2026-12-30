@@ -113,7 +113,7 @@ Three settings under `[slim]` trade something for space. They apply to every new
 the next sync also changes what this machine has stored already, once; set them on each machine. The agents' own files stay as
 they are, but in the archive this cannot be undone after `agentlog trash empty`.
 
-- `drop_encrypted`: Codex, Claude Code and pi store reasoning in an encrypted form that only the provider can read.
+- `drop_encrypted`: Codex, Claude Code, Cursor and pi store reasoning in an encrypted form that only the provider can read.
   It becomes `[REMOVED:encrypted <length> <hash>]`. Readable summaries stay. A session cannot be resumed from the archive without
   it. Only the fields in which these agents keep it are touched, not a `signature` in the output of a tool.
 - `drop_request_logs`: Claude Code logs its API requests (`api-request*`, `call-started`, `data-flow-*`), which repeat the
@@ -155,7 +155,21 @@ SELECT raw->>'$.text' FROM t_raw WHERE type = 'tool-output' AND session_id = '<s
 ```
 
 A file that is not text has its type in `media_type` and its content in `data`, as base64. Of a file over 64 MiB, only the name
-and size are stored.
+and size are stored. Cursor's long outputs (`agent-tools/`) are stored in the same way.
+
+Cursor's transcripts have no times, models, tokens or tool results. These come from its databases, for agents that ran in the
+CLI or through the SDK, as in T3 Code:
+
+| `type` | What it is |
+|---|---|
+| `message/user`, `message/assistant`, `message/tool` | The messages, in `raw->'$.message'`; for a tool also when it started and ended (ms), and if it failed |
+| `message/system`, `message/context` | The system prompt, and what Cursor adds to a prompt. Search leaves them out |
+| `cursor/run` | A run: status, model, effort, start, end and tokens |
+| `cursor/usage` | A request of your Cursor account, with its tokens and cost. T3 Code asks Cursor for these and keeps them in a file; without T3 Code there are none |
+
+The requests are more complete than the runs, so statistics count a run only if it began after the last request that is known
+for its session. Requests of Cursor's cloud agents have a cost but no messages. Search leaves out a transcript whose session is
+in a database, because it has the same messages.
 
 ## Statistics and prices
 
@@ -179,7 +193,7 @@ for the last one if none follows.
 
 What to know about the numbers:
 
-- A cost is an estimate at API prices. Tokens of models without a known price are left out, and `unpriced_tokens` counts them.
+- A cost is an estimate at API prices. For Cursor it is the cost that Cursor gives, if known. Tokens of models without a known price are left out, and `unpriced_tokens` counts them.
 - `input_tokens` leaves out what was read from a cache; `total_tokens` has everything. ccusage's total is the latter.
 - A date in `--since` or `--until` means that day in your time zone, as in the `day` column.
 - Agents record different things. Only Codex records its limits and the size of its context window.

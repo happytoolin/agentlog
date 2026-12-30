@@ -50,7 +50,7 @@ type billed struct {
 
 // factTypes are the types of lines that have facts but nothing to search.
 const factTypes = `'system', 'pr-link', 'api-request', 'call-started', 'turn_context', 'event_msg/thread_settings_applied', 'event_msg/task_complete',
-	'event_msg/turn_aborted', 'event_msg/mcp_tool_call_end', 'event_msg/patch_apply_end', 'event_msg/exec_command_end', 'thinking_level_change', 'compaction', 'part/tool', 't3/run', 't3/wait'`
+	'event_msg/turn_aborted', 'event_msg/mcp_tool_call_end', 'event_msg/patch_apply_end', 'event_msg/exec_command_end', 'thinking_level_change', 'compaction', 'part/tool', 't3/run', 't3/wait', 'cursor/run'`
 
 // toolItem is true for the lines of Codex that say how a tool call ended. There are a million
 // lines of this type, most with large texts, so it looks before it parses.
@@ -67,7 +67,7 @@ var factPaths = []string{
 	"payload.item.tool", "payload.call_id", "payload.duration", "payload.invocation.server", "payload.invocation.tool", "payload.result.Err",
 	"payload.result.Ok.isError", "payload.success", "payload.exit_code", "message.thinkingLevel", "message.stopReason", "message.errorMessage",
 	"message.toolCallId", "message.toolName", "message.isError", "message.durationMs", "thinkingLevel", "tokensBefore", "tokensAfter", "data.tokens",
-	"data.cost", "data.error", "data.tool", "data.state.status", "data.state.time",
+	"call", "failed", "started", "ended", "status", "error", "usage", "cost", "fast", "data.cost", "data.error", "data.tool", "data.state.status", "data.state.time",
 }
 
 var factIndex = func() map[string]int {
@@ -86,6 +86,7 @@ var factSQL = `CASE WHEN type IN ('t3/run', 't3/wait', 't3/thread', 'system', 'p
 	WHEN agent = 'codex' AND type = 'event_msg/item_completed' THEN CASE WHEN ` + toolItem + ` THEN raw END
 	WHEN agent = 'pi' AND type IN ('message', 'thinking_level_change', 'compaction') AND coalesce(role, '') <> 'user' THEN raw
 	WHEN agent IN ('opencode', 'zcode') AND type IN ('message/assistant', 'part/tool') THEN raw
+	WHEN agent = 'cursor' AND type IN ('cursor/run', 'cursor/usage', 'message/tool') THEN raw
 	END, ['$.` + strings.Join(factPaths, "', '$.") + `']))::VARCHAR END`
 
 func factKey(agent, id string) int64 { return hashText(agent + "|" + id) }
@@ -258,6 +259,35 @@ func (e *stored) readFacts(part, content string) {
 		set("effort", at("thinkingLevel"))
 	case "pi compaction":
 		add(fact{kind: factCompact, ok: -1, a: at("tokensBefore").Int(), b: at("tokensAfter").Int()}, "")
+	case "cursor cursor/run", "cursor cursor/usage":
+		u := at("usage")
+		e.written, e.reasoning, e.recorded = u.Get("cacheWriteTokens").Int(), u.Get("reasoningTokens").Int(), at("cost").Float()
+		e.effort, e.fast, e.used = at("effort").String(), at("fast").Bool(), 0 // the tokens of all calls of a run
+		if e.typ == "cursor/usage" {
+			return
+		}
+		id, status := at("id").String(), at("status").String()
+		f := fact{kind: factTurn, name: "completed", ok: 1, note: at("error").String()}
+		from, err1 := time.Parse(time.RFC3339, at("started").String())
+		to, err2 := time.Parse(time.RFC3339, at("ended").String())
+		if err1 == nil && err2 == nil {
+			f.a = max(0, to.Sub(from).Milliseconds())
+		}
+		switch status {
+		case "finished":
+		case "error":
+			f.name, f.ok, f.note = "failed", 0, errorCode("", f.note)
+			add(fact{kind: factError, name: f.note, ok: 0, note: at("error").String()}, id+"|error")
+		default:
+			f.name, f.ok = "aborted", 0
+		}
+		add(f, id+"|turn")
+	case "cursor message/tool":
+		f := fact{kind: factResult, name: at("name").String(), ok: yes(!at("failed").Bool()), a: -1}
+		if from, to := at("started").Int(), at("ended").Int(); from > 0 && to >= from {
+			f.a = to - from
+		}
+		add(f, at("call").String())
 	case "opencode message/assistant", "zcode message/assistant":
 		e.reasoning, e.recorded = at("data.tokens").Get("reasoning").Int(), at("data.cost").Float()
 		if x := at("data.error"); x.IsObject() {

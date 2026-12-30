@@ -28,7 +28,7 @@ import (
 )
 
 // version changes when the indexed content changes; an index with another version is rebuilt.
-const version = "18" // 16: facts, and what else a model call used
+const version = "19" // 16: facts, and what else a model call used
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
@@ -55,8 +55,9 @@ CREATE TABLE IF NOT EXISTS models(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT N
 -- Model calls. used is how many tokens the context held afterwards (0 if the line does not say),
 -- size is the size of the context if the agent says so. call identifies the call, because agents
 -- write one call on several lines and copy lines into other sessions. running marks rows that
--- come from the running totals of Codex: they count only before ses.exact, the time of the first
--- exact one of the session, because Codex began to write those in the middle of some sessions.
+-- come from the running totals of Codex, or the runs of Cursor: they count only before ses.exact, the time of the first
+-- exact one of the session, because Codex began to write those in the middle of some sessions. For
+-- Cursor, exact is the time of the last request that the account lists: only later runs count.
 CREATE TABLE IF NOT EXISTS usage(file INTEGER NOT NULL, sid INTEGER NOT NULL, ts INTEGER, src INTEGER, line INTEGER,
 	sub INTEGER NOT NULL, used INTEGER NOT NULL, size INTEGER, call INTEGER, running INTEGER NOT NULL DEFAULT 0,
 	model INTEGER, input INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
@@ -308,7 +309,11 @@ func update(ctx context.Context, root, stateDir string, rebuild bool, readers in
 			return nil, fmt.Errorf("index schema: %w", err)
 		}
 	}
-	if st.Removed > 0 {
+	twice, err := dropCursorTranscripts(tx)
+	if err != nil {
+		return nil, err
+	}
+	if st.Removed > 0 || twice {
 		if err := dropTexts(tx); err != nil {
 			return nil, err
 		}
@@ -503,6 +508,18 @@ func nameID(tx *sql.Tx, known map[string]int64, table, col, name string) (int64,
 	return id, nil
 }
 
+// dropCursorTranscripts removes the messages of transcripts of Cursor from sessions whose database
+// is stored: that has the same messages, with their times and the results of tools.
+func dropCursorTranscripts(tx *sql.Tx) (bool, error) {
+	res, err := tx.Exec(`DELETE FROM docs WHERE src IN (SELECT id FROM srcs WHERE path LIKE '.cursor/%/agent-transcripts/%')
+		AND sid IN (SELECT sid FROM docs WHERE src IN (SELECT id FROM srcs WHERE path LIKE '.cursor/%/store.db'))`)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // refreshSessions recomputes the summary columns of every session this update touched and
 // drops sessions that have nothing left. After that the update is finished. Of values with the
 // same time, or none, the one from the last file counts, whenever that file was indexed.
@@ -515,7 +532,7 @@ func (w *writer) refreshSessions() error {
 			AND sub <= (SELECT min(sub) FROM docs WHERE sid = ?1)),
 		sub = coalesce((SELECT min(sub) FROM docs WHERE sid = ?1), 0),
 		model = (SELECT model FROM docs WHERE sid = ?1 AND model IS NOT NULL ORDER BY sub, ts DESC, src DESC, line DESC LIMIT 1),
-		exact = coalesce((SELECT min(ts) FROM usage WHERE sid = ?1 AND running = 0 AND output > 0), 0),
+		exact = coalesce((SELECT CASE ses.agent WHEN 'cursor' THEN max(ts) ELSE min(ts) END FROM usage WHERE sid = ?1 AND running = 0 AND output > 0), 0),
 		title = (SELECT title FROM titles t JOIN files f ON f.id = t.file WHERE sid = ?1 ORDER BY prio DESC, ts DESC, path DESC, t.rowid DESC LIMIT 1),
 		cwd = (SELECT cwd FROM places p JOIN files f ON f.id = p.file WHERE sid = ?1 AND cwd <> '' ORDER BY cwd_ts DESC, path DESC LIMIT 1),
 		branch = (SELECT branch FROM places p JOIN files f ON f.id = p.file WHERE sid = ?1 AND branch <> '' ORDER BY branch_ts DESC, path DESC LIMIT 1),

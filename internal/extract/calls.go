@@ -30,7 +30,11 @@ func Calls(agent, raw string) []Call {
 		if m.Get("role").String() == "toolResult" { // pi
 			return []Call{{ID: str(m.Get("toolCallId")), Output: output(m.Get("content")), Failed: m.Get("isError").Bool()}}
 		}
-		return blocks(m.Get("content"))
+		calls := blocks(m.Get("content"))
+		if j.Get("failed").Bool() && len(calls) == 1 { // a result of Cursor
+			calls[0].Failed = true
+		}
+		return calls
 	case "codex":
 		if item := j.Get("item_json"); item.Exists() {
 			return codexItem(item)
@@ -76,6 +80,10 @@ func blocks(content gjson.Result) []Call {
 				in = b.Get("arguments")
 			}
 			out = append(out, Call{ID: str(b.Get("id")), Name: str(b.Get("name")), Input: input(in)})
+		case str(b.Get("type")) == "tool-call": // Cursor's databases
+			out = append(out, Call{ID: str(b.Get("toolCallId")), Name: str(b.Get("toolName")), Input: input(b.Get("args"))})
+		case str(b.Get("type")) == "tool-result":
+			out = append(out, Call{ID: str(b.Get("toolCallId")), Output: output(b.Get("result"))})
 		case str(b.Get("type")) == "tool_result":
 			out = append(out, Call{ID: str(b.Get("tool_use_id")), Output: output(b.Get("content")), Failed: b.Get("is_error").Bool()})
 		case str(b.Get("type")) == "toolRequest": // goose
@@ -253,6 +261,12 @@ func output(v gjson.Result) *string {
 func Split(content gjson.Result) (thinking, message string, names, calls []string) {
 	var thoughts, texts []string
 	content.ForEach(func(_, b gjson.Result) bool {
+		if str(b.Get("type")) == "tool-call" { // Cursor's databases
+			call := []string{str(b.Get("toolName"))}
+			CollectText(b.Get("args"), &call, 0)
+			names, calls = append(names, call[0]), append(calls, strings.Join(call, "\n"))
+			return true
+		}
 		if !isCall(b) {
 			to := &texts
 			if t := str(b.Get("type")); strings.HasSuffix(t, "thinking") || t == "reasoning" {

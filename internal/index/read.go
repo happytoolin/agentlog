@@ -123,6 +123,7 @@ func eventQuery(file string, r store.RowRange) string {
 			WHEN agent = 'codex' AND type = 'response_item/message' THEN (raw->'$.payload.content')::VARCHAR
 			WHEN agent = 'codex' AND type = 'response_item/reasoning' THEN to_json([raw->'$.payload.summary', raw->'$.payload.content'])::VARCHAR
 			WHEN agent IN ('pi', 'cursor', 'droid') AND type = 'message' AND role = 'assistant' THEN (raw->'$.message.content')::VARCHAR
+			WHEN agent = 'cursor' AND type = 'message/assistant' THEN (raw->'$.message.content')::VARCHAR
 			WHEN agent = 'pi' AND type = 'compaction' THEN (raw->'$.summary')::VARCHAR END,
 		CASE WHEN type IN ('t3/thread', 'orca/worker') THEN CASE raw->>'$.relationship' WHEN 'subagent' THEN raw->>'$.parent.agent' END ELSE agent END,
 		CASE type WHEN 't3/thread' THEN raw->>'$.parent.session' WHEN 'orca/worker' THEN raw->>'$.parent.session'

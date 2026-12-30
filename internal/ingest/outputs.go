@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -37,19 +38,23 @@ type output struct {
 	Omitted   bool   `json:"omitted,omitempty"` // too large
 }
 
-// ToolOutputs stores the files in which Claude Code keeps tool results that are too long for the
-// transcript, which has only their beginning. Each file is one row of its session, without a
+// ToolOutputs stores the files in which Claude Code and Cursor keep tool results that are too long
+// for the transcript, which has only their beginning. Each file is one row of its session, without a
 // text column: the index has the beginning already. It returns the number of new rows.
 func ToolOutputs(c *config.Config) (int64, error) {
-	if !slices.Contains(c.Sources, "claude") {
-		return 0, nil
-	}
 	st, err := state.Load(config.StateDir())
 	if err != nil {
 		return 0, err
 	}
 	roots, _ := Roots(c) // Run reports the errors
-	files, errs := sources.ToolOutputs(roots)
+	var files []sources.File
+	var errs []error
+	for name, list := range map[string]func([]sources.Root) ([]sources.File, []error){"claude": sources.ToolOutputs, "cursor": sources.CursorOutputs} {
+		if slices.Contains(c.Sources, name) {
+			found, issues := list(roots)
+			files, errs = append(files, found...), append(errs, issues...)
+		}
+	}
 	var w *store.Writer
 	done := map[string]*state.File{}
 	flush := func() error {
@@ -78,6 +83,14 @@ func ToolOutputs(c *config.Config) (int64, error) {
 		if time.Since(fi.ModTime()) < sources.Quiet { // the command can still be writing it
 			continue
 		}
+		session := filepath.Base(filepath.Dir(filepath.Dir(f.Path)))
+		if f.Agent == "cursor" { // the message with the beginning says which session it is
+			ref := st.Files[outputKey(f.Machine, strings.TrimSuffix(filepath.Base(f.Path), ".txt"))]
+			if ref == nil {
+				continue
+			}
+			session = ref.Path
+		}
 		raw, err := readOutput(f.Path, fi.Size())
 		if err != nil {
 			errs = append(errs, err)
@@ -90,7 +103,7 @@ func ToolOutputs(c *config.Config) (int64, error) {
 			defer w.Close()
 		}
 		at := fi.ModTime().UTC().Truncate(time.Millisecond)
-		row := trace.Row{Agent: f.Agent, Machine: f.Machine, SessionID: filepath.Base(filepath.Dir(filepath.Dir(f.Path))), TS: &at,
+		row := trace.Row{Agent: f.Agent, Machine: f.Machine, SessionID: session, TS: &at,
 			Type: OutputType, Source: f.Rel() + "#output", Raw: raw}
 		if err := w.Add(store.Partition{Agent: f.Agent, Machine: f.Machine, Month: row.Month("")}, &row); err != nil {
 			return w.Rows, err

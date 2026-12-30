@@ -296,6 +296,12 @@ func ingestSources(c *config.Config, quiet bool, h *state.Health) error {
 	if n > 0 {
 		fmt.Printf("%s ingest: %d new rows from databases\n", stamp(), n)
 	}
+	if n, err = ingest.Cursor(c); err != nil {
+		r.Skipped = append(r.Skipped, err)
+	}
+	if n > 0 {
+		fmt.Printf("%s ingest: %d new rows from Cursor's databases\n", stamp(), n)
+	}
 	if n, err = ingest.ToolOutputs(c); err != nil {
 		r.Skipped = append(r.Skipped, err)
 	}

@@ -74,7 +74,7 @@ reads which session started which, so helpers are listed under the session that 
 |---|---|
 | `claude` | `~/.claude/projects/**/*.jsonl` (sessions and subagents), the full tool outputs next to them, and the accounts Orca keeps |
 | `codex` | `~/.codex/sessions`, `~/.codex/archived_sessions` (also `.zst`), and the accounts Orca keeps |
-| `cursor` | `~/.cursor/projects/*/agent-transcripts` |
+| `cursor` | `~/.cursor/projects/*/agent-transcripts`, the databases of the agents (`sdk-agent-store`, `~/.cursor/chats`), the full tool outputs, and what T3 Code knows about the cost of requests |
 | `pi` | `~/.pi/agent/sessions` |
 | `droid` | `~/.factory/sessions` |
 | `copilot` | VS Code `chatSessions` (macOS, Linux, Windows) |
@@ -304,7 +304,7 @@ conversations with their tool calls, models, context size and compactions. It al
 
 </details>
 
-Cursor and goose do not record models or tokens. Only Codex records the size of its context, so only its sessions show a
+goose does not record models or tokens, and Cursor only for some sessions. Only Codex records the size of its context, so only its sessions show a
 percentage.
 
 ## Insights

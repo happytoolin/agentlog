@@ -78,7 +78,7 @@ func dbSig(p string) []int64 {
 		return nil
 	}
 	sig := []int64{fi.Size(), fi.ModTime().UnixNano(), 0, 0}
-	if w, err := os.Stat(p + "-wal"); err == nil {
+	if w, err := os.Stat(p + "-wal"); err == nil && w.Size() > 0 { // reading makes an empty one
 		sig[2], sig[3] = w.Size(), w.ModTime().UnixNano()
 	}
 	return sig
